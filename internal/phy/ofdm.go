@@ -22,7 +22,7 @@ var Mode500 = Mode{BinLo: proto.BW500BinLo, BinHi: proto.BW500BinHi, K: proto.BW
 // Mode2300 is the 2300 Hz OFDM mode.
 var Mode2300 = Mode{BinLo: proto.BW2300BinLo, BinHi: proto.BW2300BinHi, K: proto.BW2300K, BWHz: 2300, NPilot: 9}
 
-// ModeForGear returns the OFDM mode for gears 1–7.
+// ModeForGear returns the OFDM mode for gears 1–8.
 func ModeForGear(gear int) Mode {
 	if gear <= 2 {
 		return Mode500
@@ -56,11 +56,78 @@ func isPilot(pilots []int, bin int) bool {
 	return false
 }
 
-func dataBins(mode Mode, sym int) []int {
+func reservedBins(mode Mode, gear, sym int) []int {
+	n := 0
+	if gear >= 0 && gear <= proto.MaxGear {
+		n = proto.Gears[gear].Reserved
+	}
+	if n <= 0 {
+		return nil
+	}
+	all := rawDataBins(mode, sym)
+	if n >= len(all) {
+		return nil
+	}
+	out := make([]int, 0, n)
+	used := map[int]bool{}
+	add := func(b int) {
+		if used[b] || len(out) >= n {
+			return
+		}
+		for _, d := range all {
+			if d == b {
+				used[b] = true
+				out = append(out, b)
+				return
+			}
+		}
+	}
+	// Keep 64QAM data off the bandlimit transition at the occupied edges.
+	add(mode.BinLo)
+	add(mode.BinLo + 1)
+	add(mode.BinHi - 1)
+	add(mode.BinHi)
+	// Remaining reserved tones are spaced across the interior so the
+	// peak-reduction kernel still has degrees of freedom in-band.
+	remain := n - len(out)
+	for i := 0; i < remain; i++ {
+		idx := ((i + 1) * len(all) / (remain + 1)) + (sym % 3)
+		for tries := 0; tries < len(all); tries++ {
+			if idx >= len(all) {
+				idx -= len(all)
+			}
+			b := all[idx]
+			if !used[b] {
+				used[b] = true
+				out = append(out, b)
+				break
+			}
+			idx++
+		}
+	}
+	return out
+}
+
+func rawDataBins(mode Mode, sym int) []int {
 	pilots := pilotBins(mode, sym)
 	out := make([]int, 0, mode.K)
 	for b := mode.BinLo; b <= mode.BinHi; b++ {
 		if !isPilot(pilots, b) {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func splitDataBins(mode Mode, gear, sym int) []int {
+	all := rawDataBins(mode, sym)
+	res := reservedBins(mode, gear, sym)
+	if len(res) == 0 {
+		return all
+	}
+	out := make([]int, 0, len(all)-len(res))
+	for _, b := range all {
+		if !isPilot(res, b) {
 			out = append(out, b)
 		}
 	}
@@ -74,6 +141,10 @@ func slmCount(mode Mode) int {
 	return 8
 }
 
+func slmCountGear(mode Mode, gear int) int {
+	return slmCount(mode)
+}
+
 func slmDataSign(mask, i int) float64 {
 	x := uint32(mask+1)*0x9E3779B1 + uint32(i+3)*0x85EBCA6B
 	x ^= x >> 16
@@ -83,11 +154,17 @@ func slmDataSign(mask, i int) float64 {
 	return -1
 }
 
-func slmPilotSign(mask, pilotIndex int) float64 {
-	// Encode the SLM index in the first three pilot signs (or both pilots
-	// in the 500 Hz mode). Remaining pilots keep their nominal signs.
-	limit := 3
-	if pilotIndex >= limit {
+func slmSideBits(mode Mode, gear int) int {
+	if mode.BWHz == 500 {
+		return 2
+	}
+	return 3
+}
+
+func slmPilotSign(mask, pilotIndex, sideBits int) float64 {
+	// Encode the SLM index in the first pilot signs. Remaining pilots keep
+	// their nominal signs.
+	if pilotIndex >= sideBits {
 		return 1
 	}
 	if (mask>>pilotIndex)&1 == 1 {
@@ -96,13 +173,15 @@ func slmPilotSign(mask, pilotIndex int) float64 {
 	return 1
 }
 
-func slmSymbol(mode Mode, dataSym int, pilots, dbins []int, mapped []complex128) []float64 {
+func slmSymbol(mode Mode, gear, dataSym int, pilots, dbins []int, mapped []complex128) []float64 {
 	bestPAPR := math.MaxFloat64
 	var best []float64
-	for mask := 0; mask < slmCount(mode); mask++ {
+	nMask := slmCountGear(mode, gear)
+	side := slmSideBits(mode, gear)
+	for mask := 0; mask < nMask; mask++ {
 		cand := make([]complex128, proto.FFTSize)
 		for i, b := range pilots {
-			v := pilotValue(b, dataSym) * complex(slmPilotSign(mask, i), 0)
+			v := pilotValue(b, dataSym) * complex(slmPilotSign(mask, i, side), 0)
 			cand[b] = v
 			cand[proto.FFTSize-b] = dsp.Conj(v)
 		}
@@ -124,20 +203,20 @@ func slmSymbol(mode Mode, dataSym int, pilots, dbins []int, mapped []complex128)
 	return best
 }
 
-func detectSLM(Y, H []complex128, mode Mode, dataSym int, pilots []int) int {
+func detectSLM(Y, H []complex128, mode Mode, gear, dataSym int, pilots []int) int {
 	bestMask := 0
 	bestScore := math.Inf(-1)
-	nSide := 3
+	nSide := slmSideBits(mode, gear)
 	if len(pilots) < nSide {
 		nSide = len(pilots)
 	}
-	for mask := 0; mask < slmCount(mode); mask++ {
+	for mask := 0; mask < slmCountGear(mode, gear); mask++ {
 		var score float64
 		for i := 0; i < nSide; i++ {
 			b := pilots[i]
 			h := H[b]
 			eq := Y[b] * dsp.Conj(h) / complex(dsp.Mag2(h)+1e-8, 0)
-			exp := pilotValue(b, dataSym) * complex(slmPilotSign(mask, i), 0)
+			exp := pilotValue(b, dataSym) * complex(slmPilotSign(mask, i, nSide), 0)
 			score += real(eq * dsp.Conj(exp))
 		}
 		if score > bestScore {
@@ -160,6 +239,95 @@ func pilotValue(bin, sym int) complex128 {
 	return complex(-1, 0)
 }
 
+func placeReserved(useful []float64, rbins []int) {
+	freq := make([]complex128, proto.FFTSize)
+	for i := 0; i < proto.FFTSize; i++ {
+		freq[i] = complex(useful[i], 0)
+	}
+	dsp.FFT(freq)
+	for _, b := range rbins {
+		// Small deterministic seeds so the first TR pass has energy to shape.
+		v := complex(0.15, 0)
+		freq[b] = v
+		freq[proto.FFTSize-b] = dsp.Conj(v)
+	}
+	dsp.IFFT(freq)
+	for i := 0; i < proto.FFTSize; i++ {
+		useful[i] = real(freq[i])
+	}
+}
+
+// toneReserve reduces PAPR by clipping, then restoring data carriers and
+// pilots so only the reserved tones absorb the peak-reduction energy.
+func toneReserve(useful []float64, mode Mode, gear, dataSym int, clipDB float64, passes int) {
+	if len(useful) != proto.FFTSize || passes <= 0 {
+		return
+	}
+	freq := make([]complex128, proto.FFTSize)
+	for i := 0; i < proto.FFTSize; i++ {
+		freq[i] = complex(useful[i], 0)
+	}
+	dsp.FFT(freq)
+	orig := make([]complex128, proto.FFTSize)
+	copy(orig, freq)
+	pilots := pilotBins(mode, dataSym)
+	dbins := splitDataBins(mode, gear, dataSym)
+	rbins := reservedBins(mode, gear, dataSym)
+
+	for p := 0; p < passes; p++ {
+		rms := dsp.RMS(useful)
+		if rms == 0 {
+			return
+		}
+		if dsp.PAPR(useful) <= clipDB+0.05 {
+			break
+		}
+		limit := rms * math.Pow(10, clipDB/20)
+		for i := 0; i < proto.FFTSize; i++ {
+			v := useful[i]
+			if v > limit {
+				useful[i] = limit
+			} else if v < -limit {
+				useful[i] = -limit
+			}
+		}
+		for i := 0; i < proto.FFTSize; i++ {
+			freq[i] = complex(useful[i], 0)
+		}
+		dsp.FFT(freq)
+		for k := 0; k < proto.FFTSize; k++ {
+			pos := k
+			if pos > proto.FFTSize/2 {
+				pos = proto.FFTSize - pos
+			}
+			if pos < mode.BinLo || pos > mode.BinHi {
+				freq[k] = 0
+			}
+		}
+		for _, b := range pilots {
+			freq[b] = orig[b]
+			freq[proto.FFTSize-b] = dsp.Conj(orig[b])
+		}
+		for _, b := range dbins {
+			freq[b] = orig[b]
+			freq[proto.FFTSize-b] = dsp.Conj(orig[b])
+		}
+		for _, b := range rbins {
+			v := freq[b]
+			mag := dsp.Mag(v)
+			if mag > 1.25 {
+				v *= complex(1.25/mag, 0)
+			}
+			freq[b] = v
+			freq[proto.FFTSize-b] = dsp.Conj(v)
+		}
+		dsp.IFFT(freq)
+		for i := 0; i < proto.FFTSize; i++ {
+			useful[i] = real(freq[i])
+		}
+	}
+}
+
 func trainValue(bin int) complex128 {
 	// Newman phases keep the all-pilot training symbol near 3–6 dB PAPR
 	// so ICF does not have to destroy the constellation to meet the budget.
@@ -174,7 +342,7 @@ func ModulateOFDM(bits []byte, gear int, amp float64) []float64 {
 	g := proto.Gears[gear]
 	mode := ModeForGear(gear)
 	bps := g.BitsPerCar
-	dbins0 := dataBins(mode, 0)
+	dbins0 := splitDataBins(mode, gear, 0)
 	bitsPerSym := len(dbins0) * bps
 	nData := proto.DataOFDMSymbols(gear)
 	need := nData * bitsPerSym
@@ -201,18 +369,23 @@ func ModulateOFDM(bits []byte, gear int, amp float64) []float64 {
 		} else {
 			dataSym := s - proto.TrainSymbols
 			pilots := pilotBins(mode, dataSym)
-			dbins := dataBins(mode, dataSym)
+			dbins := splitDataBins(mode, gear, dataSym)
+			rbins := reservedBins(mode, gear, dataSym)
 			chunk := padded[bitOff : bitOff+len(dbins)*bps]
 			bitOff += len(dbins) * bps
 			mapped := MapBits(chunk, bps)
-			useful = slmSymbol(mode, dataSym, pilots, dbins, mapped)
+			useful = slmSymbol(mode, gear, dataSym, pilots, dbins, mapped)
+			if len(rbins) > 0 {
+				placeReserved(useful, rbins)
+			}
 		}
 		// Per-symbol ICF ends on the out-of-band filter and IFFT.
 		if mode.BWHz == 500 {
 			dsp.ICFSymbolOS(useful, 5.4, 6, 8, mode.BinLo, mode.BinHi)
 		} else if gear >= 8 {
-			// Skip per-symbol clipping. Frame-level peak cancellation meets
-			// the PAPR mask without collapsing the 64QAM constellation.
+			if s >= proto.TrainSymbols {
+				toneReserve(useful, mode, gear, s-proto.TrainSymbols, 5.6, 80)
+			}
 		} else {
 			dsp.ICFSymbolOS(useful, 6.5, 3, 4, mode.BinLo, mode.BinHi)
 		}
@@ -240,12 +413,12 @@ func ModulateOFDM(bits []byte, gear int, amp float64) []float64 {
 			dsp.Bandlimit(out, mode.BinLo, mode.BinHi)
 		}
 	} else if gear >= 8 {
-		for pass := 0; pass < 20 && dsp.PAPR(out) > 7.42; pass++ {
+		for pass := 0; pass < 12 && dsp.PAPR(out) > 7.45; pass++ {
 			rms := dsp.RMS(out)
 			if rms == 0 {
 				break
 			}
-			dsp.CancelPeaks(out, rms*math.Pow(10, 7.40/20), mode.BinLo, mode.BinHi, 24)
+			dsp.CancelPeaks(out, rms*math.Pow(10, 7.42/20), mode.BinLo, mode.BinHi, 6)
 			dsp.Bandlimit(out, mode.BinLo, mode.BinHi)
 		}
 	} else {
@@ -308,9 +481,6 @@ func DemodOFDM(samples []float64, gear int) []float64 {
 			H[b] = Hacc[b] / complex(float64(nTrain), 0)
 		}
 	}
-	Htrain := make([]complex128, proto.FFTSize)
-	copy(Htrain, H)
-
 	var llr []float64
 	var noiseAcc float64
 	var noiseN int
@@ -321,35 +491,41 @@ func DemodOFDM(samples []float64, gear int) []float64 {
 		}
 		Y := fftSymbol(corr[off : off+proto.SymbolLen])
 		pilots := pilotBins(mode, s)
-		dbins := dataBins(mode, s)
-		mask := detectSLM(Y, H, mode, s, pilots)
+		dbins := splitDataBins(mode, gear, s)
+		mask := detectSLM(Y, H, mode, gear, s, pilots)
 		// Update H from pilots and interpolate.
 		Hp := make([]complex128, len(pilots))
 		for i, b := range pilots {
-			X := pilotValue(b, s) * complex(slmPilotSign(mask, i), 0)
+			X := pilotValue(b, s) * complex(slmPilotSign(mask, i, slmSideBits(mode, gear)), 0)
 			if X != 0 {
 				Hp[i] = Y[b] / X
 			}
 		}
-		H = interpolateH(H, mode, pilots, Hp)
-		if gear >= 8 && mode.BWHz == 2300 {
-			// 64QAM decision regions are tight. The outermost 2300 Hz
-			// pilots sit on the transmit bandlimit transition, so hold
-			// those edge bins at the training estimate.
-			H[mode.BinLo] = Htrain[mode.BinLo]
-			H[mode.BinHi] = Htrain[mode.BinHi]
-			H[mode.BinHi-1] = 0.5*H[mode.BinHi-1] + 0.5*Htrain[mode.BinHi-1]
-			H[mode.BinLo+1] = 0.5*H[mode.BinLo+1] + 0.5*Htrain[mode.BinLo+1]
+		if gear >= 8 {
+			H = cirInterpolate(H, mode, pilots, Hp, 8)
+		} else {
+			H = interpolateH(H, mode, pilots, Hp)
 		}
 		eq := make([]complex128, len(dbins))
+		fade := make([]bool, len(dbins))
+		medH := medianMag(H, dbins)
+		nvMMSE := 0.02
+		if noiseN > 0 {
+			nvMMSE = noiseAcc / float64(noiseN)
+		}
 		for i, b := range dbins {
 			h := H[b]
-			den := dsp.Mag2(h) + 1e-8
+			mag := dsp.Mag(h)
+			if gear >= 8 && medH > 0 && mag < 0.38*medH {
+				fade[i] = true
+				continue
+			}
+			den := dsp.Mag2(h) + nvMMSE
 			eq[i] = Y[b] * dsp.Conj(h) / complex(den, 0)
 			eq[i] *= complex(slmDataSign(mask, i), 0)
 		}
 		for i, b := range pilots {
-			X := pilotValue(b, s) * complex(slmPilotSign(mask, i), 0)
+			X := pilotValue(b, s) * complex(slmPilotSign(mask, i, slmSideBits(mode, gear)), 0)
 			h := H[b]
 			den := dsp.Mag2(h) + 1e-8
 			eqp := Y[b] * dsp.Conj(h) / complex(den, 0)
@@ -365,11 +541,38 @@ func DemodOFDM(samples []float64, gear int) []float64 {
 				nv = 1e-4
 			}
 		}
-		llr = append(llr, SoftDemap(eq, bps, nv)...)
+		part := SoftDemap(eq, bps, nv)
+		for i, faded := range fade {
+			if !faded {
+				continue
+			}
+			for k := 0; k < bps; k++ {
+				part[i*bps+k] = 0
+			}
+		}
+		llr = append(llr, part...)
 	}
 	_ = nSym
 	_ = g
 	return llr
+}
+
+func medianMag(H []complex128, bins []int) float64 {
+	if len(bins) == 0 {
+		return 0
+	}
+	m := make([]float64, len(bins))
+	for i, b := range bins {
+		m[i] = dsp.Mag(H[b])
+	}
+	for i := 0; i < len(m); i++ {
+		for j := i + 1; j < len(m); j++ {
+			if m[j] < m[i] {
+				m[i], m[j] = m[j], m[i]
+			}
+		}
+	}
+	return m[len(m)/2]
 }
 
 func fftSymbol(sym []float64) []complex128 {
@@ -406,6 +609,93 @@ func syncCorrect(samples []float64, cfo float64) []float64 {
 	analytic := dsp.Hilbert(samples)
 	dsp.ApplyCFO(analytic, float64(proto.SampleRate), cfo)
 	return dsp.RealPart(analytic)
+}
+
+// cirInterpolate fits a short complex impulse response to the pilot channel
+// estimates and evaluates that response on every occupied bin. Linear
+// interpolation smears the notches that 64QAM cannot tolerate.
+func cirInterpolate(prev []complex128, mode Mode, pilots []int, Hp []complex128, taps int) []complex128 {
+	H := make([]complex128, proto.FFTSize)
+	copy(H, prev)
+	if len(pilots) == 0 || taps <= 0 {
+		return H
+	}
+	if taps > len(pilots) {
+		taps = len(pilots)
+	}
+	// Normal equations (A^H A) h = A^H y, A[p,l] = exp(-j 2 pi bin_p l / N).
+	ata := make([][]complex128, taps)
+	aty := make([]complex128, taps)
+	for i := 0; i < taps; i++ {
+		ata[i] = make([]complex128, taps)
+	}
+	for p, bin := range pilots {
+		var row [32]complex128
+		for l := 0; l < taps; l++ {
+			ang := -2 * math.Pi * float64(bin*l) / float64(proto.FFTSize)
+			row[l] = dsp.Expj(ang)
+		}
+		for i := 0; i < taps; i++ {
+			aty[i] += dsp.Conj(row[i]) * Hp[p]
+			for j := 0; j < taps; j++ {
+				ata[i][j] += dsp.Conj(row[i]) * row[j]
+			}
+		}
+	}
+	h, ok := solveComplex(ata, aty, taps)
+	if !ok {
+		return interpolateH(prev, mode, pilots, Hp)
+	}
+	for b := mode.BinLo; b <= mode.BinHi; b++ {
+		var acc complex128
+		for l := 0; l < taps; l++ {
+			ang := -2 * math.Pi * float64(b*l) / float64(proto.FFTSize)
+			acc += h[l] * dsp.Expj(ang)
+		}
+		H[b] = 0.90*acc + 0.10*prev[b]
+	}
+	return H
+}
+
+func solveComplex(a [][]complex128, y []complex128, n int) ([]complex128, bool) {
+	m := make([][]complex128, n)
+	for i := 0; i < n; i++ {
+		m[i] = make([]complex128, n+1)
+		copy(m[i], a[i])
+		m[i][n] = y[i]
+	}
+	for col := 0; col < n; col++ {
+		piv := col
+		best := dsp.Mag2(m[col][col])
+		for r := col + 1; r < n; r++ {
+			if dsp.Mag2(m[r][col]) > best {
+				best = dsp.Mag2(m[r][col])
+				piv = r
+			}
+		}
+		if best < 1e-12 {
+			return nil, false
+		}
+		m[col], m[piv] = m[piv], m[col]
+		diag := m[col][col]
+		for c := col; c <= n; c++ {
+			m[col][c] /= diag
+		}
+		for r := 0; r < n; r++ {
+			if r == col {
+				continue
+			}
+			f := m[r][col]
+			for c := col; c <= n; c++ {
+				m[r][c] -= f * m[col][c]
+			}
+		}
+	}
+	out := make([]complex128, n)
+	for i := 0; i < n; i++ {
+		out[i] = m[i][n]
+	}
+	return out, true
 }
 
 func interpolateH(prev []complex128, mode Mode, pilots []int, Hp []complex128) []complex128 {

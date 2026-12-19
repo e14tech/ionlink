@@ -1,10 +1,10 @@
-# IonLink v0.2 Wire Protocol
+# IonLink v0.3 Wire Protocol
 
-IonLink is an HF adaptive ARQ modem. This document specifies the v0.2 on-air
+IonLink is an HF adaptive ARQ modem. This document specifies the v0.3 on-air
 format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
 TNC) can encode, decode, and audit frames without reading the Go sources.
-v0.2 keeps the v0.1 TCP TNC ports and command set, and adds Gear 8, IR-HARQ,
-and optional payload compression.
+v0.3 keeps the v0.1 TCP TNC ports and command set, upgrades Gear 8 to
+64-QAM R=3/4, and adds multi-codeword ARQ bursts with selective ACK/NAK.
 
 PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
 FEC information blocks are packed MSB-first. Bits inside a byte are also taken
@@ -61,10 +61,15 @@ OFDM data symbols use selected mapping, then iterative clipping and filtering:
 - After cyclic prefix insertion, the 8-sample raised-cosine WOLA window is
   applied at the symbol edges.
 - The assembled OFDM body is then projected back onto the occupied band.
-  If PAPR is still above the limit, 2300 Hz frames repeat clip-and-filter
-  and 500 Hz frames cancel isolated peaks with a bandlimited pulse. Every
-  such pass ends on the occupied-band filter. The transmitted frame does not
-  end on a raw time-domain hard clip.
+  If PAPR is still above the limit, gears 1–7 2300 Hz frames repeat
+  clip-and-filter and 500 Hz frames cancel isolated peaks with a
+  bandlimited pulse. Gear 8 first runs tone reservation on each data
+  symbol: the waveform is clipped, data carriers and pilots are restored,
+  and only the reserved tones keep the peak-reduction energy. Reserved-tone
+  magnitude is limited to 1.25. A final occupied-band peak cancellation
+  brings any leftover frame peak under the mask. Every such pass ends on
+  the occupied-band filter. The transmitted frame does not end on a raw
+  time-domain hard clip.
 - v0.1 OFDM frames measure at or below 7.5 dB PAPR, and spectral energy at
   least one subcarrier outside the occupied edges is at or below −50 dBc
   relative to the in-band peak.
@@ -142,7 +147,7 @@ estimate and picks the mask whose signed pilots best match.
 
 ## 3. Speed ladder
 
-v0.2 implements gears 0–8.
+v0.3 implements gears 0–8.
 
 | Gear | Mode | Modulation | FEC | Mother N | Info bits | TX bits | Design SNR | Design net |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -154,12 +159,14 @@ v0.2 implements gears 0–8.
 | 5 | 2300 Hz | OFDM QPSK | R=3/4 | 1152 | 576 | 768 | ~ +5 dB | ~ 1.7 kbps |
 | 6 | 2300 Hz | OFDM 8PSK | R=3/4 | 1152 | 576 | 768 | ~ +10 dB | ~ 2.6 kbps |
 | 7 | 2300 Hz | OFDM 16QAM | R=3/4 | 1152 | 576 | 768 | ~ +14 dB | ~ 3.4 kbps |
-| 8 | 2300 Hz | OFDM 64QAM | R=1/2 | 1152 | 576 | 1152 | ~ +18 dB | ~ 2.3 kbps |
+| 8 | 2300 Hz | OFDM 64QAM | R=3/4 | 1152 | 576 | 768 | ~ +24 dB | ~ 4.5 kbps |
 
-SNR figures are referenced to a 2.5 kHz noise bandwidth. Gear 8 uses the
-R=1/2 mother code so 64QAM still meets the PAPR and spectral mask after
-peak control. Soft demapping uses max-log LLRs over the 64-point Gray
-constellation.
+SNR figures are referenced to a 2.5 kHz noise bandwidth. Gear 8 is true
+64-QAM R=3/4, about 4.5 information bits per data carrier per symbol
+before reserved-tone overhead. Soft demapping uses max-log LLRs over the
+64-point Gray constellation. Ten reserved tones per data symbol carry
+peak-reduction energy so the frame still meets PAPR ≤ 7.5 dB and
+OOB ≤ −50 dBc.
 
 R=3/4 is produced by puncturing the R=1/2 mother code. All `K` information
 bits are sent, followed by the first `M/3` parity bits, where `M = N/2`. For
@@ -178,7 +185,13 @@ but excluding the two training symbols:
 | 5 | 36 | 2 | 768 | 11 |
 | 6 | 36 | 3 | 768 | 8 |
 | 7 | 36 | 4 | 768 | 6 |
-| 8 | 36 | 6 | 1152 | 6 |
+| 8 | 26 | 6 | 768 | 5 |
+
+Gear 8 reserves 10 of the 36 non-pilot carriers as peak-reduction tones.
+The reserved set always includes occupied edge bins 10, 11, 53, and 54
+when those bins are not pilots, then fills the remaining slots from the
+interior data-bin list. Data bits are mapped only onto the 26 data
+carriers. The receiver ignores reserved tones when forming LLRs.
 
 The on-air OFDM body length is `(2 + data_symbols) * 320 + 8` samples. The
 complete data frame adds the 960-sample chirp.
@@ -356,12 +369,16 @@ Let `P = M/3`.
 
 RV0 and RV1 together cover every mother bit. The receiver maps each
 observation onto the mother LLR vector and adds overlapping positions
-(Chase combining of a repeated RV). Rate 1/2 gears, including Gear 8,
-already send the full mother word, so every RV is the same codeword and
-combining is Chase only.
+(Chase combining of a repeated RV). Rate 1/2 gears already send the full
+mother word, so every RV is the same codeword and combining is Chase only.
+Gears 5–8 use IR-HARQ.
 
 The first transmission uses RV0. A same-gear NAK advances the RV. A gear
 change resets to RV0.
+
+The length-byte RV bits are transmitted as zero. The receiver recovers the
+redundancy version by trying RV0–RV3. That keeps every RV of a frame on
+one mother codeword so LLR combining is valid.
 
 ## 6. Data frame layout
 
@@ -378,8 +395,8 @@ The LDPC information block is:
 | Type | 1 byte. Bits 6–0 are the type (`0x01` = DATA). Bit 7 is COMP. |
 | Session | 1 byte |
 | Sequence | 1 byte |
-| Length/RV | 1 byte. Bits 5–0 are the on-air payload length (0–63). Bits 7–6 are the HARQ RV (0–3). |
-| Gear | 1 byte (0–8) |
+| Length/RV | 1 byte. Bits 5–0 are the on-air payload length (0–63). Bits 7–6 are reserved and transmitted as 0; the RV is recovered by puncture search. |
+| Gear/burst | 1 byte. Bits 3–0 are the gear (0–8). Bits 6–4 are burst length minus one (0–7 → 1–8 codewords). Bit 7 is reserved 0. |
 | Payload | `length` on-air bytes |
 | CRC-32C | 4 bytes |
 | Zero pad | to K bits |
@@ -405,18 +422,21 @@ CONNECT, CONACK, ACK, NAK, PING, and DISC are constant-envelope 500 Hz 16-FSK
 bursts. Including the chirp they last:
 
 ```
-960 + 54 × 36 = 2,904 samples = 242 ms
+960 + 70 × 36 = 3,480 samples = 290 ms
 ```
 
-The 32-bit payload is:
+The 48-bit payload is:
 
 | Bits | Field |
 | --- | --- |
 | 0–7 | Type |
 | 8–15 | Session |
-| 16–23 | Sequence / SACK |
-| 24–27 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
-| 28–31 | Recommended next gear, 0–15 (v0.2 uses 0–8) |
+| 16–23 | Sequence. ACK/NAK carry the base sequence of the burst window. |
+| 24–31 | SACK bitmap. Bit `i` set means base sequence `+ i` was received. |
+| 32–35 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
+| 36–39 | Recommended next gear, 0–15 (v0.3 uses 0–8) |
+| 40–43 | Burst length, 1–8 |
+| 44–47 | Reserved, transmitted as 0 |
 
 Types:
 
@@ -429,12 +449,13 @@ Types:
 | PING | `0x14` |
 | DISC | `0x15` |
 
-The 32 bits are followed by CRC-16. The 48-bit block is encoded with a
+The 48 bits are followed by CRC-16. The 64-bit block is encoded with a
 constraint-length-7 rate-1/4 convolutional code, generators octal
-`171, 165, 153, 133`, plus 6 tail bits, producing 216 coded bits (54 FSK
-symbols). The receiver uses soft Viterbi decoding. Positive LLR means bit 0.
+`171, 165, 153, 133`, plus 6 tail bits, producing 280 coded bits (70 FSK
+symbols). Including the chirp, a control frame is 3,480 samples (290 ms).
+The receiver uses soft Viterbi decoding. Positive LLR means bit 0.
 
-Callsigns are not packed into the 32-bit control word. A listener that accepts
+Callsigns are not packed into the 48-bit control word. A listener that accepts
 CONNECT answers with CONACK using the session id from the caller. Host
 software already knows the local and remote callsigns from the TNC command
 port.
@@ -448,15 +469,22 @@ at a time.
 
 States: `DISC`, `CALLING`, `CONNECTED`, `DISCONNECTING`.
 
-- Stop-and-wait: one unacknowledged data frame.
+- A TX burst carries 1–8 data codewords back-to-back. Each codeword is a
+  complete data frame with its own chirp, training symbols, sequence number,
+  and burst-length field.
+- Nominal burst size is 1 on gears 0–2, 2 on gears 3–4, 4 on gears 5–6, and
+  8 on gears 7–8. After a NAK the transmitter falls back to one codeword
+  until later successful bursts raise the size again.
+- The receiver holds out-of-order codewords and delivers user bytes in
+  sequence order. Clean codewords are acknowledged in the SACK bitmap;
+  only missing or failed codewords are retransmitted, with HARQ combining
+  per sequence number.
 - CONNECT is retried by the caller until CONACK arrives or the retry limit
   expires.
-- NAK, or a lost ACK, causes retransmission of the pending payload.
+- NAK, or a lost ACK, causes retransmission of the unacknowledged payloads.
 - The first retransmission stays on the same gear so the receiver can
-  Chase-combine. A later failure steps the gear down and re-encodes.
-- The receiver Chase-combines same-gear retransmissions until CRC succeeds or
-  the retry limit is reached.
-- A large measured SNR drop may step down on the first NAK.
+  combine. A later failure steps the gear down and re-encodes.
+- A large measured SNR drop, QRN, or QSB may step down and shrink the burst.
 
 Transmit lead-in, audio drain, and receive AGC blanking are local timer
 settings. They pad or ignore PCM around a burst and do not change the on-air
@@ -480,7 +508,7 @@ Commands:
 | `DISCONNECT` | Orderly teardown |
 | `PING` | Send PING |
 | `ABORT` | Drop the session immediately |
-| `VERSION` | Report `VERSION 0.2.0` |
+| `VERSION` | Report `VERSION 0.3.0` |
 | `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth |
 | `COMP ON\|OFF` | Enable or disable per-frame compression |
 | `PTT ON\|OFF` | Key or unkey the configured PTT controller |

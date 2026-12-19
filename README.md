@@ -1,8 +1,9 @@
 # IonLink
 
-IonLink is an HF adaptive OFDM / 16-FSK ARQ modem. v0.2 adds live audio,
-rig PTT/CAT, Gear 8, incremental-redundancy HARQ, optional zstd payload
-compression, and an ITU-R F.1487 Watterson channel simulator.
+IonLink is an HF adaptive OFDM / 16-FSK ARQ modem. v0.3 upgrades Gear 8 to
+true 64-QAM R=3/4 and adds multi-codeword ARQ bursts with selective ACK/NAK
+so half-duplex turnaround is amortized. Live audio, rig PTT/CAT, IR-HARQ,
+optional zstd compression, and the ITU-R F.1487 Watterson simulator remain.
 
 The on-air format is specified in [SPEC.md](SPEC.md).
 
@@ -11,6 +12,7 @@ The on-air format is specified in [SPEC.md](SPEC.md).
 - 12 kHz, 16-bit mono PCM, 1,500 Hz audio centre
 - 500 Hz and 2,300 Hz OFDM plus a 500 Hz 16-FSK survival gear
 - Adaptive gears 0–8 with 1-RTT SNR/gear feedback
+- Multi-codeword ARQ bursts with selective ACK/NAK and QRN fallback
 - QC-LDPC, CRC-32C, block interleaving, Chase combining, and IR-HARQ
 - 80 ms up/down chirp preamble with CFO recovery
 - Optional per-frame zstd compression with a pinned public dictionary
@@ -79,9 +81,13 @@ CGO_ENABLED=0 go build -o ionlink ./cmd/ionlink
 | 5 | 2300 Hz QPSK R=3/4 | ~1.7 kbps | ~ +5 dB |
 | 6 | 2300 Hz 8PSK R=3/4 | ~2.6 kbps | ~ +10 dB |
 | 7 | 2300 Hz 16QAM R=3/4 | ~3.4 kbps | ~ +14 dB |
-| 8 | 2300 Hz 64QAM R=1/2 | ~2.3 kbps | ~ +18 dB |
+| 8 | 2300 Hz 64QAM R=3/4 | ~4.5 kbps | ~ +24 dB |
 
-Gear 8 uses R=1/2 so 64QAM still meets the 7.5 dB PAPR and −50 dBc mask.
+Gear 8 is true 64-QAM R=3/4. Ten reserved tones per data symbol keep PAPR
+≤ 7.5 dB and OOB ≤ −50 dBc. On a clean channel, a 1,840-byte transfer
+measured about 850 bps with single-frame ARQ and about 1,170–1,200 bps
+with adaptive multi-codeword bursts at gears 7–8. Bursts fall back to one
+codeword under QRN, QSB, or repeated NAKs.
 
 ## Host commands
 

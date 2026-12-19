@@ -51,15 +51,15 @@ func TestCRC32CAndInterleaver(t *testing.T) {
 }
 
 func TestConvControlFEC(t *testing.T) {
-	bits := make([]byte, 48)
+	bits := make([]byte, 64)
 	for i := range bits {
 		bits[i] = byte((i * 3) % 2)
 	}
 	coded := ConvEncode(bits)
-	if len(coded) != 216 {
+	if len(coded) != 280 {
 		t.Fatalf("coded len %d", len(coded))
 	}
-	got := ConvDecode(BitsToLLR(coded, 4), 48)
+	got := ConvDecode(BitsToLLR(coded, 4), 64)
 	for i := range bits {
 		if got[i] != bits[i] {
 			t.Fatalf("conv bit %d", i)

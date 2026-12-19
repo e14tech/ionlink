@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/e14tech/ionlink/internal/channel"
+	"github.com/e14tech/ionlink/internal/phy"
 )
 
 func TestE2EAdaptiveQRNQSB(t *testing.T) {
@@ -118,7 +119,7 @@ func runHARQScenario(payload []byte, base int64) (bool, int, string) {
 			cfg := channel.Config{SNRDb: 18, Seed: seed}
 			// First two data copies sit where one observation usually fails
 			// and two Chase-combined observations can succeed.
-			if wrote && len(tx) > 4000 {
+			if wrote && len(tx) > phy.ControlSamples() && len(tx)%phy.ControlSamples() != 0 {
 				dataSeen++
 				if dataSeen <= 2 {
 					cfg.SNRDb = 3
