@@ -249,31 +249,93 @@ func (c *Code) solveParityGE(u []byte) []byte {
 }
 
 // Puncture returns the transmitted bits for rate 1/2 (all N bits) or rate 3/4
-// (K information bits plus the first M/3 parity bits).
+// (K information bits plus the first M/3 parity bits). Equivalent to RV0.
 func (c *Code) Puncture(cw []byte, rate34 bool) []byte {
-	if !rate34 {
-		out := make([]byte, c.N)
-		copy(out, cw)
-		return out
+	return c.PunctureRV(cw, rate34, 0)
+}
+
+// PunctureRV returns the transmitted bits for redundancy version rv (0–3).
+// Rate 1/2 sends the full mother codeword for every RV (Chase combining).
+// Rate 3/4 sends TxLen bits selected so RV0+RV1 cover the whole mother word.
+func (c *Code) PunctureRV(cw []byte, rate34 bool, rv int) []byte {
+	idx := c.RVIndex(rate34, rv)
+	out := make([]byte, len(idx))
+	for i, p := range idx {
+		out[i] = cw[p]
 	}
-	keepParity := c.M / 3
-	out := make([]byte, c.K+keepParity)
-	copy(out, cw[:c.K])
-	copy(out[c.K:], cw[c.K:c.K+keepParity])
 	return out
 }
 
-// DepunctureLLR expands received LLRs to mother length N. Punctured bits get LLR 0.
-func (c *Code) DepunctureLLR(llr []float64, rate34 bool) []float64 {
-	out := make([]float64, c.N)
+// RVIndex maps each transmitted bit of redundancy version rv onto a mother index.
+func (c *Code) RVIndex(rate34 bool, rv int) []int {
+	rv &= 3
 	if !rate34 {
-		copy(out, llr)
-		return out
+		idx := make([]int, c.N)
+		for i := range idx {
+			idx[i] = i
+		}
+		return idx
 	}
-	keepParity := c.M / 3
-	copy(out[:c.K], llr[:c.K])
-	copy(out[c.K:c.K+keepParity], llr[c.K:c.K+keepParity])
-	return out
+	txLen := c.K + c.M/3
+	idx := make([]int, txLen)
+	part := c.M / 3
+	switch rv {
+	case 0:
+		// systematic + first third of parity
+		for i := 0; i < c.K; i++ {
+			idx[i] = i
+		}
+		for i := 0; i < part; i++ {
+			idx[c.K+i] = c.K + i
+		}
+	case 1:
+		// remaining parity + prefix of systematic
+		rem := c.M - part
+		for i := 0; i < rem; i++ {
+			idx[i] = c.K + part + i
+		}
+		for i := 0; i < txLen-rem; i++ {
+			idx[rem+i] = i
+		}
+	case 2:
+		// all parity + prefix of systematic
+		for i := 0; i < c.M; i++ {
+			idx[i] = c.K + i
+		}
+		for i := 0; i < txLen-c.M; i++ {
+			idx[c.M+i] = i
+		}
+	default: // RV3
+		for i := 0; i < c.K; i++ {
+			idx[i] = i
+		}
+		for i := 0; i < part; i++ {
+			idx[c.K+i] = c.K + part + i
+		}
+	}
+	return idx
+}
+
+// MapRVLLR places transmitted LLRs of one RV onto a mother-length vector.
+// Positions not carried by this RV stay 0 (erasure). Repeated mother indices
+// accumulate.
+func (c *Code) MapRVLLR(txLLR []float64, rate34 bool, rv int) []float64 {
+	mother := make([]float64, c.N)
+	idx := c.RVIndex(rate34, rv)
+	n := len(idx)
+	if len(txLLR) < n {
+		n = len(txLLR)
+	}
+	for i := 0; i < n; i++ {
+		mother[idx[i]] += txLLR[i]
+	}
+	return mother
+}
+
+// DepunctureLLR expands received LLRs to mother length N. Punctured bits get LLR 0.
+// Equivalent to MapRVLLR(..., rv=0).
+func (c *Code) DepunctureLLR(llr []float64, rate34 bool) []float64 {
+	return c.MapRVLLR(llr, rate34, 0)
 }
 
 // Decode runs a normalized min-sum decoder. llr length must be N (use DepunctureLLR).

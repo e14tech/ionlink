@@ -10,11 +10,13 @@ import (
 	"time"
 
 	"github.com/e14tech/ionlink/internal/arq"
+	"github.com/e14tech/ionlink/internal/audio"
 	"github.com/e14tech/ionlink/internal/channel"
 	"github.com/e14tech/ionlink/internal/dsp"
 	"github.com/e14tech/ionlink/internal/host"
 	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
+	"github.com/e14tech/ionlink/internal/rig"
 	"github.com/e14tech/ionlink/internal/sync"
 )
 
@@ -25,20 +27,54 @@ func main() {
 	bw := flag.Int("bw", 2300, "bandwidth 500 or 2300")
 	encodeWAV := flag.String("encode-wav", "", "write a modulated WAV file")
 	decodeWAV := flag.String("decode-wav", "", "decode a WAV file")
-	gear := flag.Int("gear", 4, "gear for --encode-wav (0..7)")
+	gear := flag.Int("gear", 4, "gear for --encode-wav (0..8)")
 	payload := flag.String("payload", "IonLink", "payload text for --encode-wav")
 	sim := flag.Bool("sim", false, "run the built-in adaptive-gear benchmark")
+	simChannel := flag.String("sim-channel", "awgn", "simulator channel: awgn, good, moderate, poor, disturbed")
+	useAudio := flag.Bool("audio", false, "open live sound-card audio")
+	listAudio := flag.Bool("list-audio", false, "list capture and playback devices")
+	inDev := flag.String("in-dev", "default", "capture device name, id, or default")
+	outDev := flag.String("out-dev", "default", "playback device name, id, or default")
+	pttMode := flag.String("ptt-mode", "vox", "PTT mode: none, vox, xmlrpc, serial")
+	xmlrpcURL := flag.String("xmlrpc-url", "http://127.0.0.1:12345", "XML-RPC rig control URL")
+	serialPort := flag.String("serial-port", "", "serial device for RTS/DTR PTT")
+	pttLead := flag.Duration("ptt-lead", 80*time.Millisecond, "PTT lead-in before audio")
+	pttTail := flag.Duration("ptt-tail", 40*time.Millisecond, "PTT tail / audio drain")
+	noCompress := flag.Bool("no-compress", false, "disable per-frame zstd compression")
 	flag.Parse()
 
 	if *version {
 		fmt.Printf("IonLink %s\n", proto.Version)
 		return
 	}
+	if *listAudio {
+		devs, err := audio.List()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "list-audio: %v\n", err)
+			os.Exit(1)
+		}
+		for _, d := range devs {
+			kind := "playback"
+			if d.Capture {
+				kind = "capture"
+			}
+			def := ""
+			if d.IsDefault {
+				def = " default"
+			}
+			fmt.Printf("%s\t%s\t%s%s\n", kind, d.ID, d.Name, def)
+		}
+		return
+	}
 	if *sim {
-		runSim()
+		runSim(*simChannel)
 		return
 	}
 	if *encodeWAV != "" {
+		if *gear < 0 || *gear > proto.MaxGear {
+			fmt.Fprintf(os.Stderr, "gear must be 0..%d\n", proto.MaxGear)
+			os.Exit(1)
+		}
 		h := phy.DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}
 		frame := phy.EncodeDataFrame(*gear, h, []byte(*payload))
 		if err := dsp.WriteWAV(*encodeWAV, frame); err != nil {
@@ -64,18 +100,93 @@ func main() {
 		return
 	}
 
-	eng := arq.New(arq.Config{MyCall: strings.ToUpper(*call), Bandwidth: *bw, Listen: true})
+	mode, err := rig.ParseMode(*pttMode)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ptt-mode: %v\n", err)
+		os.Exit(1)
+	}
+	ctrl, err := rig.Open(rig.Config{
+		Mode:       mode,
+		XMLRPCURL:  *xmlrpcURL,
+		SerialPort: *serialPort,
+		Lead:       *pttLead,
+		Tail:       *pttTail,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ptt: %v\n", err)
+		os.Exit(1)
+	}
+	defer ctrl.Close()
+
+	eng := arq.New(arq.Config{
+		MyCall:     strings.ToUpper(*call),
+		Bandwidth:  *bw,
+		Listen:     true,
+		LeadIn:     *pttLead,
+		AudioDrain: *pttTail,
+		AGCBlank:   *pttTail + 40*time.Millisecond,
+		NoCompress: *noCompress,
+	})
 	srv, err := host.Listen(*port, *port+1, eng)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "listen: %v\n", err)
 		os.Exit(1)
 	}
 	defer srv.Close()
-	fmt.Printf("IonLink %s TNC command :%d data :%d call %s bw %d\n", proto.Version, *port, *port+1, *call, *bw)
+	srv.Rig = ctrl
+	srv.PTTMode = string(mode)
+	fmt.Printf("IonLink %s TNC command :%d data :%d call %s bw %d ptt %s\n", proto.Version, *port, *port+1, *call, *bw, mode)
+
+	stopAudio := make(chan struct{})
+	if *useAudio {
+		stream, err := audio.Open(audio.Config{InDev: *inDev, OutDev: *outDev, PeriodMs: audio.DefaultPeriodMs})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "audio: %v\n", err)
+			os.Exit(1)
+		}
+		defer stream.Close()
+		go runAudio(eng, stream, ctrl, *pttLead, *pttTail, stopAudio)
+		fmt.Printf("live audio in=%s out=%s period %d ms\n", *inDev, *outDev, audio.DefaultPeriodMs)
+	}
 
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 	<-ch
+	close(stopAudio)
+	_ = ctrl.SetPTT(false)
+}
+
+func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, tail time.Duration, stop <-chan struct{}) {
+	rx := make([]float64, proto.SampleRate/10)
+	keyed := false
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		n, err := stream.Read(rx)
+		if err == nil && n > 0 {
+			eng.PushRX(rx[:n])
+		}
+		if tx := eng.PullTX(); len(tx) > 0 {
+			if !keyed {
+				_ = ctrl.SetPTT(true)
+				keyed = true
+				if lead > 0 {
+					time.Sleep(lead)
+				}
+			}
+			_ = stream.Write(tx)
+			// Wait for the queued audio to drain plus the configured tail.
+			drain := time.Duration(len(tx)) * time.Second / time.Duration(proto.SampleRate)
+			time.Sleep(drain + tail)
+			_ = ctrl.SetPTT(false)
+			keyed = false
+		} else {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
 }
 
 func decodeFile(samples []float64) bool {
@@ -92,7 +203,7 @@ func decodeFile(samples []float64) bool {
 		fmt.Printf("CONTROL type=0x%02x session=%d seq=%d snr=%d gear=%d\n", cf.Type, cf.Session, cf.Seq, cf.SNR, cf.Gear)
 		return true
 	}
-	for g := 0; g <= 7; g++ {
+	for g := 0; g <= proto.MaxGear; g++ {
 		need := phy.FrameSamples(g)
 		if len(aligned) < need {
 			continue
@@ -107,9 +218,9 @@ func decodeFile(samples []float64) bool {
 	return false
 }
 
-func runSim() {
+func runSim(chName string) {
 	fmt.Printf("IonLink %s adaptive-gear benchmark\n", proto.Version)
-	fmt.Println("channel: AWGN + QRN impulse bursts + QSB fading")
+	fmt.Printf("channel: %s\n", chName)
 
 	payload := bytesRepeat([]byte("IonLink benchmark "), 16)
 	a := arq.New(arq.Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 24, Session: 9})
@@ -132,9 +243,17 @@ func runSim() {
 		n := exchangeCount(a, b, func(pcm []float64) []float64 {
 			seed++
 			cfg := channel.Config{SNRDb: snr, Seed: seed, Doppler: 0.4}
-			if harsh {
-				cfg.QRN = true
-				cfg.QSB = true
+			switch strings.ToLower(chName) {
+			case "good", "moderate", "poor", "disturbed":
+				cfg.ITU = chName
+				if !harsh {
+					cfg.SNRDb = 22
+				}
+			default:
+				if harsh {
+					cfg.QRN = true
+					cfg.QSB = true
+				}
 			}
 			return channel.Apply(pcm, cfg)
 		})
@@ -152,7 +271,7 @@ func runSim() {
 			}
 			lastGear = g
 		}
-		if b.RxAvailable() >= len(payload) && sawDrop {
+		if b.RxAvailable() >= len(payload) && (sawDrop || strings.ToLower(chName) != "awgn") {
 			break
 		}
 	}

@@ -13,7 +13,7 @@ import (
 func TestAllGearsWAVLoopbackAndPAPR(t *testing.T) {
 	dir := t.TempDir()
 	payload := []byte("IonLink WAV loopback")
-	for gear := 0; gear <= 7; gear++ {
+	for gear := 0; gear <= 8; gear++ {
 		frame := EncodeDataFrame(gear, DataHeader{Type: proto.FrameDATA, Session: 3, Seq: 2}, payload)
 		path := filepath.Join(dir, "g.wav")
 		if err := dsp.WriteWAV(path, frame); err != nil {
@@ -45,7 +45,7 @@ func TestAllGearsWAVLoopbackAndPAPR(t *testing.T) {
 
 func TestOFDMSpectralMask(t *testing.T) {
 	payload := []byte("IonLink WAV loopback")
-	for gear := 1; gear <= 7; gear++ {
+	for gear := 1; gear <= 8; gear++ {
 		frame := EncodeDataFrame(gear, DataHeader{Type: proto.FrameDATA, Session: 3, Seq: 2}, payload)
 		body := frame[proto.ChirpSamples:]
 		if papr := dsp.PAPR(body); papr > 7.5 {
@@ -133,7 +133,7 @@ func TestControlFrameRoundTrip(t *testing.T) {
 
 func TestGearCFORecovery(t *testing.T) {
 	payload := []byte("cfo")
-	for _, gear := range []int{0, 2, 4, 7} {
+	for _, gear := range []int{0, 2, 4, 7, 8} {
 		frame := EncodeDataFrame(gear, DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}, payload)
 		shifted := sync.ApplyCFOCorrection(frame, -150)
 		r := sync.Detect(shifted, 0.12)

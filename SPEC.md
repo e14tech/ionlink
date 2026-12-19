@@ -1,8 +1,10 @@
-# IonLink v0.1 Wire Protocol
+# IonLink v0.2 Wire Protocol
 
-IonLink is an HF adaptive ARQ modem. This document specifies the v0.1 on-air
+IonLink is an HF adaptive ARQ modem. This document specifies the v0.2 on-air
 format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
 TNC) can encode, decode, and audit frames without reading the Go sources.
+v0.2 keeps the v0.1 TCP TNC ports and command set, and adds Gear 8, IR-HARQ,
+and optional payload compression.
 
 PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
 FEC information blocks are packed MSB-first. Bits inside a byte are also taken
@@ -140,7 +142,7 @@ estimate and picks the mask whose signed pilots best match.
 
 ## 3. Speed ladder
 
-v0.1 implements gears 0–7. Gear 8 is reserved.
+v0.2 implements gears 0–8.
 
 | Gear | Mode | Modulation | FEC | Mother N | Info bits | TX bits | Design SNR | Design net |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -152,10 +154,12 @@ v0.1 implements gears 0–7. Gear 8 is reserved.
 | 5 | 2300 Hz | OFDM QPSK | R=3/4 | 1152 | 576 | 768 | ~ +5 dB | ~ 1.7 kbps |
 | 6 | 2300 Hz | OFDM 8PSK | R=3/4 | 1152 | 576 | 768 | ~ +10 dB | ~ 2.6 kbps |
 | 7 | 2300 Hz | OFDM 16QAM | R=3/4 | 1152 | 576 | 768 | ~ +14 dB | ~ 3.4 kbps |
-| 8 | 2300 Hz | OFDM 64QAM | R=3/4 | — | — | — | ~ +20 dB | ~ 5.1 kbps |
+| 8 | 2300 Hz | OFDM 64QAM | R=1/2 | 1152 | 576 | 1152 | ~ +18 dB | ~ 2.3 kbps |
 
-SNR figures are referenced to a 2.5 kHz noise bandwidth. Gear 8 is documented
-only; a v0.1 transmitter shall not emit it.
+SNR figures are referenced to a 2.5 kHz noise bandwidth. Gear 8 uses the
+R=1/2 mother code so 64QAM still meets the PAPR and spectral mask after
+peak control. Soft demapping uses max-log LLRs over the 64-point Gray
+constellation.
 
 R=3/4 is produced by puncturing the R=1/2 mother code. All `K` information
 bits are sent, followed by the first `M/3` parity bits, where `M = N/2`. For
@@ -174,6 +178,7 @@ but excluding the two training symbols:
 | 5 | 36 | 2 | 768 | 11 |
 | 6 | 36 | 3 | 768 | 8 |
 | 7 | 36 | 4 | 768 | 6 |
+| 8 | 36 | 6 | 1152 | 6 |
 
 The on-air OFDM body length is `(2 + data_symbols) * 320 + 8` samples. The
 complete data frame adds the 960-sample chirp.
@@ -190,6 +195,9 @@ Bits are taken MSB-first within each carrier.
 - 16QAM: bits `(b0,b1)` set I and `(b2,b3)` set Q. Gray levels are
   `00 → +3`, `01 → +1`, `11 → −1`, `10 → −3`. Both axes are scaled by
   `1/√10`.
+- 64QAM: bits `(b0,b1,b2)` set I and `(b3,b4,b5)` set Q. Gray 8-PAM levels
+  are `000 → +7`, `001 → +5`, `011 → +3`, `010 → +1`, `110 → −1`,
+  `111 → −3`, `101 → −5`, `100 → −7`. Both axes are scaled by `1/√42`.
 
 ### 16-FSK
 
@@ -334,6 +342,27 @@ down and starts a new codeword. v0.1 does not use incremental redundancy.
 Combining gain is typically +3 to +4.8 dB when two independent observations
 are both below the single-pass threshold.
 
+### Incremental redundancy
+
+Rate 3/4 gears (5–7) use four redundancy versions of the mother codeword.
+Let `P = M/3`.
+
+| RV | Transmitted bits |
+| --- | --- |
+| 0 | info `[0:K]` plus parity `[0:P]` |
+| 1 | parity `[P:M]` plus info `[0 : TxLen−(M−P)]` |
+| 2 | parity `[0:M]` plus info `[0 : TxLen−M]` |
+| 3 | info `[0:K]` plus parity `[P:2P]` |
+
+RV0 and RV1 together cover every mother bit. The receiver maps each
+observation onto the mother LLR vector and adds overlapping positions
+(Chase combining of a repeated RV). Rate 1/2 gears, including Gear 8,
+already send the full mother word, so every RV is the same codeword and
+combining is Chase only.
+
+The first transmission uses RV0. A same-gear NAK advances the RV. A gear
+change resets to RV0.
+
 ## 6. Data frame layout
 
 ```
@@ -346,18 +375,26 @@ The LDPC information block is:
 
 | Field | Size |
 | --- | --- |
-| Type | 1 byte (`0x01` = DATA) |
+| Type | 1 byte. Bits 6–0 are the type (`0x01` = DATA). Bit 7 is COMP. |
 | Session | 1 byte |
 | Sequence | 1 byte |
-| Payload length | 1 byte |
-| Gear | 1 byte (0–7) |
-| Payload | `length` bytes |
+| Length/RV | 1 byte. Bits 5–0 are the on-air payload length (0–63). Bits 7–6 are the HARQ RV (0–3). |
+| Gear | 1 byte (0–8) |
+| Payload | `length` on-air bytes |
 | CRC-32C | 4 bytes |
 | Zero pad | to K bits |
 
+COMP=0 means the payload bytes are user data. COMP=1 means the payload is a
+zstd frame produced with the IonLink dictionary in Appendix A. The receiver
+inflates that frame before delivery. A transmitter shall set COMP=0 whenever
+the compressed size is greater than or equal to the raw bytes that would
+otherwise be sent and compression cannot carry more user data than the
+on-air maximum. Decompressed output is limited to 512 bytes.
+
 The gear byte lets a receiver resynchronise after the peer steps down.
-Maximum payload is `K/8 − 5 − 4` bytes: 27 bytes for gears 0–2 and 63 bytes
-for gears 3–7.
+Maximum on-air payload is `K/8 − 5 − 4` bytes: 27 bytes for gears 0–2 and
+63 bytes for gears 3–8. Compression may carry more than that many user
+bytes when the zstd frame still fits.
 
 Sequence numbers are 8-bit and increment for each new payload. A repeated
 sequence is acknowledged again and is not delivered twice.
@@ -378,8 +415,8 @@ The 32-bit payload is:
 | 0–7 | Type |
 | 8–15 | Session |
 | 16–23 | Sequence / SACK |
-| 24–28 | SNR + 16, range −16…+15 dB |
-| 29–31 | Recommended next gear, 0–7 |
+| 24–27 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
+| 28–31 | Recommended next gear, 0–15 (v0.2 uses 0–8) |
 
 Types:
 
@@ -443,7 +480,12 @@ Commands:
 | `DISCONNECT` | Orderly teardown |
 | `PING` | Send PING |
 | `ABORT` | Drop the session immediately |
-| `VERSION` | Report `VERSION 0.1.0` |
+| `VERSION` | Report `VERSION 0.2.0` |
+| `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth |
+| `COMP ON\|OFF` | Enable or disable per-frame compression |
+| `PTT ON\|OFF` | Key or unkey the configured PTT controller |
+| `PTTMODE` | Report or set `NONE`, `VOX`, `XMLRPC`, or `SERIAL` |
+| `VFO` / `RIGMODE` | Read CAT frequency or mode when XML-RPC is configured |
 
 Successful commands other than `VERSION` reply `OK`. Unknown commands reply
 `ERR UNKNOWN`.
@@ -457,17 +499,41 @@ PTT ON
 PTT OFF
 BUFFER <n>
 SNR <dB>
-GEAR <0..7>
+GEAR <0..8>
+COMP <0|1>
 ```
 
 Bytes written to the data port are queued for transmission once the session
 is `CONNECTED`. Bytes received from the peer are written to the data port.
 
-v0.1 does not open a sound card. A host integrates the TNC by moving PCM
-between the ARQ engine and the radio. Live audio is reserved for v0.2.
+A host may integrate the TNC by moving PCM itself, or start `ionlink --audio`
+to open a sound card. Live capture and playback use 20–40 ms periods.
+`--ptt-lead` keys the radio before audio, `--ptt-tail` holds PTT after the
+burst, and the receiver blanks AGC recovery samples after local transmit.
 
-## 10. v0.2 reserved items
+## 10. Compression dictionary
 
-- Gear 8, 2300 Hz OFDM 64QAM R=3/4
-- Incremental-redundancy HARQ
-- Live audio (`malgo`) and rig control
+The zstd dictionary is the 12,371-byte file `internal/compress/dict.bin`.
+Its SHA-256 is:
+
+```
+f3b9808263fcea0886a53f32ea21292c10ff950bec6ea47d6fe104adb8a34769
+```
+
+Dictionary ID `0x494C4B32`. The algorithm is Zstandard as implemented by
+the public `github.com/klauspost/compress/zstd` codec, using that exact
+dictionary. Independent implementations must use the same bytes; the hash
+above is the public check required for an auditable compressed emission.
+
+## 11. ITU Watterson simulator
+
+The simulator implements a two-path complex Rayleigh channel. Each path is
+an independent Gaussian-spectrum fading process. ITU-R F.1487 presets:
+
+| Preset | Delay | Doppler spread |
+| --- | --- | --- |
+| Good | 0.5 ms | 0.1 Hz |
+| Moderate | 1.0 ms | 0.5 Hz |
+| Poor | 2.0 ms | 1.0 Hz |
+| Disturbed | 2.0 ms | 2.5 Hz |
+

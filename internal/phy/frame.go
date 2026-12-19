@@ -1,6 +1,7 @@
 package phy
 
 import (
+	"github.com/e14tech/ionlink/internal/compress"
 	"github.com/e14tech/ionlink/internal/dsp"
 	"github.com/e14tech/ionlink/internal/fec"
 	"github.com/e14tech/ionlink/internal/proto"
@@ -9,15 +10,20 @@ import (
 
 const txRMS = 0.20
 
-// DataHeader is the 5-byte data-frame header (type, session, seq, length, gear).
+// DataHeader is the 5-byte data-frame header.
+// Type bit 7 is COMP. Length bits 7–6 are the HARQ redundancy version.
 type DataHeader struct {
 	Type    byte
 	Session byte
 	Seq     byte
 	Length  byte
+	Comp    bool
+	RV      byte
+	Gear    byte
 }
 
 // PackInfo builds a K-bit information block: header + payload + CRC-32C, zero padded.
+// payload is the on-air bytes (already compressed when h.Comp is set).
 func PackInfo(gear int, h DataHeader, payload []byte) []byte {
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	max := proto.MaxPayload(gear)
@@ -25,8 +31,13 @@ func PackInfo(gear int, h DataHeader, payload []byte) []byte {
 		payload = payload[:max]
 	}
 	h.Length = byte(len(payload))
+	typ := h.Type & proto.TypeMask
+	if h.Comp {
+		typ |= proto.CompFlag
+	}
+	lenByte := byte(len(payload)&proto.LenMask) | byte((h.RV&3)<<proto.RVShift)
 	raw := make([]byte, 0, proto.HeaderLen+len(payload)+proto.CRC32Size)
-	raw = append(raw, h.Type, h.Session, h.Seq, h.Length, byte(gear))
+	raw = append(raw, typ, h.Session, h.Seq, lenByte, byte(gear))
 	raw = append(raw, payload...)
 	raw = fec.AppendCRC32C(raw)
 	bits := fec.BytesToBits(raw)
@@ -36,13 +47,22 @@ func PackInfo(gear int, h DataHeader, payload []byte) []byte {
 }
 
 // UnpackInfo parses a decoded information block. ok is false on CRC failure
-// or malformed length.
+// or malformed length. When COMP is set the returned payload is still the
+// on-air (compressed) bytes; callers that want user bytes call ExpandPayload.
 func UnpackInfo(info []byte) (DataHeader, []byte, bool) {
 	raw := fec.BitsToBytes(info)
 	if len(raw) < proto.HeaderLen+proto.CRC32Size {
 		return DataHeader{}, nil, false
 	}
-	h := DataHeader{Type: raw[0], Session: raw[1], Seq: raw[2], Length: raw[3]}
+	h := DataHeader{
+		Type:    raw[0] & proto.TypeMask,
+		Session: raw[1],
+		Seq:     raw[2],
+		Length:  raw[3] & proto.LenMask,
+		Comp:    raw[0]&proto.CompFlag != 0,
+		RV:      raw[3] >> proto.RVShift,
+		Gear:    raw[4],
+	}
 	n := int(h.Length)
 	need := proto.HeaderLen + n + proto.CRC32Size
 	if need > len(raw) {
@@ -57,6 +77,20 @@ func UnpackInfo(info []byte) (DataHeader, []byte, bool) {
 	return h, payload, true
 }
 
+// ExpandPayload returns user bytes, decompressing when COMP=1.
+func ExpandPayload(h DataHeader, payload []byte) ([]byte, bool) {
+	if !h.Comp {
+		out := make([]byte, len(payload))
+		copy(out, payload)
+		return out, true
+	}
+	plain, err := compress.Decompress(payload)
+	if err != nil {
+		return nil, false
+	}
+	return plain, true
+}
+
 func interleaveCols(gear int) int {
 	if gear == 0 {
 		return 16
@@ -66,15 +100,16 @@ func interleaveCols(gear int) int {
 }
 
 func rate34(gear int) bool {
-	return proto.Gears[gear].Rate == "3/4"
+	return proto.Rate34(gear)
 }
 
-// EncodeDataFrame builds a complete on-air data frame (chirp + PHY) for gears 0–7.
+// EncodeDataFrame builds a complete on-air data frame (chirp + PHY) for gears 0–8.
+// payload is the on-air bytes. Set h.Comp / h.RV as needed.
 func EncodeDataFrame(gear int, h DataHeader, payload []byte) []float64 {
 	info := PackInfo(gear, h, payload)
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	cw := code.Encode(info)
-	tx := code.Puncture(cw, rate34(gear))
+	tx := code.PunctureRV(cw, rate34(gear), int(h.RV))
 	ilv := fec.Interleave(tx, interleaveCols(gear))
 	pre := sync.Preamble(txRMS)
 	var body []float64
@@ -92,17 +127,22 @@ func EncodeDataFrame(gear int, h DataHeader, payload []byte) []float64 {
 // DecodeResult is a PHY decode attempt.
 type DecodeResult struct {
 	Header  DataHeader
-	Payload []byte
+	Payload []byte // user bytes (decompressed when COMP=1)
+	Air     []byte // on-air payload bytes
 	LLR     []float64
+	Mother  []float64
 	Info    []byte
 	OK      bool
 	Gear    int
+	RV      int
 }
 
 // DecodeDataFrame demodulates and FEC-decodes a data frame whose chirp starts
 // at sample 0 of samples (or samples already aligned to chirp start).
-// If combinedLLR is non-nil it is Chase-combined with this observation.
-func DecodeDataFrame(samples []float64, gear int, combinedLLR []float64) DecodeResult {
+// If combinedMother is non-nil it is used as the mother-code LLR vector.
+// Otherwise every redundancy version is tried and the mother LLRs of the
+// first observation are returned for later IR/Chase combining.
+func DecodeDataFrame(samples []float64, gear int, combinedMother []float64) DecodeResult {
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	body := samples
 	if len(samples) > proto.ChirpSamples {
@@ -130,19 +170,53 @@ func DecodeDataFrame(samples []float64, gear int, combinedLLR []float64) DecodeR
 		llr = tmp
 	}
 	de := fec.DeinterleaveLLR(llr, cols, txLen)
-	fecLLR := de
-	if combinedLLR != nil && len(combinedLLR) == len(de) {
-		fecLLR = make([]float64, len(de))
-		for i := range de {
-			fecLLR[i] = de[i] + combinedLLR[i]
+
+	if combinedMother != nil && len(combinedMother) == code.N {
+		return finishMother(gear, de, combinedMother)
+	}
+
+	// Blind RV search: a clean first transmission is RV0; retransmissions
+	// may carry a later incremental-redundancy version.
+	var best DecodeResult
+	for rv := 0; rv <= proto.MaxRV; rv++ {
+		mother := code.MapRVLLR(de, rate34(gear), rv)
+		got := finishMother(gear, de, mother)
+		got.RV = rv
+		got.Mother = mother
+		if got.OK {
+			return got
+		}
+		if rv == 0 {
+			best = got
 		}
 	}
-	mother := code.DepunctureLLR(fecLLR, rate34(gear))
-	info, _ := code.Decode(mother, 40)
-	h, payload, ok := UnpackInfo(info)
-	// LLR is the current observation only, so Chase combining can accumulate
-	// independent retransmissions without double-counting.
-	return DecodeResult{Header: h, Payload: payload, LLR: de, Info: info, OK: ok, Gear: gear}
+	return best
+}
+
+func finishMother(gear int, txLLR, mother []float64) DecodeResult {
+	code := fec.CodeForN(proto.Gears[gear].LDPCN)
+	iters := 40
+	if gear >= 8 {
+		iters = 80
+	}
+	info, _ := code.Decode(mother, iters)
+	h, air, ok := UnpackInfo(info)
+	res := DecodeResult{Header: h, Air: air, LLR: txLLR, Mother: mother, Info: info, OK: ok, Gear: gear, RV: int(h.RV)}
+	if !ok {
+		return res
+	}
+	user, expOK := ExpandPayload(h, air)
+	if !expOK {
+		res.OK = false
+		return res
+	}
+	res.Payload = user
+	return res
+}
+
+// DecodeMother FEC-decodes a combined mother-code LLR vector.
+func DecodeMother(gear int, mother []float64) DecodeResult {
+	return finishMother(gear, nil, mother)
 }
 
 // ControlFrame is a decoded 32-bit control payload.
@@ -150,7 +224,7 @@ type ControlFrame struct {
 	Type    byte
 	Session byte
 	Seq     byte
-	SNR     int // quantized dB, signed-ish stored as 0..63 mapping -20..43
+	SNR     int
 	Gear    byte
 	Extra   byte
 }
@@ -181,15 +255,8 @@ func packControlBits(c ControlFrame) []byte {
 	put(0, 8, uint(c.Type))
 	put(8, 8, uint(c.Session))
 	put(16, 8, uint(c.Seq))
-	snr := c.SNR
-	if snr < -16 {
-		snr = -16
-	}
-	if snr > 15 {
-		snr = 15
-	}
-	put(24, 5, uint(snr+16))
-	put(29, 3, uint(c.Gear&7))
+	put(24, 4, uint(snrToCode(c.SNR)))
+	put(28, 4, uint(c.Gear&15))
 	return bits
 }
 
@@ -201,14 +268,38 @@ func unpackControlBits(bits []byte) ControlFrame {
 		}
 		return v
 	}
-	snr := int(get(24, 5)) - 16
 	return ControlFrame{
 		Type:    byte(get(0, 8)),
 		Session: byte(get(8, 8)),
 		Seq:     byte(get(16, 8)),
-		SNR:     snr,
-		Gear:    byte(get(29, 3)),
+		SNR:     codeToSNR(int(get(24, 4))),
+		Gear:    byte(get(28, 4)),
 	}
+}
+
+// snrToCode maps dB onto the 4-bit control field (2 dB steps, −16…+14).
+func snrToCode(snr int) int {
+	code := (snr + 16 + 1) / 2
+	if snr < -16 {
+		return 0
+	}
+	if code < 0 {
+		return 0
+	}
+	if code > 15 {
+		return 15
+	}
+	return code
+}
+
+func codeToSNR(code int) int {
+	if code < 0 {
+		code = 0
+	}
+	if code > 15 {
+		code = 15
+	}
+	return code*2 - 16
 }
 
 // DecodeControl demodulates a control frame aligned to chirp start.
