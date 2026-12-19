@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/e14tech/ionlink/internal/compress"
 	"github.com/e14tech/ionlink/internal/fec"
 	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
@@ -55,6 +54,7 @@ type Config struct {
 	OnEvent    func(Event)
 	Compress   bool // per-frame zstd; default true when New fills a zero Config
 	NoCompress bool // set true to force COMP=0
+	MaxBurst   int  // 0 = adaptive burst size; 1 forces single-codeword ARQ
 }
 
 // Engine is one side of an IonLink ARQ session.
@@ -73,12 +73,25 @@ type Engine struct {
 	rxPCM       []float64
 	txData      []byte
 	rxData      []byte
-	pending     []byte // unacked user payload
-	pendingAir  []byte // on-air bytes of the pending frame
+	pending     []byte // unacked user payload (first outstanding codeword)
+	pendingAir  []byte // on-air bytes of the first outstanding codeword
 	pendingComp bool
-	txGear      int // gear used for the in-flight frame
+	txGear      int // gear used for the in-flight burst
 	rv          int
 	harq        fec.HARQBuffer
+	burst       []txCodeword
+	burstCap    int
+	LastBurst   int
+
+	rxHold   map[byte][]byte
+	rxHARQ   map[byte]*fec.HARQBuffer
+	rxFail   map[byte]int
+	rxBurstN int
+	rxBurstG int
+	rxIdle   int
+	rxOpen   bool
+	nakRun   int
+	rxBase   byte
 
 	snr          float64
 	retries      int
@@ -112,7 +125,13 @@ func New(cfg Config) *Engine {
 	if !cfg.NoCompress {
 		cfg.Compress = true
 	}
-	return &Engine{cfg: cfg, gear: cfg.StartGear, state: StateDisc, snr: 0}
+	return &Engine{
+		cfg: cfg, gear: cfg.StartGear, state: StateDisc, snr: 0,
+		burstCap: proto.DefaultBurst(cfg.StartGear),
+		rxHold:   map[byte][]byte{},
+		rxHARQ:   map[byte]*fec.HARQBuffer{},
+		rxFail:   map[byte]int{},
+	}
 }
 
 func (e *Engine) emit(line string) {
@@ -216,8 +235,10 @@ func (e *Engine) Abort() {
 	e.pending = nil
 	e.pendingAir = nil
 	e.pendingComp = false
+	e.burst = nil
 	e.rv = 0
 	e.awaitAck = false
+	e.rxOpen = false
 	e.ptt = false
 	e.emit("PTT OFF")
 	e.emit("DISCONNECTED")
@@ -259,7 +280,13 @@ func (e *Engine) RxAvailable() int {
 func (e *Engine) Buffer() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return len(e.txData) + len(e.pending)
+	n := len(e.txData)
+	for _, cw := range e.burst {
+		if !cw.ack {
+			n += len(cw.user)
+		}
+	}
+	return n
 }
 
 // Compressed reports whether the last transmitted data frame used COMP=1.
@@ -332,7 +359,9 @@ func (e *Engine) PushRX(samples []float64) {
 		e.blankLeft = 0
 	}
 	e.rxPCM = append(e.rxPCM, samples...)
+	e.rxIdle += len(samples)
 	e.consumeRX()
+	e.maybeCloseRXBurst(len(samples))
 }
 
 func (e *Engine) withLeadDrain(pcm []float64) []float64 {
@@ -363,50 +392,22 @@ func (e *Engine) maybeSendData() {
 	if e.state != StateConnected || e.awaitAck {
 		return
 	}
-	if len(e.pending) == 0 && len(e.txData) == 0 {
+	if e.outstanding() == 0 && len(e.txData) == 0 {
 		return
 	}
-	if len(e.pending) == 0 {
-		max := proto.MaxPayload(e.gear)
-		var air []byte
-		var n int
-		var comp bool
-		if e.cfg.Compress {
-			air, n, comp = compress.FramePayload(e.txData, max)
-		} else {
-			n = len(e.txData)
-			if n > max {
-				n = max
-			}
-			air = append([]byte(nil), e.txData[:n]...)
-		}
-		e.pending = append([]byte(nil), e.txData[:n]...)
-		e.pendingAir = air
-		e.pendingComp = comp
-		e.txGear = e.gear
-		e.txData = e.txData[n:]
-		e.seq++
-		e.retries = 0
-		e.rv = 0
-		e.harq.Reset()
-		e.harqFails = 0
-		if comp {
-			e.emit("COMP 1")
-		} else {
-			e.emit("COMP 0")
-		}
+	if e.outstanding() == 0 {
+		e.fillBurst()
+	}
+	if e.outstanding() == 0 {
+		return
 	}
 	if e.txGear < 0 || e.txGear > proto.MaxGear {
 		e.txGear = e.gear
 	}
-	// Never re-encode an in-flight payload onto a gear whose frame cannot
-	// hold it. PackInfo would otherwise truncate and the missing tail would
-	// be acknowledged away.
-	if len(e.pendingAir) > proto.MaxPayload(e.txGear) {
-		e.txGear = e.gear
+	pcm := e.encodeBurst()
+	if len(pcm) == 0 {
+		return
 	}
-	h := phy.DataHeader{Type: proto.FrameDATA, Session: e.session, Seq: e.seq, Comp: e.pendingComp, RV: byte(e.rv)}
-	pcm := phy.EncodeDataFrame(e.txGear, h, e.pendingAir)
 	e.txPCM = append(e.txPCM, pcm...)
 	e.ptt = true
 	e.awaitAck = true
@@ -465,46 +466,40 @@ func (e *Engine) consumeRX() {
 			return
 		}
 		if !dec.OK && len(dec.LLR) > 0 {
+			seq := e.rxSeq + 1 + byte(e.rxBurstG)
 			code := fec.CodeForN(proto.Gears[dec.Gear].LDPCN)
-			if e.harq.Passes > 0 && (e.harq.Gear != dec.Gear || len(e.harq.Mother) != code.N) {
-				e.harq.Reset()
+			hb := e.rxHARQFor(seq, dec.Gear)
+			rv := e.rxFail[seq]
+			if rv > proto.MaxRV {
+				rv = proto.MaxRV
 			}
-			rv := e.expectedRV(dec.Gear)
+			if !proto.Rate34(dec.Gear) {
+				rv = 0
+			}
 			mother := code.MapRVLLR(dec.LLR, proto.Rate34(dec.Gear), rv)
-			comb := e.harq.CombineMother(mother)
-			e.harq.Gear = dec.Gear
+			comb := hb.CombineMother(mother)
+			hb.Gear = dec.Gear
+			e.rxFail[seq]++
 			e.harqFails++
-			if e.harq.Passes > 1 {
+			if hb.Passes > 1 {
 				if decOK := phy.DecodeMother(dec.Gear, comb); decOK.OK {
 					e.HARQCombines++
 					dec = decOK
+					if dec.Header.Seq == 0 {
+						dec.Header.Seq = seq
+					}
 				}
 			}
 		}
 		if dec.OK && dec.Header.Type == proto.FrameDATA {
-			e.harq.Reset()
-			e.harqFails = 0
-			if dec.Header.Seq != e.rxSeq {
-				e.rxData = append(e.rxData, dec.Payload...)
-				e.rxSeq = dec.Header.Seq
-			}
-			// Duplicate frames are re-ACKed so a lost ACK cannot stall the link.
-			e.queueControl(phy.ControlFrame{
-				Type: proto.FrameACK, Session: e.session, Seq: dec.Header.Seq,
-				SNR: int(e.snr), Gear: byte(e.recommendGear()),
-			})
+			e.acceptData(dec)
 			e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
 			continue
 		}
 
-		// Failed data decode: NAK. The first failure asks for a same-gear
-		// retransmission so Chase combining can recover the frame. A later
-		// failure, or an SNR collapse, steps the gear down.
-		if e.state == StateConnected {
+		e.noteRXBurst(dec)
+		if e.state == StateConnected && !e.rxOpen {
 			rec := e.gear
-			// Keep the first retransmission on the same gear so Chase
-			// combining can run, even if the measured SNR has collapsed.
-			// A second failed observation steps the gear down.
 			if e.harqFails >= 2 {
 				rec = e.stepDown()
 				e.harq.Reset()
@@ -512,7 +507,7 @@ func (e *Engine) consumeRX() {
 			}
 			e.queueControl(phy.ControlFrame{
 				Type: proto.FrameNAK, Session: e.session, Seq: e.rxSeq + 1,
-				SNR: int(e.snr), Gear: byte(rec),
+				SNR: int(e.snr), Gear: byte(rec), SACK: 0, BurstLen: 1,
 			})
 		}
 		// Drop this attempt's samples so we do not spin on the same frame.
@@ -660,59 +655,33 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 			e.emit("CONNECTED " + e.peer)
 		}
 	case proto.FrameACK:
-		if e.state == StateConnected && e.awaitAck && cf.Seq == e.seq {
-			e.pending = nil
-			e.pendingAir = nil
-			e.pendingComp = false
-			e.rv = 0
-			e.awaitAck = false
-			e.ackWait = 0
-			e.retries = 0
-			e.harq.Reset()
-			e.ackRun++
-			if int(cf.Gear) > e.gear {
-				e.gear = e.smoothUp(int(cf.Gear))
-			} else if int(cf.Gear) < e.gear && cf.Gear <= proto.MaxGear {
-				e.gear = int(cf.Gear)
-			} else if e.ackRun >= 2 {
-				// Smooth step-up after consecutive successful frames.
-				e.gear = e.smoothUp(e.gear + 1)
-				e.ackRun = 0
+		if e.state == StateConnected && e.awaitAck {
+			e.applySACK(cf)
+			if e.outstanding() == 0 {
+				e.awaitAck = false
+				e.ackWait = 0
+				e.retries = 0
+				e.harq.Reset()
+				e.ackRun++
+				e.noteBurstResult(true)
+				if int(cf.Gear) > e.gear {
+					e.gear = e.smoothUp(int(cf.Gear))
+				} else if int(cf.Gear) < e.gear && cf.Gear <= proto.MaxGear {
+					e.gear = int(cf.Gear)
+				} else if e.ackRun >= 2 {
+					e.gear = e.smoothUp(e.gear + 1)
+					e.ackRun = 0
+				}
+				e.GearLog = append(e.GearLog, e.gear)
+				e.emit("GEAR " + itoa(e.gear))
+			} else {
+				e.handleBurstNAK(cf)
 			}
-			e.GearLog = append(e.GearLog, e.gear)
-			e.emit("GEAR " + itoa(e.gear))
 		}
 	case proto.FrameNAK:
 		if e.state == StateConnected && e.awaitAck {
-			e.retries++
-			e.ackRun = 0
-			// Honour the peer recommendation. Same gear means retransmit:
-			// R=3/4 uses the next IR-HARQ redundancy version; R=1/2 Chase-repeats RV0.
-			if int(cf.Gear) < e.gear && cf.Gear <= proto.MaxGear {
-				next := int(cf.Gear)
-				if e.cfg.Bandwidth == 500 && next > 2 {
-					next = 2
-				}
-				// Keep the in-flight frame on its original gear when the
-				// recommended gear cannot carry the pending on-air payload.
-				if len(e.pendingAir) <= proto.MaxPayload(next) {
-					e.gear = next
-					e.txGear = next
-					e.rv = 0
-				}
-			} else if proto.Rate34(e.txGear) {
-				e.rv++
-				if e.rv > proto.MaxRV {
-					e.rv = proto.MaxRV
-				}
-			}
-			e.GearLog = append(e.GearLog, e.gear)
-			e.awaitAck = false // maybeSendData will retransmit pending
-			e.emit("GEAR " + itoa(e.gear))
-			if e.retries > e.cfg.MaxRetry {
-				e.state = StateDisc
-				e.emit("DISCONNECTED")
-			}
+			e.applySACK(cf)
+			e.handleBurstNAK(cf)
 		}
 	case proto.FramePING:
 		e.queueControl(phy.ControlFrame{Type: proto.FrameACK, Session: e.session, Seq: cf.Seq, SNR: int(e.snr), Gear: byte(e.gear)})
@@ -720,8 +689,10 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 		e.state = StateDisc
 		e.pending = nil
 		e.pendingAir = nil
+		e.burst = nil
 		e.rv = 0
 		e.awaitAck = false
+		e.rxOpen = false
 		e.emit("DISCONNECTED")
 	}
 }
@@ -745,6 +716,11 @@ func (e *Engine) recommendGear() int {
 	case s < 12:
 		return 6
 	case s < 18:
+		if e.cfg.Bandwidth == 500 {
+			return 2
+		}
+		return 7
+	case s < 24:
 		if e.cfg.Bandwidth == 500 {
 			return 2
 		}

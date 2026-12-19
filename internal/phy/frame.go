@@ -12,14 +12,17 @@ const txRMS = 0.20
 
 // DataHeader is the 5-byte data-frame header.
 // Type bit 7 is COMP. Length bits 7–6 are the HARQ redundancy version.
+// Gear bits 3–0 are the gear; bits 6–4 are burst length minus one.
 type DataHeader struct {
-	Type    byte
-	Session byte
-	Seq     byte
-	Length  byte
-	Comp    bool
-	RV      byte
-	Gear    byte
+	Type     byte
+	Session  byte
+	Seq      byte
+	Length   byte
+	Comp     bool
+	RV       byte
+	Gear     byte
+	BurstLen byte
+	BurstIdx byte
 }
 
 // PackInfo builds a K-bit information block: header + payload + CRC-32C, zero padded.
@@ -35,9 +38,16 @@ func PackInfo(gear int, h DataHeader, payload []byte) []byte {
 	if h.Comp {
 		typ |= proto.CompFlag
 	}
-	lenByte := byte(len(payload)&proto.LenMask) | byte((h.RV&3)<<proto.RVShift)
+	// RV is recovered by blind puncture search. The length-byte RV bits stay
+	// zero so every redundancy version of a frame shares one mother codeword
+	// and IR-HARQ combining is valid.
+	lenByte := byte(len(payload) & proto.LenMask)
+	burstLen := int(h.BurstLen)
+	if burstLen == 0 {
+		burstLen = 1
+	}
 	raw := make([]byte, 0, proto.HeaderLen+len(payload)+proto.CRC32Size)
-	raw = append(raw, typ, h.Session, h.Seq, lenByte, byte(gear))
+	raw = append(raw, typ, h.Session, h.Seq, lenByte, proto.PackGearBurst(gear, burstLen))
 	raw = append(raw, payload...)
 	raw = fec.AppendCRC32C(raw)
 	bits := fec.BytesToBits(raw)
@@ -54,14 +64,16 @@ func UnpackInfo(info []byte) (DataHeader, []byte, bool) {
 	if len(raw) < proto.HeaderLen+proto.CRC32Size {
 		return DataHeader{}, nil, false
 	}
+	gear, burstLen := proto.UnpackGearBurst(raw[4])
 	h := DataHeader{
-		Type:    raw[0] & proto.TypeMask,
-		Session: raw[1],
-		Seq:     raw[2],
-		Length:  raw[3] & proto.LenMask,
-		Comp:    raw[0]&proto.CompFlag != 0,
-		RV:      raw[3] >> proto.RVShift,
-		Gear:    raw[4],
+		Type:     raw[0] & proto.TypeMask,
+		Session:  raw[1],
+		Seq:      raw[2],
+		Length:   raw[3] & proto.LenMask,
+		Comp:     raw[0]&proto.CompFlag != 0,
+		RV:       raw[3] >> proto.RVShift,
+		Gear:     byte(gear),
+		BurstLen: byte(burstLen),
 	}
 	n := int(h.Length)
 	need := proto.HeaderLen + n + proto.CRC32Size
@@ -182,6 +194,7 @@ func DecodeDataFrame(samples []float64, gear int, combinedMother []float64) Deco
 		mother := code.MapRVLLR(de, rate34(gear), rv)
 		got := finishMother(gear, de, mother)
 		got.RV = rv
+		got.Header.RV = byte(rv)
 		got.Mother = mother
 		if got.OK {
 			return got
@@ -196,8 +209,8 @@ func DecodeDataFrame(samples []float64, gear int, combinedMother []float64) Deco
 func finishMother(gear int, txLLR, mother []float64) DecodeResult {
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	iters := 40
-	if gear >= 8 {
-		iters = 80
+	if gear >= 7 {
+		iters = 100
 	}
 	info, _ := code.Decode(mother, iters)
 	h, air, ok := UnpackInfo(info)
@@ -219,24 +232,27 @@ func DecodeMother(gear int, mother []float64) DecodeResult {
 	return finishMother(gear, nil, mother)
 }
 
-// ControlFrame is a decoded 32-bit control payload.
+// ControlFrame is a decoded 48-bit control payload.
+// ACK/NAK carry a selective bitmap: bit i set means burst slot i decoded.
 type ControlFrame struct {
-	Type    byte
-	Session byte
-	Seq     byte
-	SNR     int
-	Gear    byte
-	Extra   byte
+	Type     byte
+	Session  byte
+	Seq      byte
+	SACK     byte
+	SNR      int
+	Gear     byte
+	BurstLen byte
+	Extra    byte
 }
 
 // EncodeControl builds chirp + 16-FSK control frame.
 func EncodeControl(c ControlFrame) []float64 {
 	payload := packControlBits(c)
 	crc := fec.CRC16Bits(payload)
-	bits := make([]byte, 48)
+	bits := make([]byte, proto.CtrlPayloadBits+proto.CtrlCRCBits)
 	copy(bits, payload)
 	for i := 0; i < 16; i++ {
-		bits[32+i] = byte((crc >> (15 - i)) & 1)
+		bits[proto.CtrlPayloadBits+i] = byte((crc >> (15 - i)) & 1)
 	}
 	coded := fec.ConvEncode(bits)
 	pre := sync.Preamble(txRMS)
@@ -246,17 +262,28 @@ func EncodeControl(c ControlFrame) []float64 {
 }
 
 func packControlBits(c ControlFrame) []byte {
-	bits := make([]byte, 32)
+	bits := make([]byte, proto.CtrlPayloadBits)
 	put := func(off, n int, v uint) {
 		for i := 0; i < n; i++ {
 			bits[off+i] = byte((v >> uint(n-1-i)) & 1)
 		}
 	}
+	sack := c.SACK
+	burst := c.BurstLen
+	if burst == 0 {
+		burst = 1
+	}
+	if sack == 0 && (c.Type == proto.FrameACK || c.Type == proto.FrameCONACK) {
+		sack = 0x01
+	}
 	put(0, 8, uint(c.Type))
 	put(8, 8, uint(c.Session))
 	put(16, 8, uint(c.Seq))
-	put(24, 4, uint(snrToCode(c.SNR)))
-	put(28, 4, uint(c.Gear&15))
+	put(24, 8, uint(sack))
+	put(32, 4, uint(snrToCode(c.SNR)))
+	put(36, 4, uint(c.Gear&15))
+	put(40, 4, uint(burst&15))
+	put(44, 4, uint(c.Extra&15))
 	return bits
 }
 
@@ -268,12 +295,19 @@ func unpackControlBits(bits []byte) ControlFrame {
 		}
 		return v
 	}
+	burst := byte(get(40, 4))
+	if burst == 0 {
+		burst = 1
+	}
 	return ControlFrame{
-		Type:    byte(get(0, 8)),
-		Session: byte(get(8, 8)),
-		Seq:     byte(get(16, 8)),
-		SNR:     codeToSNR(int(get(24, 4))),
-		Gear:    byte(get(28, 4)),
+		Type:     byte(get(0, 8)),
+		Session:  byte(get(8, 8)),
+		Seq:      byte(get(16, 8)),
+		SACK:     byte(get(24, 8)),
+		SNR:      codeToSNR(int(get(32, 4))),
+		Gear:     byte(get(36, 4)),
+		BurstLen: burst,
+		Extra:    byte(get(44, 4)),
 	}
 }
 
@@ -313,15 +347,16 @@ func DecodeControl(samples []float64) (ControlFrame, bool) {
 		return ControlFrame{}, false
 	}
 	llr := DemodFSK(body[:need], proto.CtrlSymSamp)
-	bits := fec.ConvDecode(llr, 48)
-	if len(bits) < 48 {
+	nInfo := proto.CtrlPayloadBits + proto.CtrlCRCBits
+	bits := fec.ConvDecode(llr, nInfo)
+	if len(bits) < nInfo {
 		return ControlFrame{}, false
 	}
-	payload := bits[:32]
+	payload := bits[:proto.CtrlPayloadBits]
 	crc := fec.CRC16Bits(payload)
 	var got uint16
 	for i := 0; i < 16; i++ {
-		got = (got << 1) | uint16(bits[32+i]&1)
+		got = (got << 1) | uint16(bits[proto.CtrlPayloadBits+i]&1)
 	}
 	if got != crc {
 		return ControlFrame{}, false

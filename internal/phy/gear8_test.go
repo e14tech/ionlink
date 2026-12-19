@@ -19,8 +19,14 @@ func TestGear8RoundTripAndSoftDemap(t *testing.T) {
 	if !dec.OK || string(dec.Payload) != string(payload) {
 		t.Fatalf("gear 8 decode ok=%v payload=%q", dec.OK, dec.Payload)
 	}
-	if proto.DataOFDMSymbols(8) != 6 {
-		t.Fatalf("gear 8 data symbols %d, want 6", proto.DataOFDMSymbols(8))
+	if proto.DataOFDMSymbols(8) != 5 {
+		t.Fatalf("gear 8 data symbols %d, want 5", proto.DataOFDMSymbols(8))
+	}
+	if proto.Gears[8].DataCar != 26 || proto.Gears[8].Reserved != 10 {
+		t.Fatalf("gear 8 carriers data=%d reserved=%d", proto.Gears[8].DataCar, proto.Gears[8].Reserved)
+	}
+	if proto.Gears[8].Rate != "3/4" || proto.Gears[8].TxBits != 768 {
+		t.Fatalf("gear 8 rate %s tx %d, want R=3/4 768 bits", proto.Gears[8].Rate, proto.Gears[8].TxBits)
 	}
 }
 

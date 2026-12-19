@@ -39,7 +39,7 @@ func TestTNCCommandAndDataPorts(t *testing.T) {
 		}
 		return strings.TrimSpace(resp)
 	}
-	if got := send("VERSION"); !strings.Contains(got, "0.2.0") {
+	if got := send("VERSION"); !strings.Contains(got, "0.3.0") {
 		t.Fatalf("VERSION %q", got)
 	}
 	if got := send("COMP OFF"); got != "OK" {

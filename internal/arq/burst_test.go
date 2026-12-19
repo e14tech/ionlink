@@ -1,0 +1,189 @@
+package arq
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/e14tech/ionlink/internal/channel"
+	"github.com/e14tech/ionlink/internal/phy"
+)
+
+func TestMultiCodewordBurstDelivery(t *testing.T) {
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 11, NoCompress: true})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 11, NoCompress: true})
+	a.Connect("KE0AAA", "KE0BBB")
+	payload := bytes.Repeat([]byte("burst-payload-"), 30)
+	wrote := false
+	maxBurst := 0
+	for step := 0; step < 80; step++ {
+		exchangeOnce(a, b)
+		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
+			a.Write(payload)
+			wrote = true
+		}
+		if a.LastBurst > maxBurst {
+			maxBurst = a.LastBurst
+		}
+		if b.RxAvailable() >= len(payload) {
+			break
+		}
+	}
+	got := make([]byte, len(payload)+8)
+	n := b.Read(got)
+	if n < len(payload) || !bytes.Equal(got[:len(payload)], payload) {
+		t.Fatalf("payload mismatch n=%d", n)
+	}
+	if maxBurst < 2 {
+		t.Fatalf("expected multi-codeword burst, max LastBurst=%d", maxBurst)
+	}
+}
+
+func TestSelectiveRetransmitDroppedCodeword(t *testing.T) {
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 16, Session: 12, NoCompress: true, MaxBurst: 4})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 16, Session: 12, NoCompress: true, MaxBurst: 4})
+	a.Connect("KE0AAA", "KE0BBB")
+	payload := bytes.Repeat([]byte("selective-arq-"), 24)
+	wrote := false
+	dropped := false
+	retryBurst := 0
+	for step := 0; step < 100; step++ {
+		tx := a.PullTX()
+		if len(tx) > 0 {
+			if wrote && !dropped && a.LastBurst >= 2 {
+				// Erase the second codeword in the burst so only that slot fails.
+				one := phy.FrameSamples(a.Gear())
+				if one < 1 {
+					one = len(tx) / a.LastBurst
+				}
+				start := one
+				end := start + one
+				if end > len(tx) {
+					end = len(tx)
+				}
+				for i := start; i < end; i++ {
+					tx[i] = 0
+				}
+				dropped = true
+			} else if dropped && a.LastBurst > 0 && retryBurst == 0 && len(tx) > phy.ControlSamples() {
+				retryBurst = a.LastBurst
+			}
+			b.PushRX(tx)
+		}
+		if txb := b.PullTX(); len(txb) > 0 {
+			a.PushRX(txb)
+		}
+		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
+			a.Write(payload)
+			wrote = true
+		}
+		if b.RxAvailable() >= len(payload) {
+			break
+		}
+	}
+	got := make([]byte, len(payload)+8)
+	n := b.Read(got)
+	if n < len(payload) || !bytes.Equal(got[:len(payload)], payload) {
+		t.Fatalf("selective delivery failed n=%d dropped=%v", n, dropped)
+	}
+	if !dropped {
+		t.Fatal("did not drop a codeword")
+	}
+	if retryBurst == 0 {
+		t.Fatal("expected a selective retransmission burst")
+	}
+	if retryBurst >= 4 {
+		t.Fatalf("selective retry resent %d codewords, want fewer than the original burst", retryBurst)
+	}
+}
+
+func TestQRNBurstFallback(t *testing.T) {
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 32, Session: 13, NoCompress: true})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 32, Session: 13, NoCompress: true})
+	a.Connect("KE0AAA", "KE0BBB")
+	payload := bytes.Repeat([]byte("qrn-fallback-"), 20)
+	wrote := false
+	seed := int64(21)
+	sawMulti := false
+	sawSingle := false
+	for step := 0; step < 200; step++ {
+		harsh := wrote && step >= 8 && step < 24
+		pump := func(src, dst *Engine) {
+			tx := src.PullTX()
+			if len(tx) == 0 {
+				return
+			}
+			seed++
+			cfg := channel.Config{SNRDb: 14, Seed: seed}
+			if harsh {
+				cfg.SNRDb = 10
+				cfg.QRN = true
+				cfg.QSB = true
+			}
+			dst.PushRX(channel.Apply(tx, cfg))
+		}
+		pump(a, b)
+		pump(b, a)
+		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
+			a.Write(payload)
+			wrote = true
+		}
+		if a.LastBurst >= 2 {
+			sawMulti = true
+		}
+		if sawMulti && a.LastBurst == 1 {
+			sawSingle = true
+		}
+		if b.RxAvailable() >= len(payload) && sawSingle {
+			break
+		}
+	}
+	got := make([]byte, len(payload)+8)
+	n := b.Read(got)
+	if n < len(payload) || !bytes.Equal(got[:len(payload)], payload) {
+		t.Fatalf("fallback delivery failed n=%d multi=%v single=%v", n, sawMulti, sawSingle)
+	}
+	if !sawSingle {
+		t.Fatalf("expected fallback to single-codeword bursts, last=%d multi=%v", a.LastBurst, sawMulti)
+	}
+}
+
+func TestBurstThroughputBeatsSingleFrame(t *testing.T) {
+	payload := bytes.Repeat([]byte("throughput-block-"), 40)
+	burstSamples, burstOK := runThroughput(payload, 0)
+	singleSamples, singleOK := runThroughput(payload, 1)
+	if !burstOK || !singleOK {
+		t.Fatalf("delivery burst=%v single=%v", burstOK, singleOK)
+	}
+	if burstSamples >= singleSamples {
+		t.Fatalf("burst ARQ used %d samples, single-frame used %d; burst should be cheaper", burstSamples, singleSamples)
+	}
+	t.Logf("burst samples=%d single samples=%d ratio=%.2f", burstSamples, singleSamples, float64(singleSamples)/float64(burstSamples))
+}
+
+func runThroughput(payload []byte, maxBurst int) (int, bool) {
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 14, NoCompress: true, MaxBurst: maxBurst})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 14, NoCompress: true, MaxBurst: maxBurst})
+	a.Connect("KE0AAA", "KE0BBB")
+	wrote := false
+	samples := 0
+	for step := 0; step < 200; step++ {
+		if tx := a.PullTX(); len(tx) > 0 {
+			samples += len(tx)
+			b.PushRX(tx)
+		}
+		if tx := b.PullTX(); len(tx) > 0 {
+			samples += len(tx)
+			a.PushRX(tx)
+		}
+		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
+			a.Write(payload)
+			wrote = true
+		}
+		if b.RxAvailable() >= len(payload) {
+			got := make([]byte, len(payload)+4)
+			n := b.Read(got)
+			return samples, n >= len(payload) && bytes.Equal(got[:len(payload)], payload)
+		}
+	}
+	return samples, false
+}

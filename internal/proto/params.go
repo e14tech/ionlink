@@ -2,7 +2,7 @@
 package proto
 
 const (
-	Version = "0.2.0"
+	Version = "0.3.0"
 
 	SampleRate = 12000
 	FFTSize    = 256
@@ -33,9 +33,9 @@ const (
 	LDPCNLong  = 1152
 
 	CRC32Size = 4
-	HeaderLen = 5 // type/COMP, session, seq, length/RV, gear
+	HeaderLen = 5 // type/COMP, session, seq, length/RV, gear/burst
 
-	// Header flag bits (v0.2).
+	// Header flag bits (v0.3).
 	CompFlag   = 0x80 // Type byte bit 7: payload is zstd-compressed
 	TypeMask   = 0x7f
 	RVShift    = 6    // Length byte bits 7–6: HARQ redundancy version 0–3
@@ -43,14 +43,15 @@ const (
 	MaxGear    = 8
 	MaxRV      = 3
 	MaxUserLen = 512 // decompressed user bytes per frame (zip-bomb cap)
+	MaxBurst   = 8   // maximum data codewords in one TX burst
 
 	Gear0FSKSymbols = 144 // 576 coded bits / 4 bits per 16-FSK symbol
 	Gear0SymSamp    = 240 // 20 ms
-	CtrlSymSamp     = 36  // 3 ms; control burst is 242 ms including the chirp
-	CtrlCodedBits   = 216 // (48 payload+CRC + 6 tail) * 4
-	CtrlFSKSymbols  = 54
+	CtrlSymSamp     = 36  // 3 ms; control burst is 290 ms including the chirp
+	CtrlCodedBits   = 280 // (64 payload+CRC + 6 tail) * 4
+	CtrlFSKSymbols  = 70
 
-	CtrlPayloadBits = 32
+	CtrlPayloadBits = 48
 	CtrlCRCBits     = 16
 
 	MaxCallLen = 6
@@ -76,23 +77,24 @@ type Gear struct {
 	TxBits     int
 	DataCar    int
 	BitsPerCar int
+	Reserved   int // peak-reduction tones taken from the data-carrier set
 	OFDM       bool
 }
 
-// Gears is the v0.2 implemented ladder (0–8).
+// Gears is the v0.3 implemented ladder (0–8).
 var Gears = []Gear{
-	{0, "Survival 16-FSK R=1/2", 500, "16-FSK", "1/2", LDPCNShort, 288, 576, 0, 4, false},
-	{1, "500 Hz BPSK R=1/2", 500, "BPSK", "1/2", LDPCNShort, 288, 576, 7, 1, true},
-	{2, "500 Hz QPSK R=1/2", 500, "QPSK", "1/2", LDPCNShort, 288, 576, 7, 2, true},
-	{3, "2300 Hz BPSK R=1/2", 2300, "BPSK", "1/2", LDPCNLong, 576, 1152, 36, 1, true},
-	{4, "2300 Hz QPSK R=1/2", 2300, "QPSK", "1/2", LDPCNLong, 576, 1152, 36, 2, true},
-	{5, "2300 Hz QPSK R=3/4", 2300, "QPSK", "3/4", LDPCNLong, 576, 768, 36, 2, true},
-	{6, "2300 Hz 8PSK R=3/4", 2300, "8PSK", "3/4", LDPCNLong, 576, 768, 36, 3, true},
-	{7, "2300 Hz 16QAM R=3/4", 2300, "16QAM", "3/4", LDPCNLong, 576, 768, 36, 4, true},
-	{8, "2300 Hz 64QAM R=1/2", 2300, "64QAM", "1/2", LDPCNLong, 576, 1152, 36, 6, true},
+	{0, "Survival 16-FSK R=1/2", 500, "16-FSK", "1/2", LDPCNShort, 288, 576, 0, 4, 0, false},
+	{1, "500 Hz BPSK R=1/2", 500, "BPSK", "1/2", LDPCNShort, 288, 576, 7, 1, 0, true},
+	{2, "500 Hz QPSK R=1/2", 500, "QPSK", "1/2", LDPCNShort, 288, 576, 7, 2, 0, true},
+	{3, "2300 Hz BPSK R=1/2", 2300, "BPSK", "1/2", LDPCNLong, 576, 1152, 36, 1, 0, true},
+	{4, "2300 Hz QPSK R=1/2", 2300, "QPSK", "1/2", LDPCNLong, 576, 1152, 36, 2, 0, true},
+	{5, "2300 Hz QPSK R=3/4", 2300, "QPSK", "3/4", LDPCNLong, 576, 768, 36, 2, 0, true},
+	{6, "2300 Hz 8PSK R=3/4", 2300, "8PSK", "3/4", LDPCNLong, 576, 768, 36, 3, 0, true},
+	{7, "2300 Hz 16QAM R=3/4", 2300, "16QAM", "3/4", LDPCNLong, 576, 768, 36, 4, 0, true},
+	{8, "2300 Hz 64QAM R=3/4", 2300, "64QAM", "3/4", LDPCNLong, 576, 768, 26, 6, 10, true},
 }
 
-// Frame types carried in data-frame headers and 32-bit control payloads.
+// Frame types carried in data-frame headers and 48-bit control payloads.
 const (
 	FrameDATA    = 0x01
 	FrameCONNECT = 0x10
@@ -118,6 +120,39 @@ func MaxPayload(gear int) int {
 		n = LenMask
 	}
 	return n
+}
+
+// PackGearBurst encodes gear in bits 3–0 and burst length (1–8) in bits 6–4.
+// A single-codeword burst leaves the gear byte equal to the gear index.
+func PackGearBurst(gear, burstLen int) byte {
+	if burstLen < 1 {
+		burstLen = 1
+	}
+	if burstLen > MaxBurst {
+		burstLen = MaxBurst
+	}
+	return byte(gear&0x0f) | byte(((burstLen-1)&7)<<4)
+}
+
+// UnpackGearBurst decodes the gear/burst header byte.
+func UnpackGearBurst(b byte) (gear, burstLen int) {
+	gear = int(b & 0x0f)
+	burstLen = int((b>>4)&7) + 1
+	return gear, burstLen
+}
+
+// DefaultBurst is the nominal ARQ burst size for a gear before SNR/QRN fallback.
+func DefaultBurst(gear int) int {
+	switch {
+	case gear <= 2:
+		return 1
+	case gear <= 4:
+		return 2
+	case gear <= 6:
+		return 4
+	default:
+		return 8
+	}
 }
 
 // DataOFDMSymbols returns the number of data OFDM symbols needed to carry TxBits
