@@ -432,7 +432,7 @@ func (e *Engine) consumeRX() {
 			e.rxPCM = e.rxPCM[len(e.rxPCM)-proto.SampleRate:]
 			continue
 		}
-		if r.Offset >= len(e.rxPCM) {
+		if r.Offset < 0 || r.Offset >= len(e.rxPCM) {
 			return
 		}
 		// Keep up to 8 samples of pre-roll so multipath timing search can
@@ -452,6 +452,12 @@ func (e *Engine) consumeRX() {
 		// timingDeltas are relative to the detector peak, which now sits
 		// near sample 8 (or r.Offset if the peak was close to the buffer start).
 		peak := r.Offset - start
+		if peak < 0 {
+			peak = 0
+		}
+		if peak > len(aligned) {
+			return
+		}
 
 		// Multipath can move the correlation peak by a few samples. Search a
 		// short window around the detector output before declaring failure.
@@ -569,6 +575,12 @@ func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult
 		}
 	}
 	if !ready {
+		if peak < 0 {
+			peak = 0
+		}
+		if peak > len(aligned) {
+			return phy.DecodeResult{}, 0, false
+		}
 		return e.decodeAnyGear(aligned[peak:])
 	}
 	return dec, need, true
