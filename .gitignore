@@ -1,0 +1,14 @@
+# Binaries
+/ionlink
+/cmd/ionlink/ionlink
+*.exe
+*.test
+*.out
+
+# WAV artifacts from local runs
+*.wav
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/

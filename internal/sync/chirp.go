@@ -1,0 +1,462 @@
+// Package sync generates and detects the IonLink 80 ms up/down chirp preamble.
+package sync
+
+import (
+	"math"
+
+	"github.com/e14tech/ionlink/internal/dsp"
+	"github.com/e14tech/ionlink/internal/proto"
+)
+
+// Result is a successful preamble detection.
+type Result struct {
+	Offset int     // sample index of chirp start
+	CFOHz  float64 // coarse carrier-frequency offset
+	SNRDb  float64 // estimated SNR in dB (2.5 kHz reference, approximate)
+	Peak   float64 // normalized correlation peak
+	Found  bool
+}
+
+func chirpPhase(n, nSamp int, f0, f1 float64) float64 {
+	// Linear chirp phase: integral of 2*pi*f(t).
+	t := float64(n) / float64(proto.SampleRate)
+	T := float64(nSamp) / float64(proto.SampleRate)
+	k := (f1 - f0) / T
+	return 2 * math.Pi * (f0*t + 0.5*k*t*t)
+}
+
+func genChirp(nSamp int, f0, f1, amp float64) []float64 {
+	out := make([]float64, nSamp)
+	for n := 0; n < nSamp; n++ {
+		out[n] = amp * math.Sin(chirpPhase(n, nSamp, f0, f1))
+	}
+	return out
+}
+
+// UpChirp returns the 40 ms 1250→1750 Hz chirp.
+func UpChirp(amp float64) []float64 {
+	return genChirp(proto.ChirpHalfSamp, proto.ChirpHzLo, proto.ChirpHzHi, amp)
+}
+
+// DownChirp returns the 40 ms 1750→1250 Hz chirp.
+func DownChirp(amp float64) []float64 {
+	return genChirp(proto.ChirpHalfSamp, proto.ChirpHzHi, proto.ChirpHzLo, amp)
+}
+
+// Preamble returns the concatenated 80 ms up+down chirp, RMS-normalized to amp.
+func Preamble(amp float64) []float64 {
+	up := UpChirp(1)
+	dn := DownChirp(1)
+	out := make([]float64, 0, proto.ChirpSamples)
+	out = append(out, up...)
+	out = append(out, dn...)
+	dsp.NormalizeRMS(out, amp)
+	return out
+}
+
+func basebandChirp(nSamp int, f0, f1 float64) []complex128 {
+	out := make([]complex128, nSamp)
+	for n := 0; n < nSamp; n++ {
+		// Passband chirp is sin(); mix-down by 1500 Hz yields a complex tone.
+		ph := chirpPhase(n, nSamp, f0, f1) - 2*math.Pi*proto.CenterHz*float64(n)/float64(proto.SampleRate)
+		out[n] = complex(math.Sin(chirpPhase(n, nSamp, f0, f1)), 0) * dsp.Expj(-2*math.Pi*proto.CenterHz*float64(n)/float64(proto.SampleRate))
+		_ = ph
+	}
+	return out
+}
+
+func magCorr(c []complex128) []float64 {
+	out := make([]float64, len(c))
+	for i, v := range c {
+		out[i] = dsp.Mag(v)
+	}
+	return out
+}
+
+func localEnergyC(x []complex128, off, n int) float64 {
+	if off < 0 || off+n > len(x) {
+		return 1
+	}
+	var s float64
+	for i := 0; i < n; i++ {
+		s += dsp.Mag2(x[off+i])
+	}
+	if s == 0 {
+		return 1
+	}
+	return s
+}
+
+func tmplEnergyC(t []complex128) float64 {
+	var s float64
+	for _, v := range t {
+		s += dsp.Mag2(v)
+	}
+	return s
+}
+
+// Detect slides complex baseband matched filters for the up and down chirps.
+// Peak difference yields coarse CFO; peak average yields sample timing.
+func Detect(samples []float64, minPeak float64) Result {
+	need := proto.ChirpSamples
+	if len(samples) < need {
+		return Result{}
+	}
+	bb := dsp.MixDown(samples, float64(proto.SampleRate), proto.CenterHz)
+	up := basebandChirp(proto.ChirpHalfSamp, proto.ChirpHzLo, proto.ChirpHzHi)
+	dn := basebandChirp(proto.ChirpHalfSamp, proto.ChirpHzHi, proto.ChirpHzLo)
+	corrUp := magCorr(dsp.CorrelateComplex(bb, up))
+	corrDn := magCorr(dsp.CorrelateComplex(bb, dn))
+	if len(corrUp) == 0 || len(corrDn) == 0 {
+		return Result{}
+	}
+	upE := math.Sqrt(tmplEnergyC(up))
+	dnE := math.Sqrt(tmplEnergyC(dn))
+
+	const maxShift = 280
+	bestScore := 0.0
+	bestUp, bestDn := 0, 0
+	bestNorm := 0.0
+
+	// Coarse stride search, then local refine. CFO of ±250 Hz shifts each
+	// chirp peak by up to ~240 samples, so the down-chirp window is wide.
+	stride := 4
+	for i := 0; i < len(corrUp); i += stride {
+		expect := i + proto.ChirpHalfSamp
+		lo := expect - maxShift
+		hi := expect + maxShift
+		if lo < 0 {
+			lo = 0
+		}
+		if hi >= len(corrDn) {
+			hi = len(corrDn) - 1
+		}
+		if lo > hi {
+			continue
+		}
+		dnI := lo
+		dnA := corrDn[lo]
+		for j := lo + 1; j <= hi; j++ {
+			if corrDn[j] > dnA {
+				dnA = corrDn[j]
+				dnI = j
+			}
+		}
+		upN := 0.0
+		dnN := 0.0
+		if i+len(up) <= len(bb) {
+			upN = corrUp[i] / (upE*math.Sqrt(localEnergyC(bb, i, len(up))) + 1e-12)
+		}
+		if dnI+len(dn) <= len(bb) {
+			dnN = dnA / (dnE*math.Sqrt(localEnergyC(bb, dnI, len(dn))) + 1e-12)
+		}
+		score := upN + dnN
+		if score > bestScore {
+			bestScore = score
+			bestUp = i
+			bestDn = dnI
+			bestNorm = 0.5 * (upN + dnN)
+		}
+	}
+	// Local refine around the coarse up index.
+	for i := bestUp - stride; i <= bestUp+stride; i++ {
+		if i < 0 || i >= len(corrUp) {
+			continue
+		}
+		expect := i + proto.ChirpHalfSamp
+		lo := expect - maxShift
+		hi := expect + maxShift
+		if lo < 0 {
+			lo = 0
+		}
+		if hi >= len(corrDn) {
+			hi = len(corrDn) - 1
+		}
+		dnI := lo
+		dnA := corrDn[lo]
+		for j := lo + 1; j <= hi; j++ {
+			if corrDn[j] > dnA {
+				dnA = corrDn[j]
+				dnI = j
+			}
+		}
+		upN := corrUp[i] / (upE*math.Sqrt(localEnergyC(bb, i, len(up))) + 1e-12)
+		dnN := dnA / (dnE*math.Sqrt(localEnergyC(bb, dnI, len(dn))) + 1e-12)
+		score := upN + dnN
+		if score > bestScore {
+			bestScore = score
+			bestUp = i
+			bestDn = dnI
+			bestNorm = 0.5 * (upN + dnN)
+		}
+	}
+
+	peak := bestNorm
+	if peak < minPeak {
+		return Result{Peak: peak}
+	}
+
+	start := (bestUp + bestDn - proto.ChirpHalfSamp) / 2
+	if start < 0 {
+		start = 0
+	}
+
+	// n_up = start + 0.96*cfo, n_dn = start + 480 - 0.96*cfo
+	// n_dn - n_up = 480 - 1.92*cfo  => cfo = (delta - 480) / -1.92
+	// Empirical check: positive receive CFO advances the up-chirp peak.
+	delta := float64(bestDn - bestUp)
+	cfo := (delta - float64(proto.ChirpHalfSamp)) / 1.92
+	cfo = refineCFO(samples, start, cfo)
+
+	// Large CFO (±150–250 Hz) weakens the uncompensated matched filter.
+	// Re-search timing and CFO on a local grid around the coarse lock.
+	if peak < 0.80 || math.Abs(cfo) > 120 {
+		start, cfo, peak = searchTimingCFO(samples, start, cfo, peak)
+	}
+
+	// A weak lock on a long buffer is often a false peak inside 16-FSK
+	// payload. Re-scan the whole buffer for the true chirp pair.
+	if peak < 0.90 {
+		if gs, gcfo, gpeak, ok := globalSearch(samples); ok && (peak < 0.50 || gpeak > peak) {
+			start, cfo, peak = gs, gcfo, gpeak
+		}
+	}
+
+	snr := estimateSNR(samples, start, cfo, peak)
+
+	return Result{
+		Offset: start,
+		CFOHz:  cfo,
+		SNRDb:  snr,
+		Peak:   peak,
+		Found:  peak >= minPeak,
+	}
+}
+
+func pairMetric(analytic, tmpl []complex128, st int, cfo float64) float64 {
+	half := proto.ChirpHalfSamp
+	up := analyticMetric(analytic[st:st+half], tmpl[:half], cfo)
+	dn := analyticMetric(analytic[st+half:st+2*half], tmpl[half:], cfo)
+	// A true preamble lights up both chirps. Noise spikes usually hit only one.
+	if up < dn {
+		return up
+	}
+	return dn
+}
+
+func globalSearch(samples []float64) (int, float64, float64, bool) {
+	if len(samples) < proto.ChirpSamples {
+		return 0, 0, 0, false
+	}
+	tmpl := analyticPreamble()
+	analytic := dsp.Hilbert(samples)
+	bestStart := 0
+	bestCFO := 0.0
+	bestMet := -1.0
+	last := len(analytic) - proto.ChirpSamples
+	for st := 0; st <= last; st += 8 {
+		for df := -250.0; df <= 250.0; df += 10 {
+			m := pairMetric(analytic, tmpl, st, df)
+			if m > bestMet {
+				bestMet = m
+				bestStart = st
+				bestCFO = df
+			}
+		}
+	}
+	for st := bestStart - 16; st <= bestStart+16; st++ {
+		if st < 0 || st+proto.ChirpSamples > len(analytic) {
+			continue
+		}
+		for df := bestCFO - 25; df <= bestCFO+25; df += 1 {
+			m := pairMetric(analytic, tmpl, st, df)
+			if m > bestMet {
+				bestMet = m
+				bestStart = st
+				bestCFO = df
+			}
+		}
+	}
+	e, te := 0.0, 0.0
+	for i := 0; i < proto.ChirpSamples; i++ {
+		e += dsp.Mag2(analytic[bestStart+i])
+		te += dsp.Mag2(tmpl[i])
+	}
+	peak := 0.0
+	if e > 0 && te > 0 {
+		peak = math.Sqrt(analyticMetric(analytic[bestStart:bestStart+proto.ChirpSamples], tmpl, bestCFO)) / math.Sqrt(e*te)
+	}
+	if peak < 0.08 {
+		return 0, 0, peak, false
+	}
+	return bestStart, refineCFO(samples, bestStart, bestCFO), peak, true
+}
+
+func searchTimingCFO(samples []float64, startGuess int, cfoGuess, peakGuess float64) (int, float64, float64) {
+	tmpl := analyticPreamble()
+	analytic := dsp.Hilbert(samples)
+	bestStart := startGuess
+	bestCFO := cfoGuess
+	bestMet := -1.0
+	lo := startGuess - 400
+	hi := startGuess + 400
+	if lo < 0 {
+		lo = 0
+	}
+	if hi > len(samples)-proto.ChirpSamples {
+		hi = len(samples) - proto.ChirpSamples
+	}
+	if hi < lo {
+		return startGuess, cfoGuess, peakGuess
+	}
+	for st := lo; st <= hi; st += 4 {
+		if st+proto.ChirpSamples > len(analytic) {
+			break
+		}
+		seg := analytic[st : st+proto.ChirpSamples]
+		for df := -250.0; df <= 250.0; df += 10 {
+			m := analyticMetric(seg, tmpl, df)
+			if m > bestMet {
+				bestMet = m
+				bestStart = st
+				bestCFO = df
+			}
+		}
+	}
+	for st := bestStart - 4; st <= bestStart+4; st++ {
+		if st < 0 || st+proto.ChirpSamples > len(analytic) {
+			continue
+		}
+		seg := analytic[st : st+proto.ChirpSamples]
+		for df := bestCFO - 10; df <= bestCFO+10; df += 0.5 {
+			m := analyticMetric(seg, tmpl, df)
+			if m > bestMet {
+				bestMet = m
+				bestStart = st
+				bestCFO = df
+			}
+		}
+	}
+	e := 0.0
+	te := 0.0
+	if bestStart+proto.ChirpSamples <= len(analytic) {
+		for i := 0; i < proto.ChirpSamples; i++ {
+			e += dsp.Mag2(analytic[bestStart+i])
+			te += dsp.Mag2(tmpl[i])
+		}
+	}
+	peak := peakGuess
+	if e > 0 && te > 0 {
+		peak = math.Sqrt(bestMet) / math.Sqrt(e*te)
+	}
+	if peak < peakGuess && peakGuess > 0.8 {
+		return startGuess, cfoGuess, peakGuess
+	}
+	return bestStart, bestCFO, peak
+}
+
+func analyticPreamble() []complex128 {
+	return dsp.Hilbert(Preamble(1))
+}
+
+func analyticMetric(seg, tmpl []complex128, cfo float64) float64 {
+	n := len(seg)
+	if len(tmpl) < n {
+		n = len(tmpl)
+	}
+	var acc complex128
+	w := -2 * math.Pi * cfo / float64(proto.SampleRate)
+	for i := 0; i < n; i++ {
+		acc += seg[i] * dsp.Expj(w*float64(i)) * dsp.Conj(tmpl[i])
+	}
+	return dsp.Mag2(acc)
+}
+
+func refineCFO(samples []float64, start int, coarse float64) float64 {
+	if start < 0 || start+proto.ChirpSamples > len(samples) {
+		return coarse
+	}
+	seg := dsp.Hilbert(samples[start : start+proto.ChirpSamples])
+	tmpl := analyticPreamble()
+	best := coarse
+	bestMet := -1.0
+	for df := coarse - 4; df <= coarse+4; df += 0.25 {
+		met := analyticMetric(seg, tmpl, df)
+		if met > bestMet {
+			bestMet = met
+			best = df
+		}
+	}
+	return best
+}
+
+func estimateSNR(samples []float64, start int, cfo, peak float64) float64 {
+	// Fit the known preamble, treat the residual as noise, and quote SNR
+	// in the 2.5 kHz reference bandwidth used by the gear table.
+	if start >= 0 && start+proto.ChirpSamples <= len(samples) {
+		seg := samples[start : start+proto.ChirpSamples]
+		if math.Abs(cfo) > 0.05 {
+			seg = ApplyCFOCorrection(seg, cfo)
+		}
+		tmpl := Preamble(1)
+		var dot, tt float64
+		for i := 0; i < proto.ChirpSamples; i++ {
+			dot += seg[i] * tmpl[i]
+			tt += tmpl[i] * tmpl[i]
+		}
+		if tt > 0 {
+			gain := dot / tt
+			var sig, noise float64
+			for i := 0; i < proto.ChirpSamples; i++ {
+				s := gain * tmpl[i]
+				d := seg[i] - s
+				sig += s * s
+				noise += d * d
+			}
+			sig /= float64(proto.ChirpSamples)
+			noise /= float64(proto.ChirpSamples)
+			if noise < 1e-12 {
+				noise = 1e-12
+			}
+			// Residual noise is measured across Fs/2 = 6 kHz. Scale to 2.5 kHz.
+			noise2500 := noise * (2500.0 / 6000.0)
+			db := 10 * math.Log10(sig/noise2500+1e-12)
+			if db > 40 {
+				db = 40
+			}
+			if db < -30 {
+				db = -30
+			}
+			return db
+		}
+	}
+	if peak <= 0 {
+		return -30
+	}
+	if peak >= 0.999 {
+		peak = 0.999
+	}
+	snrLin := peak * peak / (1 - peak*peak + 1e-9)
+	db := 10 * math.Log10(snrLin+1e-12)
+	if db > 40 {
+		db = 40
+	}
+	if db < -30 {
+		db = -30
+	}
+	return db
+}
+
+// ApplyCFOCorrection mixes a real passband buffer by -cfoHz around 0 Hz
+// (i.e. a frequency shift of the whole spectrum). For small HF CFOs this is
+// implemented as a time-domain heterodyne using a Hilbert analytic signal.
+func ApplyCFOCorrection(samples []float64, cfoHz float64) []float64 {
+	if cfoHz == 0 || len(samples) == 0 {
+		out := make([]float64, len(samples))
+		copy(out, samples)
+		return out
+	}
+	analytic := dsp.Hilbert(samples)
+	dsp.ApplyCFO(analytic, float64(proto.SampleRate), cfoHz)
+	return dsp.RealPart(analytic)
+}
