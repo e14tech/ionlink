@@ -2,7 +2,7 @@
 package proto
 
 const (
-	Version = "0.3.0"
+	Version = "0.3.1"
 
 	SampleRate = 12000
 	FFTSize    = 256

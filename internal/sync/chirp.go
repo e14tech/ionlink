@@ -95,6 +95,52 @@ func tmplEnergyC(t []complex128) float64 {
 	return s
 }
 
+// downChirpWindow returns the inclusive corrDn index range searched for the
+// down-chirp peak associated with up-chirp index i. ok is false when the
+// window is empty after clamping to the correlation buffer.
+func downChirpWindow(i, corrLen, maxShift int) (lo, hi int, ok bool) {
+	if corrLen <= 0 {
+		return 0, 0, false
+	}
+	expect := i + proto.ChirpHalfSamp
+	lo = expect - maxShift
+	hi = expect + maxShift
+	if lo < 0 {
+		lo = 0
+	}
+	if hi >= corrLen {
+		hi = corrLen - 1
+	}
+	if lo > hi {
+		return 0, 0, false
+	}
+	return lo, hi, true
+}
+
+func peakIndex(corr []float64, lo, hi int) (int, float64) {
+	if len(corr) == 0 {
+		return 0, 0
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi >= len(corr) {
+		hi = len(corr) - 1
+	}
+	if lo > hi {
+		return 0, 0
+	}
+	idx := lo
+	val := corr[lo]
+	for j := lo + 1; j <= hi; j++ {
+		if corr[j] > val {
+			val = corr[j]
+			idx = j
+		}
+	}
+	return idx, val
+}
+
 // Detect slides complex baseband matched filters for the up and down chirps.
 // Peak difference yields coarse CFO; peak average yields sample timing.
 func Detect(samples []float64, minPeak float64) Result {
@@ -121,27 +167,12 @@ func Detect(samples []float64, minPeak float64) Result {
 	// Coarse stride search, then local refine. CFO of ±250 Hz shifts each
 	// chirp peak by up to ~240 samples, so the down-chirp window is wide.
 	stride := 4
-	for i := 0; i < len(corrUp); i += stride {
-		expect := i + proto.ChirpHalfSamp
-		lo := expect - maxShift
-		hi := expect + maxShift
-		if lo < 0 {
-			lo = 0
+	scoreAt := func(i int) (score, norm float64, dnI int, ok bool) {
+		lo, hi, windowOK := downChirpWindow(i, len(corrDn), maxShift)
+		if !windowOK {
+			return 0, 0, 0, false
 		}
-		if hi >= len(corrDn) {
-			hi = len(corrDn) - 1
-		}
-		if lo > hi {
-			continue
-		}
-		dnI := lo
-		dnA := corrDn[lo]
-		for j := lo + 1; j <= hi; j++ {
-			if corrDn[j] > dnA {
-				dnA = corrDn[j]
-				dnI = j
-			}
-		}
+		dnI, dnA := peakIndex(corrDn, lo, hi)
 		upN := 0.0
 		dnN := 0.0
 		if i+len(up) <= len(bb) {
@@ -150,44 +181,35 @@ func Detect(samples []float64, minPeak float64) Result {
 		if dnI+len(dn) <= len(bb) {
 			dnN = dnA / (dnE*math.Sqrt(localEnergyC(bb, dnI, len(dn))) + 1e-12)
 		}
-		score := upN + dnN
+		return upN + dnN, 0.5 * (upN + dnN), dnI, true
+	}
+	for i := 0; i < len(corrUp); i += stride {
+		score, norm, dnI, ok := scoreAt(i)
+		if !ok {
+			continue
+		}
 		if score > bestScore {
 			bestScore = score
 			bestUp = i
 			bestDn = dnI
-			bestNorm = 0.5 * (upN + dnN)
+			bestNorm = norm
 		}
 	}
-	// Local refine around the coarse up index.
+	// Local refine around the coarse up index. The same down-chirp window
+	// clamp used above is required: near the tail, lo can exceed len(corrDn)-1.
 	for i := bestUp - stride; i <= bestUp+stride; i++ {
 		if i < 0 || i >= len(corrUp) {
 			continue
 		}
-		expect := i + proto.ChirpHalfSamp
-		lo := expect - maxShift
-		hi := expect + maxShift
-		if lo < 0 {
-			lo = 0
+		score, norm, dnI, ok := scoreAt(i)
+		if !ok {
+			continue
 		}
-		if hi >= len(corrDn) {
-			hi = len(corrDn) - 1
-		}
-		dnI := lo
-		dnA := corrDn[lo]
-		for j := lo + 1; j <= hi; j++ {
-			if corrDn[j] > dnA {
-				dnA = corrDn[j]
-				dnI = j
-			}
-		}
-		upN := corrUp[i] / (upE*math.Sqrt(localEnergyC(bb, i, len(up))) + 1e-12)
-		dnN := dnA / (dnE*math.Sqrt(localEnergyC(bb, dnI, len(dn))) + 1e-12)
-		score := upN + dnN
 		if score > bestScore {
 			bestScore = score
 			bestUp = i
 			bestDn = dnI
-			bestNorm = 0.5 * (upN + dnN)
+			bestNorm = norm
 		}
 	}
 
@@ -199,6 +221,9 @@ func Detect(samples []float64, minPeak float64) Result {
 	start := (bestUp + bestDn - proto.ChirpHalfSamp) / 2
 	if start < 0 {
 		start = 0
+	}
+	if start >= len(samples) {
+		start = len(samples) - 1
 	}
 
 	// n_up = start + 0.96*cfo, n_dn = start + 480 - 0.96*cfo
@@ -220,6 +245,13 @@ func Detect(samples []float64, minPeak float64) Result {
 		if gs, gcfo, gpeak, ok := globalSearch(samples); ok && (peak < 0.50 || gpeak > peak) {
 			start, cfo, peak = gs, gcfo, gpeak
 		}
+	}
+
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(samples) {
+		start = len(samples) - 1
 	}
 
 	snr := estimateSNR(samples, start, cfo, peak)

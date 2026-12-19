@@ -2,9 +2,12 @@ package sync
 
 import (
 	"math"
+	"math/rand"
+	"strconv"
 	"testing"
 
 	"github.com/e14tech/ionlink/internal/channel"
+	"github.com/e14tech/ionlink/internal/proto"
 )
 
 func TestChirpCFOAndTiming(t *testing.T) {
@@ -55,4 +58,132 @@ func absInt(x int) int {
 		return -x
 	}
 	return x
+}
+
+func detectNoPanic(t *testing.T, samples []float64, minPeak float64) Result {
+	t.Helper()
+	defer func() {
+		if rec := recover(); rec != nil {
+			t.Fatalf("Detect panicked on %d samples: %v", len(samples), rec)
+		}
+	}()
+	r := Detect(samples, minPeak)
+	if r.Found && (r.Offset < 0 || r.Offset >= len(samples)) {
+		t.Fatalf("Detect offset %d out of range for %d samples", r.Offset, len(samples))
+	}
+	return r
+}
+
+func lastValidUpIndex(n int) int {
+	corrLen := n - proto.ChirpHalfSamp + 1
+	// lo = i + ChirpHalfSamp - maxShift; last i with lo <= corrLen-1.
+	return corrLen - 1 - (proto.ChirpHalfSamp - 280)
+}
+
+func TestDownChirpWindowLiveTail(t *testing.T) {
+	// Live capture on Ubuntu produced a 9120-sample Detect buffer.
+	// CorrelateComplex then yields 8641 lags; the crash indexed corrDn[8641].
+	const liveN = 9120
+	corrLen := liveN - proto.ChirpHalfSamp + 1
+	if corrLen != 8641 {
+		t.Fatalf("corrLen %d, want 8641", corrLen)
+	}
+	lo, hi, ok := downChirpWindow(8440, corrLen, 280)
+	if !ok || lo != 8640 || hi != 8640 {
+		t.Fatalf("i=8440 window lo=%d hi=%d ok=%v", lo, hi, ok)
+	}
+	if _, _, ok := downChirpWindow(8441, corrLen, 280); ok {
+		t.Fatal("i=8441 should have an empty down-chirp window")
+	}
+}
+
+func TestDetectTailBoundsLiveLengths(t *testing.T) {
+	up := UpChirp(0.35)
+	pre := Preamble(0.25)
+	lengths := []int{960, 961, 1024, 1440, 1920, 2048, 4096, 8000, 8639, 8640, 8641, 9120, 9600, 10000, 12000, 12001}
+	for _, n := range lengths {
+		n := n
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			detectNoPanic(t, make([]float64, n), 0.18)
+
+			impulse := make([]float64, n)
+			impulse[n-1] = 1
+			if n > 8 {
+				impulse[n-8] = -0.9
+			}
+			detectNoPanic(t, impulse, 0.18)
+
+			if last := lastValidUpIndex(n); last >= 0 && last+len(up) <= n {
+				tailUp := make([]float64, n)
+				copy(tailUp[last:], up)
+				detectNoPanic(t, tailUp, 0.18)
+			}
+
+			if n >= len(up) {
+				endUp := make([]float64, n)
+				copy(endUp[n-len(up):], up)
+				detectNoPanic(t, endUp, 0.18)
+			}
+
+			if n >= len(pre) {
+				endPre := make([]float64, n)
+				copy(endPre[n-len(pre):], pre)
+				r := detectNoPanic(t, endPre, 0.15)
+				if !r.Found {
+					t.Fatalf("tail preamble not found peak %.3f", r.Peak)
+				}
+			}
+		})
+	}
+}
+
+func TestDetectLive9120CrashBuffer(t *testing.T) {
+	// Exact length from the live-audio panic: index 8641 with length 8641.
+	const n = 9120
+	up := UpChirp(0.4)
+	buf := make([]float64, n)
+	copy(buf[8440:], up)
+	detectNoPanic(t, buf, 0.18)
+
+	rng := rand.New(rand.NewSource(7))
+	noise := make([]float64, n)
+	for i := range noise {
+		noise[i] = rng.NormFloat64() * 0.08
+	}
+	noise[n-1] = 0.95
+	noise[n-17] = -0.85
+	detectNoPanic(t, noise, 0.18)
+}
+
+func TestDetectNoiseStreamingChunks(t *testing.T) {
+	rng := rand.New(rand.NewSource(11))
+	var stream []float64
+	chunkSizes := []int{160, 240, 360, 480, 512, 1200}
+	for _, chunk := range chunkSizes {
+		for step := 0; step < 8; step++ {
+			part := make([]float64, chunk)
+			for i := range part {
+				part[i] = rng.NormFloat64() * 0.1
+			}
+			if step == 5 && chunk > 4 {
+				part[chunk-1] = 0.8
+				part[0] = -0.7
+			}
+			stream = append(stream, part...)
+			if len(stream) >= proto.ChirpSamples {
+				detectNoPanic(t, stream, 0.18)
+			}
+			if len(stream) > proto.SampleRate {
+				stream = append([]float64(nil), stream[len(stream)-proto.ChirpSamples*2:]...)
+			}
+		}
+	}
+
+	for _, n := range []int{1024, 1920, 4096, 9120, 12000} {
+		noise := make([]float64, n)
+		for i := range noise {
+			noise[i] = rng.NormFloat64() * 0.12
+		}
+		detectNoPanic(t, noise, 0.18)
+	}
 }
