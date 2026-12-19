@@ -14,6 +14,7 @@ import (
 
 	"github.com/e14tech/ionlink/internal/arq"
 	"github.com/e14tech/ionlink/internal/proto"
+	"github.com/e14tech/ionlink/internal/rig"
 )
 
 // Server is a VARA/ARDOP-inspired host interface.
@@ -28,6 +29,9 @@ type Server struct {
 	dataConn net.Conn
 	closed   bool
 	stop     chan struct{}
+
+	Rig     rig.Controller
+	PTTMode string
 }
 
 // Listen starts the command and data ports. dataPort 0 means cmdPort+1.
@@ -219,6 +223,65 @@ func (s *Server) exec(line string) string {
 		return "OK"
 	case "BUFFER":
 		return "BUFFER " + strconv.Itoa(s.Engine.Buffer())
+	case "GEAR":
+		return "GEAR " + strconv.Itoa(s.Engine.Gear())
+	case "SNR":
+		return fmt.Sprintf("SNR %.1f", s.Engine.SNR())
+	case "COMP":
+		if len(fields) < 2 {
+			if s.Engine.Compressed() {
+				return "COMP 1"
+			}
+			return "COMP 0"
+		}
+		on := strings.ToUpper(fields[1]) == "ON" || fields[1] == "1"
+		s.Engine.SetCompress(on)
+		return "OK"
+	case "PTT":
+		if len(fields) < 2 {
+			return "ERR PTT"
+		}
+		on := strings.ToUpper(fields[1]) == "ON"
+		if s.Rig != nil {
+			if err := s.Rig.SetPTT(on); err != nil {
+				return "ERR PTT " + err.Error()
+			}
+		}
+		if on {
+			return "PTT ON"
+		}
+		return "PTT OFF"
+	case "PTTMODE":
+		if len(fields) < 2 {
+			if s.PTTMode == "" {
+				return "PTTMODE NONE"
+			}
+			return "PTTMODE " + strings.ToUpper(s.PTTMode)
+		}
+		mode, err := rig.ParseMode(fields[1])
+		if err != nil {
+			return "ERR PTTMODE"
+		}
+		s.PTTMode = string(mode)
+		return "OK"
+	case "VFO":
+		if s.Rig == nil {
+			return "ERR VFO"
+		}
+		v, err := s.Rig.GetVFO()
+		if err != nil {
+			return "ERR VFO"
+		}
+		return "VFO " + v
+	case "RIGMODE":
+		if s.Rig == nil {
+			return "ERR RIGMODE"
+		}
+		v, err := s.Rig.GetMode()
+		if err != nil {
+			return "ERR RIGMODE"
+		}
+		return "RIGMODE " + v
 	default:
 		return "ERR UNKNOWN"
 	}

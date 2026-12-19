@@ -210,6 +210,9 @@ func ModulateOFDM(bits []byte, gear int, amp float64) []float64 {
 		// Per-symbol ICF ends on the out-of-band filter and IFFT.
 		if mode.BWHz == 500 {
 			dsp.ICFSymbolOS(useful, 5.4, 6, 8, mode.BinLo, mode.BinHi)
+		} else if gear >= 8 {
+			// Skip per-symbol clipping. Frame-level peak cancellation meets
+			// the PAPR mask without collapsing the 64QAM constellation.
 		} else {
 			dsp.ICFSymbolOS(useful, 6.5, 3, 4, mode.BinLo, mode.BinHi)
 		}
@@ -234,6 +237,15 @@ func ModulateOFDM(bits []byte, gear int, amp float64) []float64 {
 				break
 			}
 			dsp.CancelPeaks(out, rms*math.Pow(10, 7.25/20), mode.BinLo, mode.BinHi, 32)
+			dsp.Bandlimit(out, mode.BinLo, mode.BinHi)
+		}
+	} else if gear >= 8 {
+		for pass := 0; pass < 20 && dsp.PAPR(out) > 7.42; pass++ {
+			rms := dsp.RMS(out)
+			if rms == 0 {
+				break
+			}
+			dsp.CancelPeaks(out, rms*math.Pow(10, 7.40/20), mode.BinLo, mode.BinHi, 24)
 			dsp.Bandlimit(out, mode.BinLo, mode.BinHi)
 		}
 	} else {
@@ -296,6 +308,8 @@ func DemodOFDM(samples []float64, gear int) []float64 {
 			H[b] = Hacc[b] / complex(float64(nTrain), 0)
 		}
 	}
+	Htrain := make([]complex128, proto.FFTSize)
+	copy(Htrain, H)
 
 	var llr []float64
 	var noiseAcc float64
@@ -318,6 +332,15 @@ func DemodOFDM(samples []float64, gear int) []float64 {
 			}
 		}
 		H = interpolateH(H, mode, pilots, Hp)
+		if gear >= 8 && mode.BWHz == 2300 {
+			// 64QAM decision regions are tight. The outermost 2300 Hz
+			// pilots sit on the transmit bandlimit transition, so hold
+			// those edge bins at the training estimate.
+			H[mode.BinLo] = Htrain[mode.BinLo]
+			H[mode.BinHi] = Htrain[mode.BinHi]
+			H[mode.BinHi-1] = 0.5*H[mode.BinHi-1] + 0.5*Htrain[mode.BinHi-1]
+			H[mode.BinLo+1] = 0.5*H[mode.BinLo+1] + 0.5*Htrain[mode.BinLo+1]
+		}
 		eq := make([]complex128, len(dbins))
 		for i, b := range dbins {
 			h := H[b]

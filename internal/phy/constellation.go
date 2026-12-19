@@ -42,6 +42,11 @@ func mapSymbol(b []byte, bps int) complex128 {
 		q := qam4Level(b[2], b[3])
 		norm := 1 / math.Sqrt(10)
 		return complex(i*norm, q*norm)
+	case 6: // Gray 64QAM
+		i := qam8Level(b[0], b[1], b[2])
+		q := qam8Level(b[3], b[4], b[5])
+		norm := 1 / math.Sqrt(42)
+		return complex(i*norm, q*norm)
 	default:
 		return 0
 	}
@@ -58,6 +63,28 @@ func qam4Level(b0, b1 byte) float64 {
 		return -1
 	default:
 		return -3
+	}
+}
+
+func qam8Level(b0, b1, b2 byte) float64 {
+	// Gray 8-PAM: 000 +7, 001 +5, 011 +3, 010 +1, 110 −1, 111 −3, 101 −5, 100 −7.
+	switch (b0&1)<<2 | (b1&1)<<1 | (b2 & 1) {
+	case 0:
+		return 7
+	case 1:
+		return 5
+	case 3:
+		return 3
+	case 2:
+		return 1
+	case 6:
+		return -1
+	case 7:
+		return -3
+	case 5:
+		return -5
+	default:
+		return -7
 	}
 }
 
@@ -86,7 +113,9 @@ func demapSymbol(s complex128, bps int, nv float64) []float64 {
 	case 3:
 		return demap8PSK(s, nv)
 	case 4:
-		return demap16QAM(s, nv)
+		return demapQAM(s, 4, nv)
+	case 6:
+		return demapQAM(s, 6, nv)
 	default:
 		return nil
 	}
@@ -120,20 +149,24 @@ func demap8PSK(s complex128, nv float64) []float64 {
 	return []float64{max0[0] - max1[0], max0[1] - max1[1], max0[2] - max1[2]}
 }
 
-func demap16QAM(s complex128, nv float64) []float64 {
-	var max0 [4]float64
-	var max1 [4]float64
-	for i := 0; i < 4; i++ {
+func demapQAM(s complex128, bps int, nv float64) []float64 {
+	n := 1 << bps
+	max0 := make([]float64, bps)
+	max1 := make([]float64, bps)
+	for i := 0; i < bps; i++ {
 		max0[i] = -1e30
 		max1[i] = -1e30
 	}
-	for idx := 0; idx < 16; idx++ {
-		bits := []byte{byte(idx >> 3 & 1), byte(idx >> 2 & 1), byte(idx >> 1 & 1), byte(idx & 1)}
-		p := mapSymbol(bits, 4)
+	bits := make([]byte, bps)
+	for idx := 0; idx < n; idx++ {
+		for b := 0; b < bps; b++ {
+			bits[b] = byte(idx >> (bps - 1 - b) & 1)
+		}
+		p := mapSymbol(bits, bps)
 		dr := real(s) - real(p)
 		di := imag(s) - imag(p)
 		m := -(dr*dr + di*di) / nv
-		for b := 0; b < 4; b++ {
+		for b := 0; b < bps; b++ {
 			if bits[b] == 0 {
 				if m > max0[b] {
 					max0[b] = m
@@ -143,5 +176,9 @@ func demap16QAM(s complex128, nv float64) []float64 {
 			}
 		}
 	}
-	return []float64{max0[0] - max1[0], max0[1] - max1[1], max0[2] - max1[2], max0[3] - max1[3]}
+	out := make([]float64, bps)
+	for b := 0; b < bps; b++ {
+		out[b] = max0[b] - max1[b]
+	}
+	return out
 }

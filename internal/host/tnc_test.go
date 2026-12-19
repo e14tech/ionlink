@@ -39,8 +39,14 @@ func TestTNCCommandAndDataPorts(t *testing.T) {
 		}
 		return strings.TrimSpace(resp)
 	}
-	if got := send("VERSION"); !strings.Contains(got, "0.1.0") {
+	if got := send("VERSION"); !strings.Contains(got, "0.2.0") {
 		t.Fatalf("VERSION %q", got)
+	}
+	if got := send("COMP OFF"); got != "OK" {
+		t.Fatalf("COMP %q", got)
+	}
+	if got := send("PTTMODE VOX"); got != "OK" {
+		t.Fatalf("PTTMODE %q", got)
 	}
 	if got := send("MYCALL KE0CPH"); got != "OK" {
 		t.Fatalf("MYCALL %q", got)
@@ -164,12 +170,19 @@ func mustCmd(t *testing.T, c net.Conn, line string) {
 		t.Fatal(err)
 	}
 	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 64)
-	n, err := c.Read(buf)
-	if err != nil {
-		t.Fatalf("%s: %v", line, err)
-	}
-	if !strings.Contains(string(buf[:n]), "OK") {
-		t.Fatalf("%s -> %q", line, buf[:n])
+	r := bufio.NewReader(c)
+	for {
+		resp, err := r.ReadString('\r')
+		if err != nil {
+			t.Fatalf("%s: %v", line, err)
+		}
+		resp = strings.TrimSpace(resp)
+		if resp == "OK" || strings.HasPrefix(resp, "VERSION") {
+			return
+		}
+		if strings.HasPrefix(resp, "ERR") {
+			t.Fatalf("%s -> %q", line, resp)
+		}
+		// Asynchronous PTT/CONNECTED lines may arrive before OK.
 	}
 }

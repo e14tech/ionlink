@@ -1,8 +1,8 @@
-// Package proto holds IonLink v0.1 wire-protocol constants shared by PHY, FEC, and ARQ.
+// Package proto holds IonLink wire-protocol constants shared by PHY, FEC, and ARQ.
 package proto
 
 const (
-	Version = "0.1.0"
+	Version = "0.2.0"
 
 	SampleRate = 12000
 	FFTSize    = 256
@@ -33,7 +33,16 @@ const (
 	LDPCNLong  = 1152
 
 	CRC32Size = 4
-	HeaderLen = 5 // type, session, seq, payload length, gear
+	HeaderLen = 5 // type/COMP, session, seq, length/RV, gear
+
+	// Header flag bits (v0.2).
+	CompFlag   = 0x80 // Type byte bit 7: payload is zstd-compressed
+	TypeMask   = 0x7f
+	RVShift    = 6    // Length byte bits 7–6: HARQ redundancy version 0–3
+	LenMask    = 0x3f // Length byte bits 5–0: on-air payload length 0–63
+	MaxGear    = 8
+	MaxRV      = 3
+	MaxUserLen = 512 // decompressed user bytes per frame (zip-bomb cap)
 
 	Gear0FSKSymbols = 144 // 576 coded bits / 4 bits per 16-FSK symbol
 	Gear0SymSamp    = 240 // 20 ms
@@ -48,6 +57,11 @@ const (
 
 	DefaultCmdPort  = 8300
 	DefaultDataPort = 8301
+
+	// Zstd dictionary identity published in SPEC.md.
+	DictID     = 0x494C4B32
+	DictSHA256 = "f3b9808263fcea0886a53f32ea21292c10ff950bec6ea47d6fe104adb8a34769"
+	DictSize   = 12371
 )
 
 // Gear describes one rung of the adaptive speed ladder.
@@ -65,7 +79,7 @@ type Gear struct {
 	OFDM       bool
 }
 
-// Gears is the v0.1 implemented ladder (0–7). Gear 8 is reserved.
+// Gears is the v0.2 implemented ladder (0–8).
 var Gears = []Gear{
 	{0, "Survival 16-FSK R=1/2", 500, "16-FSK", "1/2", LDPCNShort, 288, 576, 0, 4, false},
 	{1, "500 Hz BPSK R=1/2", 500, "BPSK", "1/2", LDPCNShort, 288, 576, 7, 1, true},
@@ -75,6 +89,7 @@ var Gears = []Gear{
 	{5, "2300 Hz QPSK R=3/4", 2300, "QPSK", "3/4", LDPCNLong, 576, 768, 36, 2, true},
 	{6, "2300 Hz 8PSK R=3/4", 2300, "8PSK", "3/4", LDPCNLong, 576, 768, 36, 3, true},
 	{7, "2300 Hz 16QAM R=3/4", 2300, "16QAM", "3/4", LDPCNLong, 576, 768, 36, 4, true},
+	{8, "2300 Hz 64QAM R=1/2", 2300, "64QAM", "1/2", LDPCNLong, 576, 1152, 36, 6, true},
 }
 
 // Frame types carried in data-frame headers and 32-bit control payloads.
@@ -89,15 +104,18 @@ const (
 	FrameID      = 0x16
 )
 
-// MaxPayload is the largest user payload that fits in one LDPC information block
-// after the 5-byte header and 4-byte CRC-32C.
+// MaxPayload is the largest on-air payload that fits in one LDPC information block
+// after the 5-byte header and 4-byte CRC-32C. Length is stored in 6 bits (0–63).
 func MaxPayload(gear int) int {
-	if gear < 0 || gear > 7 {
+	if gear < 0 || gear > MaxGear {
 		return 0
 	}
 	n := Gears[gear].InfoBits/8 - HeaderLen - CRC32Size
 	if n < 0 {
 		return 0
+	}
+	if n > LenMask {
+		n = LenMask
 	}
 	return n
 }
@@ -111,4 +129,12 @@ func DataOFDMSymbols(gear int) int {
 	}
 	bps := g.DataCar * g.BitsPerCar
 	return (g.TxBits + bps - 1) / bps
+}
+
+// Rate34 reports whether the gear uses the punctured R=3/4 code.
+func Rate34(gear int) bool {
+	if gear < 0 || gear > MaxGear {
+		return false
+	}
+	return Gears[gear].Rate == "3/4"
 }
