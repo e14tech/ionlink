@@ -502,7 +502,7 @@ func DemodOFDM(samples []float64, gear int) []float64 {
 			}
 		}
 		if gear >= 8 {
-			H = cirInterpolate(H, mode, pilots, Hp, 8)
+			H = cirInterpolate(H, mode, pilots, Hp, 16)
 		} else {
 			H = interpolateH(H, mode, pilots, Hp)
 		}
@@ -541,7 +541,23 @@ func DemodOFDM(samples []float64, gear int) []float64 {
 				nv = 1e-4
 			}
 		}
-		part := SoftDemap(eq, bps, nv)
+		refH2 := medH * medH
+		if refH2 < 1e-8 {
+			refH2 = 1
+		}
+		part := make([]float64, len(eq)*bps)
+		for i, b := range dbins {
+			h2 := dsp.Mag2(H[b])
+			nvk := nv
+			// Soften only faded carriers so AWGN 16/64-QAM decisions stay intact.
+			if h2 < refH2 {
+				nvk = nv * refH2 / (h2 + 1e-8)
+			}
+			if nvk < 1e-4 {
+				nvk = 1e-4
+			}
+			copy(part[i*bps:], demapSymbol(eq[i], bps, nvk))
+		}
 		for i, faded := range fade {
 			if !faded {
 				continue
@@ -597,8 +613,11 @@ func fineCFO(samples []float64) float64 {
 	// For real signals this is biased; use analytic CP correlation.
 	analytic := dsp.Hilbert(samples[:proto.SymbolLen])
 	acc = 0
+	// Schmidl-Cox: conj(CP) * later copy. Positive CFO then yields a
+	// positive angle. The previous CP * conj(later) form inverted the sign
+	// and syncCorrect doubled residual CFO.
 	for n := 0; n < proto.CPLen; n++ {
-		acc += analytic[n] * dsp.Conj(analytic[n+proto.FFTSize])
+		acc += dsp.Conj(analytic[n]) * analytic[n+proto.FFTSize]
 	}
 	ang := math.Atan2(imag(acc), real(acc))
 	// phase = 2*pi*cfo*N/fs => cfo = ang * fs / (2*pi*N)
@@ -617,11 +636,25 @@ func syncCorrect(samples []float64, cfo float64) []float64 {
 func cirInterpolate(prev []complex128, mode Mode, pilots []int, Hp []complex128, taps int) []complex128 {
 	H := make([]complex128, proto.FFTSize)
 	copy(H, prev)
-	if len(pilots) == 0 || taps <= 0 {
+	if taps <= 0 {
 		return H
 	}
-	if taps > len(pilots) {
-		taps = len(pilots)
+	for i, b := range pilots {
+		if i < len(Hp) && Hp[i] != 0 {
+			H[b] = 0.85*Hp[i] + 0.15*prev[b]
+		}
+	}
+	// Fit the CIR from every occupied bin so the tap count is not capped by
+	// the 9-pilot comb. 16 taps ≈ 1.33 ms covers ITU Moderate delay spread.
+	var bins []int
+	for b := mode.BinLo; b <= mode.BinHi; b++ {
+		bins = append(bins, b)
+	}
+	if taps > len(bins) {
+		taps = len(bins)
+	}
+	if taps > 32 {
+		taps = 32
 	}
 	// Normal equations (A^H A) h = A^H y, A[p,l] = exp(-j 2 pi bin_p l / N).
 	ata := make([][]complex128, taps)
@@ -629,14 +662,15 @@ func cirInterpolate(prev []complex128, mode Mode, pilots []int, Hp []complex128,
 	for i := 0; i < taps; i++ {
 		ata[i] = make([]complex128, taps)
 	}
-	for p, bin := range pilots {
+	for _, bin := range bins {
 		var row [32]complex128
 		for l := 0; l < taps; l++ {
 			ang := -2 * math.Pi * float64(bin*l) / float64(proto.FFTSize)
 			row[l] = dsp.Expj(ang)
 		}
+		obs := H[bin]
 		for i := 0; i < taps; i++ {
-			aty[i] += dsp.Conj(row[i]) * Hp[p]
+			aty[i] += dsp.Conj(row[i]) * obs
 			for j := 0; j < taps; j++ {
 				ata[i][j] += dsp.Conj(row[i]) * row[j]
 			}

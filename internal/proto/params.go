@@ -2,7 +2,7 @@
 package proto
 
 const (
-	Version = "0.3.1"
+	Version = "0.4.0"
 
 	SampleRate = 12000
 	FFTSize    = 256
@@ -45,11 +45,18 @@ const (
 	MaxUserLen = 512 // decompressed user bytes per frame (zip-bomb cap)
 	MaxBurst   = 8   // maximum data codewords in one TX burst
 
+	Gear0FSKTones   = 16
 	Gear0FSKSymbols = 144 // 576 coded bits / 4 bits per 16-FSK symbol
-	Gear0SymSamp    = 240 // 20 ms
-	CtrlSymSamp     = 36  // 3 ms; control burst is 290 ms including the chirp
-	CtrlCodedBits   = 280 // (64 payload+CRC + 6 tail) * 4
-	CtrlFSKSymbols  = 70
+	Gear0SymSamp    = 384 // 32 ms; Δf = 31.25 Hz = 1/T, strictly orthogonal
+
+	// Control frames use 8-FSK so 16 ms symbols are exactly orthogonal
+	// (Δf = 62.5 Hz = 1/0.016 s) and longer than HF delay spread and room echo.
+	CtrlFSKTones   = 8
+	CtrlBitsPerSym = 3
+	CtrlSymSamp    = 192 // 16 ms
+	CtrlCodedBits  = 280 // (64 payload+CRC + 6 tail) * 4
+	CtrlPadBits    = 2   // 280 is not divisible by 3; pad to 282
+	CtrlFSKSymbols = 94  // (280+2)/3
 
 	CtrlPayloadBits = 48
 	CtrlCRCBits     = 16

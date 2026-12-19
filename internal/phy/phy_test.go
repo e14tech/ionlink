@@ -119,8 +119,8 @@ func TestControlFrameRoundTrip(t *testing.T) {
 	in := ControlFrame{Type: proto.FrameNAK, Session: 11, Seq: 4, SNR: 3, Gear: 2}
 	wav := EncodeControl(in)
 	ms := float64(len(wav)) * 1000 / float64(proto.SampleRate)
-	if ms < 270 || ms > 310 {
-		t.Fatalf("control frame %.1f ms, want 270–310 ms", ms)
+	if ms < 1500 || ms > 1700 {
+		t.Fatalf("control frame %.1f ms, want 1500–1700 ms", ms)
 	}
 	got, ok := DecodeControl(wav)
 	if !ok {

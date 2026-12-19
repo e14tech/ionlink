@@ -239,11 +239,31 @@ func Detect(samples []float64, minPeak float64) Result {
 		start, cfo, peak = searchTimingCFO(samples, start, cfo, peak)
 	}
 
-	// A weak lock on a long buffer is often a false peak inside 16-FSK
-	// payload. Re-scan the whole buffer for the true chirp pair.
-	if peak < 0.90 {
-		if gs, gcfo, gpeak, ok := globalSearch(samples); ok && (peak < 0.50 || gpeak > peak) {
-			start, cfo, peak = gs, gcfo, gpeak
+	// A weak lock on a long buffer is often a false peak inside FSK
+	// payload. Re-scan the whole buffer for the true chirp pair. On
+	// control-length captures a usable lock (peak ≥ 0.50) is kept so live
+	// streaming does not pay a multi-second global search.
+	if peak < 0.55 {
+		long := len(samples) > 4*proto.ChirpSamples
+		if !long || peak < 0.50 {
+			if gs, gcfo, _, ok := globalSearch(samples); ok {
+				// Compare both locks with the same analytic peak metric.
+				// Replacing whenever peak < 0.50 let a 0.08 candidate
+				// overwrite a valid 0.45 lock and then drop below minPeak.
+				local := candidatePeak(samples, start, cfo)
+				glob := candidatePeak(samples, gs, gcfo)
+				replace := glob > local
+				// A weak lock with an impossible CFO may yield to a global
+				// candidate that is above threshold and inside the ±200 Hz
+				// search window. Never replace a lock with a weaker peak
+				// that would then fall below minPeak.
+				if !replace && peak < 0.50 && glob >= 0.10 && math.Abs(cfo) > 180 && math.Abs(gcfo) <= 180 {
+					replace = true
+				}
+				if replace && glob >= 0.10 {
+					start, cfo, peak = gs, gcfo, glob
+				}
+			}
 		}
 	}
 
@@ -263,6 +283,23 @@ func Detect(samples []float64, minPeak float64) Result {
 		Peak:   peak,
 		Found:  peak >= minPeak,
 	}
+}
+
+func candidatePeak(samples []float64, start int, cfo float64) float64 {
+	if start < 0 || start+proto.ChirpSamples > len(samples) {
+		return 0
+	}
+	tmpl := analyticPreamble()
+	analytic := dsp.Hilbert(samples)
+	e, te := 0.0, 0.0
+	for i := 0; i < proto.ChirpSamples; i++ {
+		e += dsp.Mag2(analytic[start+i])
+		te += dsp.Mag2(tmpl[i])
+	}
+	if e <= 0 || te <= 0 {
+		return 0
+	}
+	return math.Sqrt(analyticMetric(analytic[start:start+proto.ChirpSamples], tmpl, cfo)) / math.Sqrt(e*te)
 }
 
 func pairMetric(analytic, tmpl []complex128, st int, cfo float64) float64 {

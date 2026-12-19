@@ -387,6 +387,34 @@ func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
 	}
 }
 
+func (e *Engine) resetRXSession() {
+	e.rxHARQ = map[byte]*fec.HARQBuffer{}
+	e.rxFail = map[byte]int{}
+	e.rxHold = map[byte][]byte{}
+	e.rxBurstN = 0
+	e.rxBurstG = 0
+	e.rxOpen = false
+	e.rxBase = 0
+	e.harqFails = 0
+}
+
+// harqSeq picks the sequence number used to key a HARQ buffer. A CRC-failed
+// header is trusted only when its sequence sits in the current burst window;
+// otherwise the expected next sequence is used so a missed chirp cannot
+// poison another frame's combining buffer. Sequence 0 is valid on wrap.
+func (e *Engine) harqSeq(dec phy.DecodeResult) byte {
+	expected := e.rxSeq + 1 + byte(e.rxBurstG)
+	seq := dec.Header.Seq
+	window := e.rxBurstN
+	if window < 1 {
+		window = proto.MaxBurst
+	}
+	if seqDelta(seq, e.rxSeq+1) < window {
+		return seq
+	}
+	return expected
+}
+
 func (e *Engine) rxHARQFor(seq byte, gear int) *fec.HARQBuffer {
 	h := e.rxHARQ[seq]
 	if h == nil {

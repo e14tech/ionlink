@@ -126,6 +126,7 @@ func main() {
 		AudioDrain: *pttTail,
 		AGCBlank:   *pttTail + 40*time.Millisecond,
 		NoCompress: *noCompress,
+		ReplyWait:  4 * time.Second,
 	})
 	srv, err := host.Listen(*port, *port+1, eng)
 	if err != nil {
@@ -166,6 +167,10 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 		default:
 		}
 		n, err := stream.Read(rx)
+		if keyed {
+			// Half-duplex: discard capture while the local burst is on air.
+			n = 0
+		}
 		if err == nil && n > 0 {
 			eng.PushRX(rx[:n])
 		}
@@ -178,9 +183,15 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 				}
 			}
 			_ = stream.Write(tx)
-			// Wait for the queued audio to drain plus the configured tail.
+			// Wait for the queued audio to drain plus the configured tail,
+			// draining capture so local speaker audio is not decoded.
 			drain := time.Duration(len(tx)) * time.Second / time.Duration(proto.SampleRate)
-			time.Sleep(drain + tail)
+			deadline := time.Now().Add(drain + tail)
+			for time.Now().Before(deadline) {
+				_, _ = stream.Read(rx)
+				time.Sleep(5 * time.Millisecond)
+			}
+			_, _ = stream.Read(rx)
 			_ = ctrl.SetPTT(false)
 			keyed = false
 		} else {

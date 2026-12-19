@@ -126,7 +126,7 @@ func EncodeDataFrame(gear int, h DataHeader, payload []byte) []float64 {
 	pre := sync.Preamble(txRMS)
 	var body []float64
 	if gear == 0 {
-		body = ModulateFSK(ilv, proto.Gear0SymSamp, txRMS)
+		body = ModulateFSK(ilv, proto.Gear0FSKTones, proto.Gear0SymSamp, txRMS)
 	} else {
 		body = ModulateOFDM(ilv, gear, txRMS)
 	}
@@ -166,7 +166,7 @@ func DecodeDataFrame(samples []float64, gear int, combinedMother []float64) Deco
 		if len(body) < need {
 			return DecodeResult{Gear: gear}
 		}
-		llr = DemodFSK(body[:need], proto.Gear0SymSamp)
+		llr = DemodFSK(body[:need], proto.Gear0FSKTones, proto.Gear0SymSamp)
 	} else {
 		llr = DemodOFDM(body, gear)
 	}
@@ -245,7 +245,7 @@ type ControlFrame struct {
 	Extra    byte
 }
 
-// EncodeControl builds chirp + 16-FSK control frame.
+// EncodeControl builds chirp + 8-FSK control frame.
 func EncodeControl(c ControlFrame) []float64 {
 	payload := packControlBits(c)
 	crc := fec.CRC16Bits(payload)
@@ -256,7 +256,7 @@ func EncodeControl(c ControlFrame) []float64 {
 	}
 	coded := fec.ConvEncode(bits)
 	pre := sync.Preamble(txRMS)
-	body := ModulateFSK(coded, proto.CtrlSymSamp, txRMS)
+	body := ModulateFSK(coded, proto.CtrlFSKTones, proto.CtrlSymSamp, txRMS)
 	out := append(pre, body...)
 	return out
 }
@@ -346,7 +346,10 @@ func DecodeControl(samples []float64) (ControlFrame, bool) {
 	if len(body) < need {
 		return ControlFrame{}, false
 	}
-	llr := DemodFSK(body[:need], proto.CtrlSymSamp)
+	llr := DemodFSK(body[:need], proto.CtrlFSKTones, proto.CtrlSymSamp)
+	if len(llr) > proto.CtrlCodedBits {
+		llr = llr[:proto.CtrlCodedBits]
+	}
 	nInfo := proto.CtrlPayloadBits + proto.CtrlCRCBits
 	bits := fec.ConvDecode(llr, nInfo)
 	if len(bits) < nInfo {
