@@ -1,0 +1,159 @@
+package arq
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/e14tech/ionlink/internal/channel"
+)
+
+func TestE2EAdaptiveQRNQSB(t *testing.T) {
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 24, Session: 9})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 24, Session: 9})
+	a.Connect("KE0AAA", "KE0BBB")
+
+	payload := bytes.Repeat([]byte("IonLink-HF-ARQ-"), 40) // 600 bytes
+	wrote := false
+	seed := int64(11)
+	minGear := 7
+	sawDrop := false
+	sawRecover := false
+	dropGear := 7
+
+	harshLeft := 0
+	for step := 0; step < 400; step++ {
+		snr := 16.0
+		harsh := false
+		// Hold QRN/QSB across the first failure and the same-gear retry so
+		// Chase combining has two impaired observations to add.
+		if wrote && harshLeft > 0 && a.HARQCombines+b.HARQCombines == 0 {
+			snr = 8
+			harsh = true
+			harshLeft--
+		}
+
+		pump := func(src, dst *Engine) {
+			tx := src.PullTX()
+			if len(tx) == 0 {
+				return
+			}
+			seed++
+			cfg := channel.Config{SNRDb: snr, Seed: seed, Doppler: 0.7}
+			if harsh {
+				cfg.QRN = true
+				cfg.QSB = true
+				cfg.Doppler = 0.4
+			}
+			dst.PushRX(channel.Apply(tx, cfg))
+		}
+		pump(a, b)
+		pump(b, a)
+
+		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
+			a.Write(payload)
+			wrote = true
+			harshLeft = 16
+		}
+		if g := a.Gear(); g < minGear {
+			minGear = g
+		}
+		if wrote && a.Gear() < 5 {
+			sawDrop = true
+			if a.Gear() < dropGear {
+				dropGear = a.Gear()
+			}
+		}
+		if sawDrop && !harsh && a.Gear() > dropGear {
+			sawRecover = true
+		}
+		if a.State() == StateDisc {
+			break
+		}
+		if b.RxAvailable() >= len(payload) && sawDrop && sawRecover {
+			break
+		}
+	}
+
+	got := make([]byte, len(payload)+8)
+	n := b.Read(got)
+	if n < len(payload) || !bytes.Equal(got[:len(payload)], payload) {
+		t.Fatalf("payload mismatch n=%d state=%s/%s gear=%d min=%d harq=%d", n, a.State(), b.State(), a.Gear(), minGear, b.HARQCombines+a.HARQCombines)
+	}
+	if !sawDrop {
+		t.Fatalf("expected gear step-down under QRN/QSB, min gear %d", minGear)
+	}
+	if !sawRecover {
+		t.Fatalf("expected gear recovery after channel improved, final gear %d drop %d", a.Gear(), dropGear)
+	}
+	if a.HARQCombines+b.HARQCombines < 1 {
+		t.Fatalf("expected HARQ recovery under QRN/QSB, combines=%d", a.HARQCombines+b.HARQCombines)
+	}
+	t.Logf("delivered %d bytes, min gear %d, final gear %d, harq combines %d", n, minGear, a.Gear(), a.HARQCombines+b.HARQCombines)
+}
+
+func TestE2EHARQChaseRecovery(t *testing.T) {
+	payload := []byte("HARQ-chase-recovery")
+	// Session 7 and seed base 1 produce two gear-4 observations that fail
+	// alone and succeed after Chase combining.
+	ok, harq, detail := runHARQScenario(payload, 1)
+	if !ok || harq < 1 {
+		t.Fatalf("Chase combining did not recover the frame: %s", detail)
+	}
+	t.Logf("HARQ recovered payload, combines=%d", harq)
+}
+
+func runHARQScenario(payload []byte, base int64) (bool, int, string) {
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 16, Session: 7})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 16, Session: 7})
+	a.Connect("KE0AAA", "KE0BBB")
+
+	wrote := false
+	seed := base
+	dataSeen := 0
+
+	for step := 0; step < 240; step++ {
+		pump := func(src, dst *Engine) {
+			tx := src.PullTX()
+			if len(tx) == 0 {
+				return
+			}
+			seed++
+			cfg := channel.Config{SNRDb: 18, Seed: seed}
+			// First two data copies sit where one observation usually fails
+			// and two Chase-combined observations can succeed.
+			if wrote && len(tx) > 4000 {
+				dataSeen++
+				if dataSeen <= 2 {
+					cfg.SNRDb = 3
+				}
+			}
+			dst.PushRX(channel.Apply(tx, cfg))
+		}
+		pump(a, b)
+		pump(b, a)
+
+		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
+			a.Write(payload)
+			wrote = true
+		}
+		if b.RxAvailable() >= len(payload) {
+			break
+		}
+		if a.State() == StateDisc {
+			break
+		}
+	}
+
+	got := make([]byte, 64)
+	n := b.Read(got)
+	match := n >= len(payload) && bytes.Equal(got[:len(payload)], payload)
+	detail := "match=" + boolString(match) + " harq=" + itoa(b.HARQCombines) + " gear=" + itoa(a.Gear())
+	return match, b.HARQCombines, detail
+}
+
+func boolString(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}

@@ -1,0 +1,473 @@
+# IonLink v0.1 Wire Protocol
+
+IonLink is an HF adaptive ARQ modem. This document specifies the v0.1 on-air
+format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
+TNC) can encode, decode, and audit frames without reading the Go sources.
+
+PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
+FEC information blocks are packed MSB-first. Bits inside a byte are also taken
+MSB-first.
+
+## 1. Audio and timing
+
+| Parameter | Value |
+| --- | --- |
+| Sample rate `Fs` | 12,000 Hz |
+| Audio centre `Fc` | 1,500 Hz (FFT bin 32) |
+| FFT size `N_fft` | 256 |
+| Subcarrier spacing `Δf` | 46.875 Hz |
+| Useful symbol `T_u` | 21.333 ms (256 samples) |
+| Cyclic prefix | 64 samples (5.333 ms) |
+| OFDM symbol period | 320 samples (26.667 ms, 37.5 sym/s) |
+| WOLA | 8-sample raised-cosine taper |
+| Bin `k` frequency | `k * 12000 / 256` Hz |
+
+The cyclic prefix is long enough for the 2–5 ms delay spread typical of HF
+NVIS and mild multipath.
+
+Each OFDM symbol is built as an extended block of 328 samples:
+
+1. 64-sample cyclic prefix, copied from the end of the useful symbol
+2. 256-sample useful symbol
+3. 8-sample cyclic suffix, copied from the start of the useful symbol
+
+Adjacent extended symbols overlap by 8 samples. The overlap region is weighted
+with a raised-cosine window and added:
+
+```
+w[i] = 0.5 * (1 - cos(π * i / 7)),  i = 0..7
+```
+
+The earlier symbol is multiplied by `w[7-i]` on its last 8 samples. The later
+symbol is multiplied by `w[i]` on its first 8 samples. After overlap-add the
+symbol period is again 320 samples, plus an 8-sample tail on the last symbol.
+The demodulator FFT window is the 256 samples that follow the cyclic prefix,
+so the taper does not enter the useful window.
+
+### PAPR control
+
+OFDM data symbols use selected mapping, then iterative clipping and filtering:
+
+- Selected mapping tries 4 masks in 500 Hz mode and 8 masks in 2300 Hz mode.
+  The mask that yields the lowest useful-symbol PAPR is transmitted.
+- The mask index is carried in the signs of the first pilots of that symbol
+  (both pilots in 500 Hz mode; the first three pilots in 2300 Hz mode).
+- Each useful symbol is clipped and then filtered. The filter zeros every FFT
+  bin outside the active set, including DC and the conjugate bins of unused
+  carriers, and the pass ends on the inverse FFT. A clipping pass is never
+  left unfiltered.
+- After cyclic prefix insertion, the 8-sample raised-cosine WOLA window is
+  applied at the symbol edges.
+- The assembled OFDM body is then projected back onto the occupied band.
+  If PAPR is still above the limit, 2300 Hz frames repeat clip-and-filter
+  and 500 Hz frames cancel isolated peaks with a bandlimited pulse. Every
+  such pass ends on the occupied-band filter. The transmitted frame does not
+  end on a raw time-domain hard clip.
+- v0.1 OFDM frames measure at or below 7.5 dB PAPR, and spectral energy at
+  least one subcarrier outside the occupied edges is at or below −50 dBc
+  relative to the in-band peak.
+
+Gear 0 and every control frame use constant-envelope 16-FSK, so their PAPR is
+0 dB.
+
+## 2. Bandwidth, carriers, and pilots
+
+Negative-frequency bins are the conjugates of the positive bins so the IFFT
+output is real. Bin `256-k` holds the conjugate of bin `k`.
+
+### 500 Hz OFDM
+
+- Active bins 28–36 (1,312.5–1,687.5 Hz), 9 carriers, about 468 Hz occupied.
+- 2 staggered pilots and 7 data carriers.
+- Pilot bins for data symbol `n` (n starts at 0) are
+  `28 + (n mod 9)` and `28 + ((n + 4) mod 9)`.
+
+### 2300 Hz OFDM
+
+- Active bins 10–54 (468.75–2,531.25 Hz), 45 carriers, about 2,156 Hz occupied.
+- 9 staggered comb pilots and 36 data carriers.
+- Pilot offset `s = (2 * n) mod 5`. Pilots sit at bins `10 + s + 5*k` for
+  `k = 0..8`, provided the bin is inside 10..54.
+
+### Pilot and training values
+
+Nominal pilot signs are BPSK, `+1` or `−1`:
+
+```
+x = uint32(bin*17 + sym*31 + 1)
+x ^= x << 13
+x ^= x >> 17
+x ^= x << 5
+pilot = +1 if (x & 1) == 0, else −1
+```
+
+`sym` is the data-symbol index, starting at 0 for the first symbol after the
+two training symbols.
+
+Training symbols use Newman phases so an all-carrier training symbol stays
+near 6 dB PAPR:
+
+```
+k = bin - 10
+phi = π * k^2 / 45
+X_train(bin) = exp(j * phi)
+```
+
+Both 500 Hz and 2300 Hz training symbols use this same phase law. Only the
+active bins of the current mode are populated.
+
+### Selected mapping
+
+Mask `m` multiplies data carrier `i` (index within that symbol's data-bin
+list, starting at 0) by `+1` or `−1`:
+
+```
+x = uint32(m+1)*0x9E3779B1 + uint32(i+3)*0x85EBCA6B
+x ^= x >> 16
+sign = +1 if (x & 1) == 0, else −1
+```
+
+Pilot `p` (index within that symbol's pilot list) keeps its nominal sign,
+except:
+
+```
+if p < 3 and ((m >> p) & 1) == 1: pilot sign is negated
+```
+
+In 500 Hz mode only two pilots exist, so only those two bits of the mask are
+observable. The receiver equalizes the pilots against the current channel
+estimate and picks the mask whose signed pilots best match.
+
+## 3. Speed ladder
+
+v0.1 implements gears 0–7. Gear 8 is reserved.
+
+| Gear | Mode | Modulation | FEC | Mother N | Info bits | TX bits | Design SNR | Design net |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 500 Hz | 16-FSK | R=1/2 | 576 | 288 | 576 | ~ −14 dB | ~ 70–90 bps |
+| 1 | 500 Hz | OFDM BPSK | R=1/2 | 576 | 288 | 576 | ~ −9 dB | ~ 110 bps |
+| 2 | 500 Hz | OFDM QPSK | R=1/2 | 576 | 288 | 576 | ~ −6 dB | ~ 220 bps |
+| 3 | 2300 Hz | OFDM BPSK | R=1/2 | 1152 | 576 | 1152 | ~ −3 dB | ~ 570 bps |
+| 4 | 2300 Hz | OFDM QPSK | R=1/2 | 1152 | 576 | 1152 | ~ +1 dB | ~ 1.15 kbps |
+| 5 | 2300 Hz | OFDM QPSK | R=3/4 | 1152 | 576 | 768 | ~ +5 dB | ~ 1.7 kbps |
+| 6 | 2300 Hz | OFDM 8PSK | R=3/4 | 1152 | 576 | 768 | ~ +10 dB | ~ 2.6 kbps |
+| 7 | 2300 Hz | OFDM 16QAM | R=3/4 | 1152 | 576 | 768 | ~ +14 dB | ~ 3.4 kbps |
+| 8 | 2300 Hz | OFDM 64QAM | R=3/4 | — | — | — | ~ +20 dB | ~ 5.1 kbps |
+
+SNR figures are referenced to a 2.5 kHz noise bandwidth. Gear 8 is documented
+only; a v0.1 transmitter shall not emit it.
+
+R=3/4 is produced by puncturing the R=1/2 mother code. All `K` information
+bits are sent, followed by the first `M/3` parity bits, where `M = N/2`. For
+N=1152 that is 576 information bits plus 192 parity bits, 768 bits total. The
+decoder inserts LLR 0 for every punctured bit.
+
+OFDM data-symbol counts, including the bits needed after interleaver padding
+but excluding the two training symbols:
+
+| Gear | Data carriers | Bits/carrier | TX bits | Data symbols |
+| --- | --- | --- | --- | --- |
+| 1 | 7 | 1 | 576 | 83 |
+| 2 | 7 | 2 | 576 | 42 |
+| 3 | 36 | 1 | 1152 | 32 |
+| 4 | 36 | 2 | 1152 | 16 |
+| 5 | 36 | 2 | 768 | 11 |
+| 6 | 36 | 3 | 768 | 8 |
+| 7 | 36 | 4 | 768 | 6 |
+
+The on-air OFDM body length is `(2 + data_symbols) * 320 + 8` samples. The
+complete data frame adds the 960-sample chirp.
+
+### Constellations
+
+Bits are taken MSB-first within each carrier.
+
+- BPSK: bit 0 → `+1`, bit 1 → `−1`.
+- QPSK: bit 0 selects I, bit 1 selects Q. A 0 bit maps to `+1/√2`, a 1 bit to
+  `−1/√2`.
+- 8PSK: the 3-bit value `idx` is converted with Gray order
+  `{0,1,3,2,6,7,5,4}`. Point `k` lies at angle `π/8 + k*π/4`.
+- 16QAM: bits `(b0,b1)` set I and `(b2,b3)` set Q. Gray levels are
+  `00 → +3`, `01 → +1`, `11 → −1`, `10 → −3`. Both axes are scaled by
+  `1/√10`.
+
+### 16-FSK
+
+16 tones are spaced `500/16 = 31.25` Hz across 1,250–1,750 Hz:
+
+```
+f(tone) = 1250 + (tone + 0.5) * 31.25 Hz,  tone = 0..15
+```
+
+A 4-bit value `v` selects tone `v XOR (v >> 1)`. Gear 0 symbols are 240
+samples (20 ms) and carry the 576-bit mother codeword in 144 symbols.
+Control symbols are 36 samples (3 ms).
+
+## 4. Preamble, sync, and CFO
+
+Every burst begins with an 80 ms preamble of 960 samples:
+
+- 40 ms linear up-chirp, 480 samples, 1,250 Hz → 1,750 Hz
+- 40 ms linear down-chirp, 480 samples, 1,750 Hz → 1,250 Hz
+
+The instantaneous phase of a chirp of `N` samples from `f0` to `f1` is
+
+```
+t = n / 12000
+T = N / 12000
+k = (f1 - f0) / T
+phase(n) = 2π * (f0*t + 0.5*k*t^2)
+sample(n) = A * sin(phase(n))
+```
+
+The two halves are concatenated and the 960-sample preamble is scaled to the
+burst RMS. A receiver cross-correlates both chirps. The average of the two
+peak times is the sample clock. The difference of the peak times estimates
+coarse CFO: a positive receive offset advances the up-chirp peak and retards
+the down-chirp peak. v0.1 is specified to recover timing and CFO over
+±200 Hz, including at low SNR.
+
+OFDM data frames follow the preamble with **two training symbols**. Every
+active carrier of those symbols carries the known Newman value. The receiver
+divides the received bin by the known training value and averages the two
+symbols to form the initial per-bin channel estimate. Later data symbols
+refresh the estimate from pilots and interpolate linearly in frequency
+between neighbouring pilots, with a 0.85/0.15 blend against the previous
+estimate.
+
+After coarse CFO correction, residual CFO may be refined from the cyclic
+prefix of the first training symbol. The analytic correlation of the prefix
+with the samples 256 symbols later gives
+
+```
+cfo = angle * 12000 / (2π * 256)
+```
+
+Gear 0 has no training symbols. Its 16-FSK body starts immediately after the
+chirp.
+
+## 5. FEC, interleaving, CRC, and HARQ
+
+### QC-LDPC
+
+Mother codes are quasi-cyclic LDPC, rate 1/2. The base matrix has 12 rows and
+24 columns. A non-negative entry is the right circulant shift of a `Z × Z`
+identity. Entry `−1` means the `Z × Z` zero block.
+
+| Use | N | K | Lifting Z |
+| --- | --- | --- | --- |
+| 500 Hz and gear 0 | 576 | 288 | 24 |
+| 2300 Hz | 1152 | 576 | 48 |
+
+Columns 0–11 are information columns. Columns 12–23 are parity columns. The
+parity half is dual-diagonal with identity circulants, so encoding is
+systematic: solve `H_p p = H_u u` over GF(2).
+
+Information-column shifts for `Z = 24`, N = 576. Each row lists columns 0–23.
+`-` means no edge.
+
+```
+ 0:  0  -  4  -  4  -  -  -  8 14  -  -  0  -  -  -  -  -  -  -  -  -  -  -
+ 1: 12  -  -  -  -  -  -  -  -  -  4  2  0  0  -  -  -  -  -  -  -  -  -  -
+ 2:  -  -  -  -  0  -  0  -  -  -  -  -  -  0  0  -  -  -  -  -  -  -  -  -
+ 3:  - 22  -  2  -  2  -  -  -  6 12  -  -  -  0  0  -  -  -  -  -  -  -  -
+ 4:  - 10  -  -  -  -  -  -  -  -  -  -  -  -  -  0  0  -  -  -  -  -  -  -
+ 5:  -  -  -  -  - 22  - 22  -  -  -  -  -  -  -  -  0  0  -  -  -  -  -  -
+ 6: 20  - 20  -  -  -  0  - 12  -  4  -  -  -  -  -  -  0  0  -  -  -  -  -
+ 7:  -  -  8  -  -  -  -  -  -  -  - 18  -  -  -  -  -  -  0  0  -  -  -  -
+ 8:  -  -  -  - 16  - 20  -  -  -  -  -  -  -  -  -  -  -  -  0  0  -  -  -
+ 9:  - 18  - 18  -  -  - 22  4  -  -  2  -  -  -  -  -  -  -  -  0  0  -  -
+10:  -  -  -  6  -  -  -  -  - 18  -  -  -  -  -  -  -  -  -  -  -  0  0  -
+11:  -  -  -  -  - 14  - 18  -  -  -  -  -  -  -  -  -  -  -  -  -  -  0  0
+```
+
+Information-column shifts for `Z = 48`, N = 1152:
+
+```
+ 0:  0  - 28  - 28  -  -  -  8 38  -  -  0  -  -  -  -  -  -  -  -  -  -  -
+ 1: 36  -  -  -  -  -  -  -  -  - 28 26  0  0  -  -  -  -  -  -  -  -  -  -
+ 2:  -  -  -  - 24  - 24  -  -  -  -  -  -  0  0  -  -  -  -  -  -  -  -  -
+ 3:  - 22  -  2  -  2  -  -  - 30 12  -  -  -  0  0  -  -  -  -  -  -  -  -
+ 4:  - 10  -  -  -  -  -  -  -  -  -  -  -  -  -  0  0  -  -  -  -  -  -  -
+ 5:  -  -  -  -  - 46  - 46  -  -  -  -  -  -  -  -  0  0  -  -  -  -  -  -
+ 6: 44  - 44  -  -  - 24  - 36  -  4  -  -  -  -  -  -  0  0  -  -  -  -  -
+ 7:  -  - 32  -  -  -  -  -  -  -  - 42  -  -  -  -  -  -  0  0  -  -  -  -
+ 8:  -  -  -  - 40  - 20  -  -  -  -  -  -  -  -  -  -  -  -  0  0  -  -  -
+ 9:  - 18  - 18  -  -  - 46 28  -  - 26  -  -  -  -  -  -  -  -  0  0  -  -
+10:  -  -  -  6  -  -  -  -  - 18  -  -  -  -  -  -  -  -  -  -  -  0  0  -
+11:  -  -  -  -  - 14  - 42  -  -  -  -  -  -  -  -  -  -  -  -  -  -  0  0
+```
+
+A circulant shift `s` connects base row `i`, offset `r`, to variable
+`j*Z + (r + s) mod Z` and check `i*Z + r`.
+
+Decoding is normalised min-sum, normalisation factor 0.80, on LLRs where a
+positive value means bit 0. The v0.1 decoder runs up to 40 iterations and
+stops early when every parity check is satisfied.
+
+### Interleaver
+
+Coded bits are written row-wise and read column-wise. The column count is 16
+for gear 0 and `data_carriers * bits_per_carrier` for OFDM gears. The
+interleaver pads with zeros to a whole number of rows. The receiver discards
+the pad after deinterleaving. OFDM modulation may add further zero bits so
+the padded stream fills the last data symbol; those filler bits are not part
+of the LDPC codeword.
+
+### CRC
+
+Every data frame ends with CRC-32C (Castagnoli), polynomial `0x1EDC6F41`, as
+implemented by Go `hash/crc32` with `crc32.Castagnoli`. The CRC covers the
+header and payload and is appended big-endian.
+
+Control frames use CRC-16/CCITT-FALSE: polynomial `0x1021`, initial value
+`0xFFFF`, no final XOR, MSB-first.
+
+### Chase combining
+
+If CRC fails, the receiver stores the deinterleaved LLRs of that observation.
+A retransmission of the same gear is added LLR-wise and decoded again. The
+first NAK asks for a same-gear retransmission so this combining can run. A
+second failure, or an SNR well below the current gear floor, steps the gear
+down and starts a new codeword. v0.1 does not use incremental redundancy.
+
+Combining gain is typically +3 to +4.8 dB when two independent observations
+are both below the single-pass threshold.
+
+## 6. Data frame layout
+
+```
+[ 80 ms chirp preamble ]
+[ OFDM: 2 training symbols ]     gear 0 omits training symbols
+[ modulated, interleaved LDPC codeword ]
+```
+
+The LDPC information block is:
+
+| Field | Size |
+| --- | --- |
+| Type | 1 byte (`0x01` = DATA) |
+| Session | 1 byte |
+| Sequence | 1 byte |
+| Payload length | 1 byte |
+| Gear | 1 byte (0–7) |
+| Payload | `length` bytes |
+| CRC-32C | 4 bytes |
+| Zero pad | to K bits |
+
+The gear byte lets a receiver resynchronise after the peer steps down.
+Maximum payload is `K/8 − 5 − 4` bytes: 27 bytes for gears 0–2 and 63 bytes
+for gears 3–7.
+
+Sequence numbers are 8-bit and increment for each new payload. A repeated
+sequence is acknowledged again and is not delivered twice.
+
+## 7. Control frames
+
+CONNECT, CONACK, ACK, NAK, PING, and DISC are constant-envelope 500 Hz 16-FSK
+bursts. Including the chirp they last:
+
+```
+960 + 54 × 36 = 2,904 samples = 242 ms
+```
+
+The 32-bit payload is:
+
+| Bits | Field |
+| --- | --- |
+| 0–7 | Type |
+| 8–15 | Session |
+| 16–23 | Sequence / SACK |
+| 24–28 | SNR + 16, range −16…+15 dB |
+| 29–31 | Recommended next gear, 0–7 |
+
+Types:
+
+| Type | Value |
+| --- | --- |
+| CONNECT | `0x10` |
+| CONACK | `0x11` |
+| ACK | `0x12` |
+| NAK | `0x13` |
+| PING | `0x14` |
+| DISC | `0x15` |
+
+The 32 bits are followed by CRC-16. The 48-bit block is encoded with a
+constraint-length-7 rate-1/4 convolutional code, generators octal
+`171, 165, 153, 133`, plus 6 tail bits, producing 216 coded bits (54 FSK
+symbols). The receiver uses soft Viterbi decoding. Positive LLR means bit 0.
+
+Callsigns are not packed into the 32-bit control word. A listener that accepts
+CONNECT answers with CONACK using the session id from the caller. Host
+software already knows the local and remote callsigns from the TNC command
+port.
+
+ACK and NAK carry measured SNR and the recommended next gear. That is the
+1-RTT rate-control path. A transmitter steps down when the peer recommends a
+lower gear, and steps up only after consecutive successful frames, one gear
+at a time.
+
+## 8. ARQ behaviour
+
+States: `DISC`, `CALLING`, `CONNECTED`, `DISCONNECTING`.
+
+- Stop-and-wait: one unacknowledged data frame.
+- CONNECT is retried by the caller until CONACK arrives or the retry limit
+  expires.
+- NAK, or a lost ACK, causes retransmission of the pending payload.
+- The first retransmission stays on the same gear so the receiver can
+  Chase-combine. A later failure steps the gear down and re-encodes.
+- The receiver Chase-combines same-gear retransmissions until CRC succeeds or
+  the retry limit is reached.
+- A large measured SNR drop may step down on the first NAK.
+
+Transmit lead-in, audio drain, and receive AGC blanking are local timer
+settings. They pad or ignore PCM around a burst and do not change the on-air
+bits.
+
+## 9. Host TNC interface
+
+Two TCP ports, in the same style as VARA and ARDOP:
+
+- Command port, default `8300`: ASCII lines terminated by CR, LF, or CRLF.
+- Data port, default `8301`: raw payload bytes.
+
+Commands:
+
+| Command | Action |
+| --- | --- |
+| `MYCALL <call>` | Set station callsign |
+| `BW500` / `BW2300` | Select bandwidth |
+| `LISTEN ON\|OFF` | Accept inbound CONNECT |
+| `CONNECT <src> <dst>` | Start a session |
+| `DISCONNECT` | Orderly teardown |
+| `PING` | Send PING |
+| `ABORT` | Drop the session immediately |
+| `VERSION` | Report `VERSION 0.1.0` |
+
+Successful commands other than `VERSION` reply `OK`. Unknown commands reply
+`ERR UNKNOWN`.
+
+Asynchronous status lines:
+
+```
+CONNECTED <call>
+DISCONNECTED
+PTT ON
+PTT OFF
+BUFFER <n>
+SNR <dB>
+GEAR <0..7>
+```
+
+Bytes written to the data port are queued for transmission once the session
+is `CONNECTED`. Bytes received from the peer are written to the data port.
+
+v0.1 does not open a sound card. A host integrates the TNC by moving PCM
+between the ARQ engine and the radio. Live audio is reserved for v0.2.
+
+## 10. v0.2 reserved items
+
+- Gear 8, 2300 Hz OFDM 64QAM R=3/4
+- Incremental-redundancy HARQ
+- Live audio (`malgo`) and rig control
