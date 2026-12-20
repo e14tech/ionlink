@@ -1,8 +1,10 @@
 // Package proto holds IonLink wire-protocol constants shared by PHY, FEC, and ARQ.
 package proto
 
+import "strconv"
+
 const (
-	Version = "0.4.0"
+	Version = "0.4.1"
 
 	SampleRate = 12000
 	FFTSize    = 256
@@ -88,7 +90,8 @@ type Gear struct {
 	OFDM       bool
 }
 
-// Gears is the v0.3 implemented ladder (0–8).
+// Gears is the implemented speed ladder (L, 1–8). Gear L is index 0 on the
+// wire and in TNC commands; GearLabel is the human-facing name.
 var Gears = []Gear{
 	{0, "Survival 16-FSK R=1/2", 500, "16-FSK", "1/2", LDPCNShort, 288, 576, 0, 4, 0, false},
 	{1, "500 Hz BPSK R=1/2", 500, "BPSK", "1/2", LDPCNShort, 288, 576, 7, 1, 0, true},
@@ -179,4 +182,14 @@ func Rate34(gear int) bool {
 		return false
 	}
 	return Gears[gear].Rate == "3/4"
+}
+
+// GearLabel returns the human-facing name of a speed-ladder gear.
+// Gear 0 is shown as "L" (low/granny gear). Protocol frames, bitfields,
+// gear indices, and TNC commands still encode that gear as integer 0.
+func GearLabel(gear int) string {
+	if gear == 0 {
+		return "L"
+	}
+	return strconv.Itoa(gear)
 }

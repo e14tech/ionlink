@@ -1,10 +1,11 @@
 # IonLink
 
 IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.4 makes control and
-Gear 0 FSK strictly orthogonal and long enough for HF multipath and room
+Gear L FSK strictly orthogonal and long enough for HF multipath and room
 echo, and fixes live-audio half-duplex turnaround so CONNECT/CONACK can
 complete on a real sound card. Gear 8 remains 64-QAM R=3/4 with
-multi-codeword ARQ bursts.
+multi-codeword ARQ bursts. v0.4.1 names the survival gear Gear L in
+human-facing output; the wire and TNC protocol still encode it as integer 0.
 
 The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 [CHANGELOG.md](CHANGELOG.md).
@@ -14,7 +15,7 @@ The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 - 12 kHz, 16-bit mono PCM, 1,500 Hz audio centre
 - 500 Hz and 2,300 Hz OFDM plus a 500 Hz 16-FSK survival gear
 - Orthogonal 8-FSK control frames (16 ms symbols) for multipath and room echo
-- Adaptive gears 0–8 with 1-RTT SNR/gear feedback
+- Adaptive gears L, 1–8 with 1-RTT SNR/gear feedback
 - Multi-codeword ARQ bursts with selective ACK/NAK and QRN fallback
 - QC-LDPC, CRC-32C, block interleaving, Chase combining, and IR-HARQ
 - 80 ms up/down chirp preamble with CFO recovery
@@ -81,7 +82,7 @@ CGO_ENABLED=0 go build -o ionlink ./cmd/ionlink
 
 | Gear | Mode | Net rate (design) | SNR (2.5 kHz) |
 | --- | --- | --- | --- |
-| 0 | 500 Hz 16-FSK R=1/2 | ~50–70 bps | ~ −14 dB |
+| L | 500 Hz 16-FSK R=1/2 | ~50–70 bps | ~ −14 dB |
 | 1 | 500 Hz BPSK R=1/2 | ~110 bps | ~ −9 dB |
 | 2 | 500 Hz QPSK R=1/2 | ~220 bps | ~ −6 dB |
 | 3 | 2300 Hz BPSK R=1/2 | ~570 bps | ~ −3 dB |
@@ -90,6 +91,10 @@ CGO_ENABLED=0 go build -o ionlink ./cmd/ionlink
 | 6 | 2300 Hz 8PSK R=3/4 | ~2.6 kbps | ~ +10 dB |
 | 7 | 2300 Hz 16QAM R=3/4 | ~3.4 kbps | ~ +14 dB |
 | 8 | 2300 Hz 64QAM R=3/4 | ~4.5 kbps | ~ +24 dB |
+
+Gear L is the 500 Hz 16-FSK survival gear, analogous to a vehicle's low
+gear. CLI, simulator, and documentation show `L`; `--gear 0`, protocol
+frames, and the TNC `GEAR` command still use integer `0`.
 
 Gear 8 is true 64-QAM R=3/4. Ten reserved tones per data symbol keep PAPR
 ≤ 7.5 dB and OOB ≤ −50 dBc. On a clean channel, a 1,840-byte transfer

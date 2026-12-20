@@ -3,9 +3,22 @@
 All notable IonLink releases are recorded here. Wire-format details live in
 [SPEC.md](SPEC.md).
 
+## v0.4.1 — 2026-12-20
+
+Cosmetic rename of the survival gear from Gear 0 to Gear L, analogous to a
+vehicle's low/granny gear.
+
+- CLI output, `--sim` output, help text, `README.md`, and `SPEC.md` display
+  Gear L and the ladder `L, 1–8`.
+- Protocol frames, bitfields, gear indices, `--gear 0`, and the TNC TCP
+  protocol still use integer `0`. `GEAR` status and query lines remain
+  `GEAR 0` so host software such as HamMail and pat does not break.
+- `proto.GearLabel` returns `L` for gear 0 and the decimal digit for gears
+  1–8.
+
 ## v0.4.0 — 2026-12-19
 
-Wire-breaking control and Gear 0 FSK timing update.
+Wire-breaking control and Gear L FSK timing update.
 
 Live two-laptop acoustic tests of v0.3.1 showed both stations detecting each
 other's 80 ms chirp (`SNR`) while neither decoded the following CONNECT.
@@ -21,7 +34,7 @@ v0.4.0 changes:
   convolutional control code is unchanged (280 coded bits plus 2 pad bits,
   94 symbols). A control burst is 19,008 samples (1,584 ms) including the
   chirp.
-- Gear 0 16-FSK symbols are 32 ms (384 samples) so 31.25 Hz spacing is also
+- Gear L 16-FSK symbols are 32 ms (384 samples) so 31.25 Hz spacing is also
   strictly orthogonal.
 - `ModulateFSK` / `DemodFSK` take the tone count and Gray-code 4-, 8-, or
   16-FSK. Demodulation is carrier-phase invariant.
@@ -33,7 +46,7 @@ v0.4.0 changes:
   while 30 ms chunks arrive, searches a wider timing window under multipath
   and room echo, and does not drop a real chirp that follows a false lock.
 - Half-duplex live audio discards capture while transmitting. The capture
-  queue holds about 8 s so a Gear 0 or control burst is not truncated.
+  queue holds about 8 s so a Gear L or control burst is not truncated.
 - Acoustic room-echo, HF multipath, and 30 ms streaming tests cover
   CONNECT → CONACK → multi-frame data → DISCONNECT.
 - `fineCFO` sign restored so +3 Hz residual CFO is cancelled, not doubled.
@@ -46,7 +59,7 @@ v0.4.0 changes:
 - Gear 8 CIR interpolation uses 16 taps; data timing search covers ±2 ms.
 - Connected data RX NAKs a failed frame after a short quiet tail instead of
   waiting for the 1.58 s control window. Two failed bursts step down two
-  gears toward Gear 0.
+  gears toward Gear L.
 - `ionlink` opens live audio by default. `--audio=false` selects headless
   mode. `CGO_ENABLED=0` builds fall back to headless when the audio stub
   cannot open a device. `--sim`, `--list-audio`, and `--version` do not open
@@ -96,6 +109,6 @@ before retrying CONNECT.
 First public modem:
 
 - 12 kHz OFDM and 16-FSK PHY, chirp sync, QC-LDPC, CRC, and Chase HARQ.
-- Adaptive gears 0–7 and stop-and-wait ARQ.
+- Adaptive gears L, 1–7 and stop-and-wait ARQ.
 - TCP TNC command port 8300 and data port 8301.
 - CLI encode/decode, simulator, and wire specification.
