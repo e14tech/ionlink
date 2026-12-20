@@ -39,7 +39,8 @@ func main() {
 	xmlrpcURL := flag.String("xmlrpc-url", "http://127.0.0.1:12345", "XML-RPC rig control URL")
 	serialPort := flag.String("serial-port", "", "serial device for RTS/DTR PTT")
 	pttLead := flag.Duration("ptt-lead", 80*time.Millisecond, "PTT lead-in before audio")
-	pttTail := flag.Duration("ptt-tail", 40*time.Millisecond, "PTT tail / audio drain")
+	pttTail := flag.Duration("ptt-tail", 250*time.Millisecond, "PTT tail / audio drain")
+	replyWait := flag.Duration("reply-wait", 6*time.Second, "live-audio turnaround wait after a local burst")
 	noCompress := flag.Bool("no-compress", false, "disable per-frame zstd compression")
 	flag.Parse()
 
@@ -126,7 +127,7 @@ func main() {
 		AudioDrain: *pttTail,
 		AGCBlank:   *pttTail + 40*time.Millisecond,
 		NoCompress: *noCompress,
-		ReplyWait:  4 * time.Second,
+		ReplyWait:  *replyWait,
 	})
 	srv, err := host.Listen(*port, *port+1, eng)
 	if err != nil {
@@ -207,6 +208,7 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 			_, _ = stream.Read(rx)
 			_ = ctrl.SetPTT(false)
 			keyed = false
+			eng.NoteTXDone()
 		} else {
 			time.Sleep(5 * time.Millisecond)
 		}

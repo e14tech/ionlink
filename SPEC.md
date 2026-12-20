@@ -532,7 +532,7 @@ Commands:
 | `DISCONNECT` | Orderly teardown |
 | `PING` | Send PING |
 | `ABORT` | Drop the session immediately |
-| `VERSION` | Report `VERSION 0.4.1` |
+| `VERSION` | Report `VERSION 0.4.2` |
 | `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports integer 0–8; Gear L is `GEAR 0`. |
 | `COMP ON\|OFF` | Enable or disable per-frame compression |
 | `PTT ON\|OFF` | Key or unkey the configured PTT controller |

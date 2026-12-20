@@ -105,19 +105,20 @@ type Engine struct {
 	GearLog      []int
 
 	// half-duplex turn: true when we owe the peer a response window
-	awaitAck   bool
-	blankLeft  int // RX samples to discard for AGC recovery
-	harqFails  int // consecutive failed observations of the current frame
-	callWait   int
-	waitSince  time.Time
-	rxLock     bool
-	rxLockOff  int
-	rxLockCFO  float64
-	rxLockPeak float64
-	rxWaitLen  int
-	rxBulk     bool // true when the last PushRX carried a whole-frame buffer
-	rxCtrlFail int
-	rxTriedLen int
+	awaitAck    bool
+	blankLeft   int // RX samples to discard for AGC recovery
+	harqFails   int // consecutive failed observations of the current frame
+	callWait    int
+	waitSince   time.Time
+	rxLock      bool
+	rxLockSince time.Time
+	rxLockOff   int
+	rxLockCFO   float64
+	rxLockPeak  float64
+	rxWaitLen   int
+	rxBulk      bool // true when the last PushRX carried a whole-frame buffer
+	rxCtrlFail  int
+	rxTriedLen  int
 }
 
 // New creates an engine.
@@ -256,7 +257,7 @@ func (e *Engine) Abort() {
 	e.awaitAck = false
 	e.rxOpen = false
 	e.ptt = false
-	e.rxLock = false
+	e.setRXLock(false)
 	e.waitSince = time.Time{}
 	e.emit("PTT OFF")
 	e.emit("DISCONNECTED")
@@ -322,10 +323,38 @@ func (e *Engine) SetCompress(on bool) {
 	e.cfg.NoCompress = !on
 }
 
+// NoteTXDone restarts the live-audio ReplyWait clock after the local burst
+// has finished playing and the capture drain has completed.
+func (e *Engine) NoteTXDone() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.waitSince = time.Now()
+}
+
+func (e *Engine) setRXLock(on bool) {
+	if on {
+		if !e.rxLock {
+			e.rxLockSince = time.Now()
+		}
+	} else {
+		e.rxLockSince = time.Time{}
+	}
+	e.rxLock = on
+}
+
+func (e *Engine) rxLockHolding() bool {
+	return e.rxLock && !e.rxLockSince.IsZero() && time.Since(e.rxLockSince) < 6*time.Second
+}
+
 // PullTX returns PCM samples ready to transmit and clears the TX queue.
 func (e *Engine) PullTX() []float64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.cfg.ReplyWait > 0 && e.rxLockHolding() && len(e.txPCM) == 0 {
+		// Listen-before-talk: do not retry or start a new burst while an
+		// incoming locked frame is still arriving (capped at 6 s).
+		return nil
+	}
 	if len(e.txPCM) == 0 {
 		if e.state == StateDisconnecting {
 			if e.replyTimedOut(&e.callWait) {
@@ -379,6 +408,10 @@ func (e *Engine) PullTX() []float64 {
 
 func (e *Engine) replyTimedOut(counter *int) bool {
 	if e.cfg.ReplyWait > 0 {
+		if e.rxLockHolding() {
+			// Pause the retry timer while a locked inbound frame is in progress.
+			return false
+		}
 		if e.waitSince.IsZero() {
 			e.waitSince = time.Now()
 			return false
@@ -497,7 +530,7 @@ func (e *Engine) consumeRX() {
 			// preamble arrives, or DISC never decodes.
 			if e.rxLockPeak > 0 && e.rxLockPeak < 0.55 {
 				if r := syncx.Detect(e.rxPCM, 0.18); r.Found && r.Peak >= 0.50 && r.Peak > e.rxLockPeak+0.15 {
-					e.rxLock = false
+					e.setRXLock(false)
 					e.rxTriedLen = 0
 					e.rxWaitLen = 0
 					continue
@@ -574,7 +607,7 @@ func (e *Engine) consumeRX() {
 			if peak > len(aligned) {
 				return
 			}
-			e.rxLock = true
+			e.setRXLock(true)
 			e.rxLockOff = peak
 			e.rxLockCFO = r.CFOHz
 			e.rxLockPeak = r.Peak
@@ -592,7 +625,7 @@ func (e *Engine) consumeRX() {
 			// not pay a ±20 ms control timing search on every failed header.
 			if cf, used, ok := e.decodeControlSearch(aligned, peak, ctrlSized); ok {
 				e.handleControl(cf)
-				e.rxLock = false
+				e.setRXLock(false)
 				e.rxCtrlFail = 0
 				e.rxPCM = e.rxPCM[min(len(e.rxPCM), used):]
 				continue
@@ -606,7 +639,7 @@ func (e *Engine) consumeRX() {
 					drop = len(e.rxPCM)
 				}
 				e.rxPCM = e.rxPCM[drop:]
-				e.rxLock = false
+				e.setRXLock(false)
 				continue
 			}
 		}
@@ -634,19 +667,19 @@ func (e *Engine) consumeRX() {
 				drop = len(e.rxPCM)
 			}
 			e.rxPCM = e.rxPCM[drop:]
-			e.rxLock = false
+			e.setRXLock(false)
 			continue
 		}
 
 		dec, need, ready := e.decodeDataSearch(aligned, peak)
 		if ready && dec.OK && dec.Header.Type == proto.FrameDATA {
 			if e.state != StateConnected || dec.Header.Session != e.session {
-				e.rxLock = false
+				e.setRXLock(false)
 				e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
 				continue
 			}
 			e.acceptData(dec)
-			e.rxLock = false
+			e.setRXLock(false)
 			e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
 			continue
 		}
@@ -657,7 +690,7 @@ func (e *Engine) consumeRX() {
 					drop = len(e.rxPCM)
 				}
 				e.rxPCM = e.rxPCM[drop:]
-				e.rxLock = false
+				e.setRXLock(false)
 				e.rxTriedLen = 0
 				continue
 			}
@@ -668,7 +701,7 @@ func (e *Engine) consumeRX() {
 					drop = proto.ChirpSamples / 2
 				}
 				e.rxPCM = e.rxPCM[min(len(e.rxPCM), drop):]
-				e.rxLock = false
+				e.setRXLock(false)
 				e.rxWaitLen = 0
 				continue
 			}
@@ -720,16 +753,16 @@ func (e *Engine) consumeRX() {
 		}
 		if dec.OK && dec.Header.Type == proto.FrameDATA {
 			if e.state != StateConnected || dec.Header.Session != e.session {
-				e.rxLock = false
+				e.setRXLock(false)
 				e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
 				continue
 			}
 			e.acceptData(dec)
-			e.rxLock = false
+			e.setRXLock(false)
 			e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
 			continue
 		}
-		e.rxLock = false
+		e.setRXLock(false)
 		e.noteRXBurst(dec)
 		// noteRXBurst / closeRXBurst already emit ACK or NAK when the burst
 		// window is complete. A second NAK here concatenated two control

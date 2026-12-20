@@ -3,6 +3,23 @@
 All notable IonLink releases are recorded here. Wire-format details live in
 [SPEC.md](SPEC.md).
 
+## v0.4.2 — 2026-12-20
+
+Live-audio ReplyWait collision and listen-before-talk.
+
+v0.4.1 started the 4 s live turnaround when `PullTX()` handed PCM to the
+sound card, so a long control or data burst could consume most of the
+reply window before the local audio finished draining. Two stations could
+then retry CONNECT or DATA while the peer was still transmitting.
+
+- `Engine.NoteTXDone()` restarts ReplyWait after the live drain loop
+  finishes and PTT is released.
+- While `rxLock` is held (capped at 6 s), `PullTX()` does not retry or
+  start a new burst, and the ReplyWait timer stays paused so stations
+  listen before talking.
+- Default live `ReplyWait` is 6 s (`--reply-wait`). Default `--ptt-tail`
+  is 250 ms so OS audio pipelines finish draining before RX is unmuted.
+
 ## v0.4.1 — 2026-12-20
 
 Cosmetic rename of the survival gear from Gear 0 to Gear L, analogous to a
