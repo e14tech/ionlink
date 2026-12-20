@@ -39,8 +39,8 @@ func main() {
 	xmlrpcURL := flag.String("xmlrpc-url", "http://127.0.0.1:12345", "XML-RPC rig control URL")
 	serialPort := flag.String("serial-port", "", "serial device for RTS/DTR PTT")
 	pttLead := flag.Duration("ptt-lead", 80*time.Millisecond, "PTT lead-in before audio")
-	pttTail := flag.Duration("ptt-tail", 250*time.Millisecond, "PTT tail / audio drain")
-	replyWait := flag.Duration("reply-wait", 6*time.Second, "live-audio turnaround wait after a local burst")
+	pttTail := flag.Duration("ptt-tail", 50*time.Millisecond, "PTT tail after the last played sample")
+	replyWait := flag.Duration("reply-wait", 0, "live-audio turnaround wait after a local burst (0 = v0.5 computed)")
 	noCompress := flag.Bool("no-compress", false, "disable per-frame zstd compression")
 	flag.Parse()
 
@@ -123,11 +123,12 @@ func main() {
 		MyCall:     strings.ToUpper(*call),
 		Bandwidth:  *bw,
 		Listen:     true,
-		LeadIn:     *pttLead,
-		AudioDrain: *pttTail,
-		AGCBlank:   *pttTail + 40*time.Millisecond,
+		LeadIn:     0, // PTT lead is applied in runAudio, not padded into PCM
+		AudioDrain: 0, // do not double-count trailing silence
+		AGCBlank:   time.Duration(proto.PostTXGuardMs) * time.Millisecond,
 		NoCompress: *noCompress,
 		ReplyWait:  *replyWait,
+		LiveTiming: true,
 	})
 	srv, err := host.Listen(*port, *port+1, eng)
 	if err != nil {
@@ -188,6 +189,10 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 		if err == nil && n > 0 {
 			eng.PushRX(rx[:n])
 		}
+		if !keyed && eng.Busy() {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
 		if tx := eng.PullTX(); len(tx) > 0 {
 			if !keyed {
 				_ = ctrl.SetPTT(true)
@@ -197,15 +202,25 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 				}
 			}
 			_ = stream.Write(tx)
-			// Wait for the queued audio to drain plus the configured tail,
-			// draining capture so local speaker audio is not decoded.
-			drain := time.Duration(len(tx)) * time.Second / time.Duration(proto.SampleRate)
-			deadline := time.Now().Add(drain + tail)
+			// Wait until the last real sample has left the DAC, discarding
+			// capture only while local audio is still playing.
+			for stream.PendingPlayback() > 0 {
+				_, _ = stream.Read(rx)
+				time.Sleep(2 * time.Millisecond)
+			}
+			// Single 40–60 ms echo/AGC guard after the last real sample.
+			guard := tail
+			if guard < 40*time.Millisecond {
+				guard = 40 * time.Millisecond
+			}
+			if guard > 60*time.Millisecond {
+				guard = 60 * time.Millisecond
+			}
+			deadline := time.Now().Add(guard)
 			for time.Now().Before(deadline) {
 				_, _ = stream.Read(rx)
-				time.Sleep(5 * time.Millisecond)
+				time.Sleep(2 * time.Millisecond)
 			}
-			_, _ = stream.Read(rx)
 			_ = ctrl.SetPTT(false)
 			keyed = false
 			eng.NoteTXDone()

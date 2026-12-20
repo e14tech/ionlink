@@ -1,13 +1,13 @@
-# IonLink v0.4 Wire Protocol
+# IonLink v0.5 Wire Protocol
 
-IonLink is an HF adaptive ARQ modem. This document specifies the v0.4 on-air
+IonLink is an HF adaptive ARQ modem. This document specifies the v0.5 on-air
 format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
 TNC) can encode, decode, and audit frames without reading the Go sources.
-v0.4 keeps the v0.1 TCP TNC ports and command set, and replaces the v0.3
-3 ms control FSK with orthogonal 8-FSK so control frames survive HF
-multipath and room echo. Gear L 16-FSK symbols are lengthened to 32 ms for
-the same orthogonality. Operators see that survival gear as Gear L; on the
-wire and in TNC commands it is encoded as integer 0.
+v0.5 keeps the v0.1 TCP TNC ports and command set. Control frames use a
+repeated 80 ms chirp, a shorter rate-1/2 8-FSK body, protocol version 5, and
+`OVER`/`BREAK` ISS/IRS turn-taking. Data gears are unchanged from v0.4.
+Operators see the survival gear as Gear L; on the wire and in TNC commands
+it is encoded as integer 0. v0.4 stations cannot decode v0.5 control frames.
 
 PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
 FEC information blocks are packed MSB-first. Bits inside a byte are also taken
@@ -242,7 +242,11 @@ spacing.
 
 ## 4. Preamble, sync, and CFO
 
-Every burst begins with an 80 ms preamble of 960 samples:
+Data bursts begin with an 80 ms preamble of 960 samples. Control bursts
+repeat that 80 ms chirp twice (160 ms, 1,920 samples). Copy #1 lets the
+far-end mic AGC and room echo settle; copy #2 is the clean lock. The
+detector may lock on either copy and then uses the known offset to the
+8-FSK body.
 
 - 40 ms linear up-chirp, 480 samples, 1,250 Hz → 1,750 Hz
 - 40 ms linear down-chirp, 480 samples, 1,750 Hz → 1,250 Hz
@@ -437,11 +441,11 @@ sequence is acknowledged again and is not delivered twice.
 
 ## 7. Control frames
 
-CONNECT, CONACK, ACK, NAK, PING, and DISC are constant-envelope 500 Hz 8-FSK
-bursts. Including the chirp they last:
+CONNECT, CONACK, ACK, NAK, PING, DISC, OVER, and BREAK are constant-envelope
+500 Hz 8-FSK bursts. Including the double chirp they last:
 
 ```
-960 + 94 × 192 = 19,008 samples = 1,584 ms
+1,920 + 47 × 192 = 10,944 samples = 912 ms
 ```
 
 The 48-bit payload is:
@@ -455,7 +459,7 @@ The 48-bit payload is:
 | 32–35 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
 | 36–39 | Recommended next gear, 0–15 (v0.4 uses 0–8; Gear L is integer 0) |
 | 40–43 | Burst length, 1–8 |
-| 44–47 | Reserved, transmitted as 0 |
+| 44–47 | Protocol version, transmitted as 5 for v0.5.0 |
 
 Types:
 
@@ -467,13 +471,15 @@ Types:
 | NAK | `0x13` |
 | PING | `0x14` |
 | DISC | `0x15` |
+| OVER | `0x17` |
+| BREAK | `0x18` |
 
 The 48 bits are followed by CRC-16. The 64-bit block is encoded with a
-constraint-length-7 rate-1/4 convolutional code, generators octal
-`171, 165, 153, 133`, plus 6 tail bits, producing 280 coded bits. Two zero
-pad bits fill the last 8-FSK symbol (282 bits, 94 symbols). Including the
-chirp, a control frame is 19,008 samples (1,584 ms). The receiver uses soft
-Viterbi decoding on the first 280 LLRs. Positive LLR means bit 0.
+constraint-length-7 rate-1/2 convolutional code, generators octal
+`171, 133`, plus 6 tail bits, producing 140 coded bits. One zero pad bit
+fills the last 8-FSK symbol (141 bits, 47 symbols). Including the double
+chirp, a control frame is 10,944 samples (912 ms). The receiver uses soft
+Viterbi decoding on the first 140 LLRs. Positive LLR means bit 0.
 
 Callsigns are not packed into the 48-bit control word. A listener that accepts
 CONNECT answers with CONACK using the session id from the caller. Host
@@ -505,6 +511,12 @@ and retransmits DISC if the reply window expires.
   per sequence number.
 - CONNECT is retried by the caller until CONACK arrives or the retry limit
   expires.
+- The CONNECT caller becomes ISS on CONACK. The responder is IRS. Only ISS
+  runs retry timers and starts data bursts. IRS never transmits
+  spontaneously; it replies to a decoded frame after a short clear guard.
+- ISS sends OVER when its TX queue is empty. IRS may send BREAK only in the
+  reply slot after decoding an ISS frame when IRS has queued data. ISS
+  answers BREAK with OVER and the stations swap roles.
 - NAK, or a lost ACK, causes retransmission of the unacknowledged payloads.
 - The first retransmission stays on the same gear so the receiver can
   combine. A later failure steps the gear down and re-encodes.
@@ -532,7 +544,7 @@ Commands:
 | `DISCONNECT` | Orderly teardown |
 | `PING` | Send PING |
 | `ABORT` | Drop the session immediately |
-| `VERSION` | Report `VERSION 0.4.2` |
+| `VERSION` | Report `VERSION 0.5.0` |
 | `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports integer 0–8; Gear L is `GEAR 0`. |
 | `COMP ON\|OFF` | Enable or disable per-frame compression |
 | `PTT ON\|OFF` | Key or unkey the configured PTT controller |
@@ -591,4 +603,10 @@ an independent Gaussian-spectrum fading process. ITU-R F.1487 presets:
 | Moderate | 1.0 ms | 0.5 Hz |
 | Poor | 2.0 ms | 1.0 Hz |
 | Disturbed | 2.0 ms | 2.5 Hz |
+
+The paced harness in `internal/sim` uses those Watterson presets as the
+HF multipath model. An HF profile applies one Watterson process and one
+AWGN pass calibrated to 2.5 kHz. Extra QSB, room-echo taps, and a second
+AWGN pass are not stacked on top of Watterson. `WeakGoodHF` is ITU Good
+at −10…−13 dB with QRN off, ±30 ppm clock drift, and ±25 Hz CFO.
 

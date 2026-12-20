@@ -3,6 +3,38 @@
 All notable IonLink releases are recorded here. Wire-format details live in
 [SPEC.md](SPEC.md).
 
+## v0.5.0 — 2026-12-20
+
+Wire-breaking first-try CONNECT, ISS/IRS turn-taking, and live-audio deaf-window fix.
+
+v0.4.2 still double-counted the post-TX deaf window: `runAudio` discarded mic
+audio for the burst length plus a 250 ms tail, then `AGCBlank` discarded
+another 290 ms. Peer CONACK arrived 250–400 ms after TX, inside that ~790 ms
+blind window. `maybeCloseRXBurst` also used the local default Gear 3 length
+instead of an incoming Gear 0 frame, so ACK/NAK could fire ~1 s into a 4.7 s
+Gear 0 burst.
+
+- Control frames send the 80 ms up/down chirp twice (160 ms). The detector
+  locks on either copy and computes the body offset.
+- Control FEC is rate-1/2 K=7 (generators 171, 133). The 8-FSK body is 47
+  symbols (752 ms). A control burst is 10,944 samples (912 ms).
+- The 4-bit control reserved field carries protocol version 5. Types `OVER`
+  (`0x17`) and `BREAK` (`0x18`) implement ISS/IRS token passing.
+- The caller becomes ISS on CONACK; the responder is IRS. Only ISS runs
+  retry timers. IRS replies after decode and may BREAK only in that slot.
+- `DetectCandidates` returns multiple chirp peaks from a rolling correlation.
+- A 512-pt FFT busy detector (300–2800 Hz, 10 ms hop, 300 ms hang) gates
+  listen-before-talk.
+- Live RX starts after the last played sample plus a single 50 ms guard.
+- `ReplyWait` starts at `NoteTXDone()` and covers burst airtime plus the
+  reply frame.
+- `internal/sim` is a paced half-duplex impairment harness with Quiet Room,
+  Moderate Room, HF-like, Bad HF, and WeakGoodHF profiles. HF paths apply
+  ITU-R F.1487 Watterson multipath once, with no extra QSB or room-echo
+  stack, and a single 2.5 kHz AWGN pass. Bad HF is Mid-Latitude Poor at
+  −2…−6 dB. WeakGoodHF is the quiet QRP/DX path: ITU Good, −10…−13 dB,
+  no QRN, ±30 ppm, and ±25 Hz CFO.
+
 ## v0.4.2 — 2026-12-20
 
 Live-audio ReplyWait collision and listen-before-talk.

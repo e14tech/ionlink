@@ -145,19 +145,32 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 		for poll := 0; poll < 6; poll++ {
 			if tx := a.PullTX(); len(tx) > 0 {
 				streamBurst(b, tx)
+				a.NoteTXDone()
 				moved = true
 			}
 			if tx := b.PullTX(); len(tx) > 0 {
 				streamBurst(a, tx)
+				b.NoteTXDone()
 				moved = true
 			}
 		}
 		if !moved {
 			// Idle live polls while waiting for the reply window.
+			// Keep feeding silence so the busy hang can expire the way a
+			// live microphone stream does.
 			time.Sleep(20 * time.Millisecond)
+			silence := make([]float64, proto.SampleRate/50)
+			a.PushRX(silence)
+			b.PushRX(silence)
 			for poll := 0; poll < 6; poll++ {
-				_ = a.PullTX()
-				_ = b.PullTX()
+				if tx := a.PullTX(); len(tx) > 0 {
+					streamBurst(b, tx)
+					a.NoteTXDone()
+				}
+				if tx := b.PullTX(); len(tx) > 0 {
+					streamBurst(a, tx)
+					b.NoteTXDone()
+				}
 			}
 		}
 
@@ -198,17 +211,17 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 		for poll := 0; poll < 6; poll++ {
 			if tx := a.PullTX(); len(tx) > 0 {
 				streamBurst(b, tx)
+				a.NoteTXDone()
 			}
 			if tx := b.PullTX(); len(tx) > 0 {
 				streamBurst(a, tx)
+				b.NoteTXDone()
 			}
 		}
 		if a.State() == StateDisc && b.State() == StateDisc {
 			return
 		}
-		if a.PullTX() == nil && b.PullTX() == nil {
-			time.Sleep(20 * time.Millisecond)
-		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("disconnect did not complete a=%s b=%s", a.State(), b.State())
 }
@@ -237,10 +250,12 @@ func TestHFMultipathStreamingControl(t *testing.T) {
 			if tx := a.PullTX(); len(tx) > 0 {
 				seed++
 				toB = append(toB, channel.Apply(tx, channel.Config{SNRDb: 10, CFOHz: 15, Seed: seed, Watterson: true, DelayMs: 5, Doppler: 0.5})...)
+				a.NoteTXDone()
 			}
 			if tx := b.PullTX(); len(tx) > 0 {
 				seed++
 				toA = append(toA, channel.Apply(tx, channel.Config{SNRDb: 10, CFOHz: -12, Seed: seed, Watterson: true, DelayMs: 3, Doppler: 0.4})...)
+				b.NoteTXDone()
 			}
 		}
 		toA = pushChunk(a, toA, chunk)

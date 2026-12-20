@@ -188,6 +188,47 @@ func TestDetectNoiseStreamingChunks(t *testing.T) {
 	}
 }
 
+func TestDetectDoubleChirpLocksEitherCopy(t *testing.T) {
+	pre := DoublePreamble(0.25)
+	pad := 240
+	buf := append(make([]float64, pad), pre...)
+	buf = append(buf, make([]float64, 400)...)
+	r := Detect(buf, 0.15)
+	if !r.Found {
+		t.Fatal("double chirp not found")
+	}
+	if absInt(r.Offset-pad) > 8 {
+		t.Fatalf("double chirp offset %d, want %d", r.Offset, pad)
+	}
+	if !r.Double {
+		t.Fatal("expected Double=true")
+	}
+	// Second copy alone, with the first copy attenuated as AGC settle.
+	buf2 := append(make([]float64, pad), Preamble(0.04)...)
+	buf2 = append(buf2, Preamble(0.25)...)
+	buf2 = append(buf2, make([]float64, 200)...)
+	r2 := Detect(buf2, 0.12)
+	if !r2.Found {
+		t.Fatal("second copy not found")
+	}
+	if absInt(r2.Offset-pad) > 12 {
+		t.Fatalf("rewound offset %d, want near %d (copy %d)", r2.Offset, pad, r2.Copy)
+	}
+}
+
+func TestDetectCandidatesFindsPeak(t *testing.T) {
+	pre := Preamble(0.3)
+	buf := append(make([]float64, 180), pre...)
+	buf = append(buf, make([]float64, 300)...)
+	cs := DetectCandidates(buf, 0.15, 4)
+	if len(cs) == 0 || !cs[0].Found {
+		t.Fatal("no candidates")
+	}
+	if absInt(cs[0].Offset-180) > 8 {
+		t.Fatalf("candidate offset %d", cs[0].Offset)
+	}
+}
+
 func TestDetectFindsChirpAfterOddPrefix(t *testing.T) {
 	pre := Preamble(0.4)
 	// A 143-sample prefix puts the chirp between stride-4 search points.

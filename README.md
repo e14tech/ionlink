@@ -1,13 +1,11 @@
 # IonLink
 
-IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.4 makes control and
-Gear L FSK strictly orthogonal and long enough for HF multipath and room
-echo, and fixes live-audio half-duplex turnaround so CONNECT/CONACK can
-complete on a real sound card. Gear 8 remains 64-QAM R=3/4 with
-multi-codeword ARQ bursts. v0.4.1 names the survival gear Gear L in
-human-facing output; the wire and TNC protocol still encode it as integer 0.
-v0.4.2 starts live ReplyWait after the local burst drains, holds TX while
-an inbound chirp is locked, and lengthens the default PTT tail.
+IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.5.0 is a wire-breaking
+release: control frames use a repeated 80 ms chirp and a 912 ms 8-FSK body,
+ISS/IRS `OVER`/`BREAK` turn-taking, an FFT busy detector, and a single
+50 ms post-TX receive guard so first-try CONNECT can complete on a real
+sound card. Gear 8 remains 64-QAM R=3/4 with multi-codeword ARQ bursts.
+Gear L is the human-facing name of integer gear 0.
 
 The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 [CHANGELOG.md](CHANGELOG.md).
@@ -16,7 +14,9 @@ The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 
 - 12 kHz, 16-bit mono PCM, 1,500 Hz audio centre
 - 500 Hz and 2,300 Hz OFDM plus a 500 Hz 16-FSK survival gear
-- Orthogonal 8-FSK control frames (16 ms symbols) for multipath and room echo
+- Orthogonal 8-FSK control frames (16 ms symbols) with a 160 ms double chirp
+- ISS/IRS half-duplex turn-taking with OVER/BREAK
+- FFT spectral busy detector for listen-before-talk
 - Adaptive gears L, 1–8 with 1-RTT SNR/gear feedback
 - Multi-codeword ARQ bursts with selective ACK/NAK and QRN fallback
 - QC-LDPC, CRC-32C, block interleaving, Chase combining, and IR-HARQ
@@ -45,7 +45,7 @@ devices. Use `--audio=false` for headless or virtual-pipe operation. A
 go run ./cmd/ionlink --list-audio
 go run ./cmd/ionlink --in-dev default --out-dev default \
   --ptt-mode xmlrpc --xmlrpc-url http://127.0.0.1:12345 \
-  --ptt-lead 80ms --ptt-tail 250ms --reply-wait 6s --call KE0CPH
+  --ptt-lead 80ms --ptt-tail 50ms --call KE0CPH
 go run ./cmd/ionlink --audio=false --call KE0CPH
 ```
 
@@ -77,6 +77,7 @@ CGO_ENABLED=0 go build -o ionlink ./cmd/ionlink
 | `internal/audio` | Live PCM (`malgo` or CGO stub) |
 | `internal/rig` | XML-RPC CAT, serial PTT, VOX |
 | `internal/arq` | Link state machine and PCM loopback |
+| `internal/sim` | Paced half-duplex impairment harness |
 | `internal/host` | TCP command and data ports |
 | `cmd/ionlink` | CLI, WAV tools, simulator, live audio by default |
 

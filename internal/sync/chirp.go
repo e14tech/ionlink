@@ -10,11 +10,13 @@ import (
 
 // Result is a successful preamble detection.
 type Result struct {
-	Offset int     // sample index of chirp start
+	Offset int     // sample index of chirp start (first copy for a double chirp)
 	CFOHz  float64 // coarse carrier-frequency offset
 	SNRDb  float64 // estimated SNR in dB (2.5 kHz reference, approximate)
 	Peak   float64 // normalized correlation peak
 	Found  bool
+	Copy   int // 0 = first/only chirp, 1 = second copy of a control double-chirp
+	Double bool
 }
 
 func chirpPhase(n, nSamp int, f0, f1 float64) float64 {
@@ -51,6 +53,15 @@ func Preamble(amp float64) []float64 {
 	out = append(out, up...)
 	out = append(out, dn...)
 	dsp.NormalizeRMS(out, amp)
+	return out
+}
+
+// DoublePreamble returns two back-to-back 80 ms chirps (160 ms) for control frames.
+func DoublePreamble(amp float64) []float64 {
+	one := Preamble(amp)
+	out := make([]float64, 0, proto.CtrlChirpSamples)
+	out = append(out, one...)
+	out = append(out, one...)
 	return out
 }
 
@@ -293,13 +304,223 @@ func Detect(samples []float64, minPeak float64) Result {
 
 	snr := estimateSNR(samples, start, cfo, peak)
 
-	return Result{
+	res := Result{
 		Offset: start,
 		CFOHz:  cfo,
 		SNRDb:  snr,
 		Peak:   peak,
 		Found:  peak >= minPeak,
 	}
+	if res.Found {
+		res = resolveDoubleChirp(samples, res)
+	}
+	return res
+}
+
+// DetectCandidates returns up to maxN local chirp peaks from a rolling
+// correlation over the newest audio, using a local correlation-floor threshold.
+func DetectCandidates(samples []float64, minPeak float64, maxN int) []Result {
+	if maxN <= 0 {
+		maxN = 4
+	}
+	need := proto.ChirpSamples
+	if len(samples) < need {
+		return nil
+	}
+	// Roll over the newest ~2 s so 30 ms streaming chunks stay cheap.
+	// Whole-frame bulk RX uses Detect on the full buffer instead.
+	win := samples
+	base := 0
+	maxWin := proto.SampleRate/2 + proto.CtrlChirpSamples
+	if len(win) > maxWin {
+		base = len(win) - maxWin
+		win = win[base:]
+	}
+	bb := dsp.MixDown(win, float64(proto.SampleRate), proto.CenterHz)
+	up := basebandChirp(proto.ChirpHalfSamp, proto.ChirpHzLo, proto.ChirpHzHi)
+	dn := basebandChirp(proto.ChirpHalfSamp, proto.ChirpHzHi, proto.ChirpHzLo)
+	corrUp := magCorr(dsp.CorrelateComplex(bb, up))
+	corrDn := magCorr(dsp.CorrelateComplex(bb, dn))
+	if len(corrUp) == 0 || len(corrDn) == 0 {
+		return nil
+	}
+	upE := math.Sqrt(tmplEnergyC(up))
+	dnE := math.Sqrt(tmplEnergyC(dn))
+	const maxShift = 280
+	scoreAt := func(i int) (norm float64, ok bool) {
+		lo, hi, windowOK := downChirpWindow(i, len(corrDn), maxShift)
+		if !windowOK {
+			return 0, false
+		}
+		dnI, dnA := peakIndex(corrDn, lo, hi)
+		upN, dnN := 0.0, 0.0
+		if i+len(up) <= len(bb) {
+			upN = corrUp[i] / (upE*math.Sqrt(localEnergyC(bb, i, len(up))) + 1e-12)
+		}
+		if dnI+len(dn) <= len(bb) {
+			dnN = dnA / (dnE*math.Sqrt(localEnergyC(bb, dnI, len(dn))) + 1e-12)
+		}
+		return 0.5 * (upN + dnN), true
+	}
+
+	type peak struct {
+		i    int
+		norm float64
+	}
+	var peaks []peak
+	stride := 4
+	floor := minPeak
+	// Local correlation floor: median-ish of strided scores, then raise to minPeak.
+	var scores []float64
+	for i := 0; i < len(corrUp); i += stride {
+		n, ok := scoreAt(i)
+		if ok {
+			scores = append(scores, n)
+		}
+	}
+	if len(scores) > 0 {
+		sorted := append([]float64(nil), scores...)
+		for i := 1; i < len(sorted); i++ {
+			j := i
+			for j > 0 && sorted[j] < sorted[j-1] {
+				sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
+				j--
+			}
+		}
+		med := sorted[len(sorted)/2]
+		if med+0.08 > floor {
+			floor = med + 0.08
+		}
+	}
+	for i := 0; i < len(corrUp); i += stride {
+		n, ok := scoreAt(i)
+		if !ok || n < floor {
+			continue
+		}
+		// Local max in ±stride.
+		local := true
+		for _, d := range []int{-stride, stride} {
+			j := i + d
+			if j < 0 || j >= len(corrUp) {
+				continue
+			}
+			m, ok2 := scoreAt(j)
+			if ok2 && m > n {
+				local = false
+				break
+			}
+		}
+		if local {
+			peaks = append(peaks, peak{i: i, norm: n})
+		}
+	}
+	// Strongest first.
+	for i := 0; i < len(peaks); i++ {
+		for j := i + 1; j < len(peaks); j++ {
+			if peaks[j].norm > peaks[i].norm {
+				peaks[i], peaks[j] = peaks[j], peaks[i]
+			}
+		}
+	}
+	var out []Result
+	used := make([]int, 0, maxN)
+	for _, p := range peaks {
+		if len(out) >= maxN {
+			break
+		}
+		off := p.i
+		// Refine ±stride.
+		bestI, bestN := off, p.norm
+		for i := off - stride; i <= off+stride; i++ {
+			if i < 0 || i >= len(corrUp) {
+				continue
+			}
+			n, ok := scoreAt(i)
+			if ok && n > bestN {
+				bestI, bestN = i, n
+			}
+		}
+		dup := false
+		for _, u := range used {
+			if absIntSync(bestI-u) < proto.ChirpHalfSamp {
+				dup = true
+				break
+			}
+		}
+		if dup || bestN < minPeak {
+			continue
+		}
+		used = append(used, bestI)
+		_, _, dnI, _ := func() (float64, float64, int, bool) {
+			lo, hi, windowOK := downChirpWindow(bestI, len(corrDn), maxShift)
+			if !windowOK {
+				return 0, 0, bestI + proto.ChirpHalfSamp, false
+			}
+			dnI, _ := peakIndex(corrDn, lo, hi)
+			return 0, 0, dnI, true
+		}()
+		start := (bestI + dnI - proto.ChirpHalfSamp) / 2
+		if start < 0 {
+			start = 0
+		}
+		delta := float64(dnI - bestI)
+		cfo := (delta - float64(proto.ChirpHalfSamp)) / 1.92
+		r := Result{
+			Offset: start + base,
+			CFOHz:  cfo,
+			Peak:   bestN,
+			Found:  bestN >= minPeak,
+			SNRDb:  estimateSNR(samples, start+base, cfo, bestN),
+		}
+		if r.Found {
+			r = resolveDoubleChirp(samples, r)
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func resolveDoubleChirp(samples []float64, r Result) Result {
+	if !r.Found {
+		return r
+	}
+	start := r.Offset
+	// If a matching chirp sits 80 ms earlier, this lock is copy #2.
+	if start >= proto.ChirpSamples {
+		prev := candidatePeak(samples, start-proto.ChirpSamples, r.CFOHz)
+		if prev >= 0.35 && prev+0.05 >= r.Peak*0.55 {
+			r.Copy = 1
+			r.Double = true
+			r.Offset = start - proto.ChirpSamples
+			if r.Offset < 0 {
+				r.Offset = 0
+			}
+			return r
+		}
+	}
+	// If a matching chirp sits 80 ms later, this lock is copy #1.
+	if start+proto.CtrlChirpSamples <= len(samples) {
+		next := candidatePeak(samples, start+proto.ChirpSamples, r.CFOHz)
+		if next >= 0.35 && next+0.05 >= r.Peak*0.55 {
+			r.Copy = 0
+			r.Double = true
+		}
+	}
+	return r
+}
+
+func absIntSync(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func candidatePeak(samples []float64, start int, cfo float64) float64 {
@@ -340,8 +561,14 @@ func globalSearch(samples []float64) (int, float64, float64, bool) {
 	bestCFO := 0.0
 	bestMet := -1.0
 	last := len(analytic) - proto.ChirpSamples
-	for st := 0; st <= last; st += 8 {
-		for df := -250.0; df <= 250.0; df += 10 {
+	step := 8
+	dfStep := 10.0
+	if len(samples) > proto.SampleRate {
+		step = 16
+		dfStep = 20
+	}
+	for st := 0; st <= last; st += step {
+		for df := -250.0; df <= 250.0; df += dfStep {
 			m := pairMetric(analytic, tmpl, st, df)
 			if m > bestMet {
 				bestMet = m

@@ -245,8 +245,11 @@ type ControlFrame struct {
 	Extra    byte
 }
 
-// EncodeControl builds chirp + 8-FSK control frame.
+// EncodeControl builds a v0.5.0 double-chirp + 8-FSK control frame.
 func EncodeControl(c ControlFrame) []float64 {
+	if c.Extra == 0 {
+		c.Extra = proto.ProtoVersion
+	}
 	payload := packControlBits(c)
 	crc := fec.CRC16Bits(payload)
 	bits := make([]byte, proto.CtrlPayloadBits+proto.CtrlCRCBits)
@@ -254,10 +257,13 @@ func EncodeControl(c ControlFrame) []float64 {
 	for i := 0; i < 16; i++ {
 		bits[proto.CtrlPayloadBits+i] = byte((crc >> (15 - i)) & 1)
 	}
-	coded := fec.ConvEncode(bits)
+	coded := fec.ConvEncodeR12(bits)
 	pre := sync.Preamble(txRMS)
 	body := ModulateFSK(coded, proto.CtrlFSKTones, proto.CtrlSymSamp, txRMS)
-	out := append(pre, body...)
+	out := make([]float64, 0, proto.CtrlChirpSamples+len(body))
+	out = append(out, pre...)
+	out = append(out, pre...)
+	out = append(out, body...)
 	return out
 }
 
@@ -336,22 +342,72 @@ func codeToSNR(code int) int {
 	return code*2 - 16
 }
 
-// DecodeControl demodulates a control frame aligned to chirp start.
+// DecodeControl demodulates a control frame aligned to the first chirp start.
 func DecodeControl(samples []float64) (ControlFrame, bool) {
-	body := samples
-	if len(samples) > proto.ChirpSamples {
-		body = samples[proto.ChirpSamples:]
-	}
+	return DecodeControlTracked(samples)
+}
+
+// DecodeControlFast demodulates without per-symbol timing search.
+func DecodeControlFast(samples []float64) (ControlFrame, bool) {
 	need := proto.CtrlFSKSymbols * proto.CtrlSymSamp
-	if len(body) < need {
-		return ControlFrame{}, false
+	try := func(body []float64) (ControlFrame, bool) {
+		if len(body) < need {
+			return ControlFrame{}, false
+		}
+		return decodeCtrlLLR(DemodFSK(body[:need], proto.CtrlFSKTones, proto.CtrlSymSamp))
 	}
-	llr := DemodFSK(body[:need], proto.CtrlFSKTones, proto.CtrlSymSamp)
+	if cf, ok := try(samples[minInt(len(samples), proto.CtrlChirpSamples):]); ok {
+		return cf, true
+	}
+	if len(samples) > proto.ChirpSamples {
+		if cf, ok := try(samples[proto.ChirpSamples:]); ok {
+			return cf, true
+		}
+	}
+	return ControlFrame{}, false
+}
+
+// DecodeControlTracked demodulates with lightweight per-symbol timing search.
+func DecodeControlTracked(samples []float64) (ControlFrame, bool) {
+	need := proto.CtrlFSKSymbols * proto.CtrlSymSamp
+	tryBody := func(body []float64) (ControlFrame, bool) {
+		if len(body) < need {
+			return ControlFrame{}, false
+		}
+		for _, d := range []int{0, 4, 8, 12, 16, 24} {
+			start := d
+			if start+need > len(body) {
+				continue
+			}
+			llr := DemodFSK(body[start:start+need], proto.CtrlFSKTones, proto.CtrlSymSamp)
+			if cf, ok := decodeCtrlLLR(llr); ok {
+				return cf, true
+			}
+		}
+		llr := DemodFSKTracked(body, proto.CtrlFSKTones, proto.CtrlSymSamp, proto.CtrlFSKSymbols)
+		return decodeCtrlLLR(llr)
+	}
+	// Lock may sit on copy #1 (skip 160 ms) or copy #2 (skip 80 ms).
+	if cf, ok := tryBody(samples[minInt(len(samples), proto.CtrlChirpSamples):]); ok {
+		return cf, true
+	}
+	if len(samples) > proto.ChirpSamples {
+		if cf, ok := tryBody(samples[proto.ChirpSamples:]); ok {
+			return cf, true
+		}
+	}
+	return ControlFrame{}, false
+}
+
+func decodeCtrlLLR(llr []float64) (ControlFrame, bool) {
 	if len(llr) > proto.CtrlCodedBits {
 		llr = llr[:proto.CtrlCodedBits]
 	}
+	if len(llr) < proto.CtrlCodedBits {
+		return ControlFrame{}, false
+	}
 	nInfo := proto.CtrlPayloadBits + proto.CtrlCRCBits
-	bits := fec.ConvDecode(llr, nInfo)
+	bits := fec.ConvDecodeR12(llr, nInfo)
 	if len(bits) < nInfo {
 		return ControlFrame{}, false
 	}
@@ -364,7 +420,18 @@ func DecodeControl(samples []float64) (ControlFrame, bool) {
 	if got != crc {
 		return ControlFrame{}, false
 	}
-	return unpackControlBits(payload), true
+	cf := unpackControlBits(payload)
+	if cf.Extra != proto.ProtoVersion {
+		return ControlFrame{}, false
+	}
+	return cf, true
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // FrameSamples returns the on-air sample count for a data frame of the given gear.
@@ -375,9 +442,18 @@ func FrameSamples(gear int) int {
 	return proto.ChirpSamples + OFDMSampleCount(gear)
 }
 
-// ControlSamples is the on-air length of a control frame.
+// ControlSamples is the on-air length of a v0.5.0 control frame.
 func ControlSamples() int {
-	return proto.ChirpSamples + proto.CtrlFSKSymbols*proto.CtrlSymSamp
+	return proto.CtrlChirpSamples + proto.CtrlFSKSymbols*proto.CtrlSymSamp
+}
+
+// ControlBodyOffset is the sample index of the 8-FSK body after a double chirp
+// when the detector locked copy (0 = first, 1 = second).
+func ControlBodyOffset(copy int) int {
+	if copy <= 0 {
+		return proto.CtrlChirpSamples
+	}
+	return proto.ChirpSamples
 }
 
 // PAPROf returns the PAPR of an encoded frame body (excluding chirp).

@@ -98,9 +98,19 @@ func DemodFSK(samples []float64, tones, symSamp int) []float64 {
 	nVals := 1 << bps
 	for s := 0; s < nsym; s++ {
 		seg := samples[s*symSamp : (s+1)*symSamp]
+		var noise float64
 		for t := 0; t < tones; t++ {
 			energy[t] = goertzel(seg, fskFreq(t, tones))
-			metric[t] = math.Log(energy[t] + 1e-18)
+			noise += energy[t]
+		}
+		noise /= float64(tones)
+		if noise < 1e-18 {
+			noise = 1e-18
+		}
+		for t := 0; t < tones; t++ {
+			// Normalize by the mean tone energy so low-SNR LLRs stay scaled
+			// for the Viterbi decoder instead of collapsing toward zero.
+			metric[t] = energy[t] / noise
 		}
 		for b := 0; b < bps; b++ {
 			max0 := -1e30
@@ -119,6 +129,43 @@ func DemodFSK(samples []float64, tones, symSamp int) []float64 {
 			}
 			out[s*bps+b] = max0 - max1
 		}
+	}
+	return out
+}
+
+// DemodFSKTracked demodulates nsym symbols while tracking a slow sample-clock
+// drift. Each symbol window may slip by ±2 samples around the predicted start.
+func DemodFSKTracked(samples []float64, tones, symSamp, nsym int) []float64 {
+	bps := bitsPerTone(tones)
+	if bps == 0 || symSamp <= 0 || nsym <= 0 {
+		return nil
+	}
+	out := make([]float64, 0, nsym*bps)
+	off := 0
+	for s := 0; s < nsym; s++ {
+		bestOff := off
+		bestE := -1.0
+		for d := -2; d <= 2; d++ {
+			st := off + d
+			if st < 0 || st+symSamp > len(samples) {
+				continue
+			}
+			seg := samples[st : st+symSamp]
+			var e float64
+			for t := 0; t < tones; t++ {
+				e += goertzel(seg, fskFreq(t, tones))
+			}
+			if e > bestE {
+				bestE = e
+				bestOff = st
+			}
+		}
+		if bestOff+symSamp > len(samples) {
+			return nil
+		}
+		llr := DemodFSK(samples[bestOff:bestOff+symSamp], tones, symSamp)
+		out = append(out, llr...)
+		off = bestOff + symSamp
 	}
 	return out
 }
