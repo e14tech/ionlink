@@ -1,0 +1,101 @@
+# Changelog
+
+All notable IonLink releases are recorded here. Wire-format details live in
+[SPEC.md](SPEC.md).
+
+## v0.4.0 — 2026-12-19
+
+Wire-breaking control and Gear 0 FSK timing update.
+
+Live two-laptop acoustic tests of v0.3.1 showed both stations detecting each
+other's 80 ms chirp (`SNR`) while neither decoded the following CONNECT.
+Control frames used 16-FSK at 31.25 Hz tone spacing with 3 ms symbols. A
+3 ms Goertzel window has a 333 Hz main lobe, more than ten times the tone
+spacing, and 3 ms is shorter than both 5–15 ms room echo and 2–5 ms HF
+delay spread. Inter-symbol interference smeared the control body.
+
+v0.4.0 changes:
+
+- Control frames are 8-FSK, 8 tones at 62.5 Hz, 16 ms symbols (192 samples).
+  `Δf = 1/T`, so the tones are strictly orthogonal. The rate-1/4
+  convolutional control code is unchanged (280 coded bits plus 2 pad bits,
+  94 symbols). A control burst is 19,008 samples (1,584 ms) including the
+  chirp.
+- Gear 0 16-FSK symbols are 32 ms (384 samples) so 31.25 Hz spacing is also
+  strictly orthogonal.
+- `ModulateFSK` / `DemodFSK` take the tone count and Gray-code 4-, 8-, or
+  16-FSK. Demodulation is carrier-phase invariant.
+- Live `--audio` mode polls `PullTX()` about every 5 ms. The ARQ engine
+  treated two idle polls as a reply timeout, so a caller retransmitted
+  CONNECT after ~10 ms and never listened for CONACK. Live mode now waits a
+  4 s wall-clock turnaround. Loopback tests keep the fast two-poll retry.
+- Streaming RX emits `SNR` once per detected frame, holds a chirp lock
+  while 30 ms chunks arrive, searches a wider timing window under multipath
+  and room echo, and does not drop a real chirp that follows a false lock.
+- Half-duplex live audio discards capture while transmitting. The capture
+  queue holds about 8 s so a Gear 0 or control burst is not truncated.
+- Acoustic room-echo, HF multipath, and 30 ms streaming tests cover
+  CONNECT → CONACK → multi-frame data → DISCONNECT.
+- `fineCFO` sign restored so +3 Hz residual CFO is cancelled, not doubled.
+- `Detect` global search replaces a local lock only when the new peak is
+  stronger.
+- OFDM LLRs use per-subcarrier MMSE noise variance.
+- Control Viterbi traceback starts at state 0 after the 6-bit tail.
+- ARQ checks session IDs, treats sequence 0 as valid on wrap, resets HARQ
+  maps on CONNECT, and keeps 500 Hz stations at gear 2 or below.
+- Gear 8 CIR interpolation uses 16 taps; data timing search covers ±2 ms.
+- Connected data RX NAKs a failed frame after a short quiet tail instead of
+  waiting for the 1.58 s control window. Two failed bursts step down two
+  gears toward Gear 0.
+- `ionlink` opens live audio by default. `--audio=false` selects headless
+  mode. `CGO_ENABLED=0` builds fall back to headless when the audio stub
+  cannot open a device. `--sim`, `--list-audio`, and `--version` do not open
+  audio devices.
+- A weak chirp lock yields when a stronger preamble arrives, and DISC is
+  echoed so the station that started teardown can leave DISCONNECTING.
+
+See [RF_AUDIT.md](RF_AUDIT.md) for the acoustic shakedown and DSP review
+notes.
+
+v0.3.1 stations cannot decode v0.4.0 control frames.
+
+## v0.3.1 — 2026-12-19
+
+Live-audio chirp `Detect` bounds fix.
+
+On a 9,120-sample live capture buffer the local-refine loop indexed
+`corrDn[lo]` without the empty-window clamp used by the coarse search. That
+produced an 8,641-lag correlation and panicked. The down-chirp window is
+now shared and clamped, `consumeRX` guards offset slicing, and streaming
+regression tests cover 30 ms chunks and the 9,120-sample buffer that
+crashed live capture.
+
+Acoustic shakedown after this fix still found the 3 ms control-FSK and
+5 ms `PullTX()` retry bugs corrected in v0.4.0: chirps were heard, control
+frames were not decoded, and a live caller did not wait a radio turnaround
+before retrying CONNECT.
+
+## v0.3.0 — 2026-12-19
+
+- Gear 8 is true 64-QAM R=3/4 with reserved-tone PAPR control.
+- Multi-codeword ARQ bursts (1–8) with selective ACK/NAK bitmaps.
+- IR-HARQ redundancy versions RV0–RV3 on rate-3/4 gears.
+- Burst size falls back to one codeword under QRN, QSB, or repeated NAKs.
+
+## v0.2.0 — 2026-12-19
+
+- Live sound-card audio via `malgo`, with a `CGO_ENABLED=0` stub.
+- PTT/CAT: XML-RPC (flrig), serial RTS/DTR, and VOX/none.
+- Gear 8 introduced as 64-QAM.
+- Incremental-redundancy HARQ, dictionary zstd compression, and the
+  ITU-R F.1487 two-path Watterson simulator.
+- TCP TNC ports remain compatible with v0.1.
+
+## v0.1.0 — 2026-12-19
+
+First public modem:
+
+- 12 kHz OFDM and 16-FSK PHY, chirp sync, QC-LDPC, CRC, and Chase HARQ.
+- Adaptive gears 0–7 and stop-and-wait ARQ.
+- TCP TNC command port 8300 and data port 8301.
+- CLI encode/decode, simulator, and wire specification.

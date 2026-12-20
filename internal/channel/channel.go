@@ -253,3 +253,112 @@ func complexGaussProcess(n int, rng *rand.Rand, doppler float64) ([]float64, []f
 func AWGNOnly(samples []float64, snrDb float64, seed int64) []float64 {
 	return Apply(samples, Config{SNRDb: snrDb, Seed: seed})
 }
+
+// Echo is one delayed acoustic reflection.
+type Echo struct {
+	DelayMs float64
+	GainDb  float64
+}
+
+// RoomEchoes is a typical indoor impulse response: direct path plus
+// reflections at 3, 7, and 12 ms.
+func RoomEchoes() []Echo {
+	return []Echo{
+		{DelayMs: 3, GainDb: -6},
+		{DelayMs: 7, GainDb: -10},
+		{DelayMs: 12, GainDb: -15},
+	}
+}
+
+// ApplyAcoustic simulates a laptop-speaker to laptop-mic path: room echoes,
+// a mild 300–3400 Hz transducer bandpass, carrier offset, sample-rate drift,
+// and AWGN.
+func ApplyAcoustic(samples []float64, echoes []Echo, snrDb, cfoHz, driftPPM float64, seed int64) []float64 {
+	out := applyEchoes(samples, echoes)
+	out = bandpass(out, 300, 3400)
+	if driftPPM != 0 {
+		out = resamplePPM(out, driftPPM)
+	}
+	return Apply(out, Config{SNRDb: snrDb, CFOHz: cfoHz, Seed: seed})
+}
+
+func applyEchoes(x []float64, echoes []Echo) []float64 {
+	maxDelay := 0
+	for _, e := range echoes {
+		d := int(e.DelayMs*float64(proto.SampleRate)/1000.0 + 0.5)
+		if d > maxDelay {
+			maxDelay = d
+		}
+	}
+	out := make([]float64, len(x)+maxDelay)
+	copy(out, x)
+	for _, e := range echoes {
+		d := int(e.DelayMs*float64(proto.SampleRate)/1000.0 + 0.5)
+		if d < 1 {
+			continue
+		}
+		g := math.Pow(10, e.GainDb/20)
+		for i := 0; i < len(x); i++ {
+			out[i+d] += g * x[i]
+		}
+	}
+	inRMS := dsp.RMS(x)
+	outRMS := dsp.RMS(out)
+	if inRMS > 0 && outRMS > 0 {
+		dsp.Scale(out, inRMS/outRMS)
+	}
+	return out
+}
+
+func bandpass(x []float64, loHz, hiHz float64) []float64 {
+	if len(x) == 0 {
+		return x
+	}
+	nfft := dsp.NextPow2(len(x))
+	spec := make([]complex128, nfft)
+	for i, v := range x {
+		spec[i] = complex(v, 0)
+	}
+	dsp.FFT(spec)
+	binHz := float64(proto.SampleRate) / float64(nfft)
+	for k := 0; k < nfft; k++ {
+		f := float64(k) * binHz
+		if k > nfft/2 {
+			f = float64(nfft-k) * binHz
+		}
+		if f < loHz || f > hiHz {
+			spec[k] = 0
+		}
+	}
+	dsp.IFFT(spec)
+	out := make([]float64, len(x))
+	for i := range out {
+		out[i] = real(spec[i])
+	}
+	return out
+}
+
+func resamplePPM(x []float64, ppm float64) []float64 {
+	if len(x) == 0 || ppm == 0 {
+		out := make([]float64, len(x))
+		copy(out, x)
+		return out
+	}
+	ratio := 1 + ppm*1e-6
+	n := int(float64(len(x))/ratio + 0.5)
+	if n < 1 {
+		n = 1
+	}
+	out := make([]float64, n)
+	for i := 0; i < n; i++ {
+		src := float64(i) * ratio
+		j := int(src)
+		frac := src - float64(j)
+		if j+1 < len(x) {
+			out[i] = x[j]*(1-frac) + x[j+1]*frac
+		} else if j < len(x) {
+			out[i] = x[j]
+		}
+	}
+	return out
+}

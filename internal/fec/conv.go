@@ -83,16 +83,11 @@ func ConvDecode(llr []float64, nInfo int) []byte {
 		}
 		metric, next = next, metric
 	}
-	end := 0
-	best := metric[0]
-	for s := 1; s < convStates; s++ {
-		if metric[s] < best {
-			best = metric[s]
-			end = s
-		}
-	}
+	// ConvEncode appends 6 zero tail bits, so the trellis must terminate in
+	// state 0. Starting traceback from the free minimum-cost state throws
+	// away that constraint and costs coding gain on control frames.
 	bits := make([]byte, nSteps)
-	s := end
+	s := 0
 	for t := nSteps - 1; t >= 0; t-- {
 		bits[t] = pbit[t][s]
 		s = int(prev[t][s])

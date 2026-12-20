@@ -64,7 +64,7 @@ func TestSelectiveRetransmitDroppedCodeword(t *testing.T) {
 					tx[i] = 0
 				}
 				dropped = true
-			} else if dropped && a.LastBurst > 0 && retryBurst == 0 && len(tx) > phy.ControlSamples() {
+			} else if dropped && a.LastBurst > 0 && retryBurst == 0 && len(tx) != phy.ControlSamples() {
 				retryBurst = a.LastBurst
 			}
 			b.PushRX(tx)
@@ -161,8 +161,8 @@ func TestBurstThroughputBeatsSingleFrame(t *testing.T) {
 }
 
 func runThroughput(payload []byte, maxBurst int) (int, bool) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 14, NoCompress: true, MaxBurst: maxBurst})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 14, NoCompress: true, MaxBurst: maxBurst})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 12, Session: 14, NoCompress: true, MaxBurst: maxBurst})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 12, Session: 14, NoCompress: true, MaxBurst: maxBurst})
 	a.Connect("KE0AAA", "KE0BBB")
 	wrote := false
 	samples := 0

@@ -102,6 +102,9 @@ func (e *Engine) fillBurst() {
 }
 
 func (e *Engine) encodeBurst() []float64 {
+	if e.gear != e.txGear && e.outstanding() > 0 {
+		e.resegmentBurst(e.gear)
+	}
 	var pcm []float64
 	n := 0
 	for _, cw := range e.burst {
@@ -152,6 +155,16 @@ func (e *Engine) applySACK(cf phy.ControlFrame) {
 			delta += 256
 		}
 		if delta < 8 && sack&(1<<uint(delta)) != 0 {
+			cw.ack = true
+			changed = true
+			continue
+		}
+		// A NAK/ACK base past this sequence means the peer already delivered it.
+		back := int(base - cw.seq)
+		if back < 0 {
+			back += 256
+		}
+		if back > 0 && back < 128 {
 			cw.ack = true
 			changed = true
 		}
@@ -365,6 +378,11 @@ func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
 			for i := range e.burst {
 				e.burst[i].rv = 0
 			}
+		} else {
+			// The recommended gear cannot carry the in-flight payloads.
+			// Rebuild the unacked user bytes at that gear so both stations
+			// can step down together instead of stranding the receiver.
+			e.resegmentBurst(next)
 		}
 	} else if proto.Rate34(e.txGear) {
 		for i := range e.burst {
@@ -385,6 +403,59 @@ func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
 		e.state = StateDisc
 		e.emit("DISCONNECTED")
 	}
+}
+
+func (e *Engine) resegmentBurst(next int) {
+	var user []byte
+	var first byte
+	have := false
+	for _, cw := range e.burst {
+		if cw.ack {
+			continue
+		}
+		if !have {
+			first = cw.seq
+			have = true
+		}
+		user = append(user, cw.user...)
+	}
+	e.gear = next
+	e.txGear = next
+	if !have {
+		return
+	}
+	e.burst = nil
+	e.seq = first - 1
+	e.txData = append(user, e.txData...)
+	e.fillBurst()
+}
+
+func (e *Engine) resetRXSession() {
+	e.rxHARQ = map[byte]*fec.HARQBuffer{}
+	e.rxFail = map[byte]int{}
+	e.rxHold = map[byte][]byte{}
+	e.rxBurstN = 0
+	e.rxBurstG = 0
+	e.rxOpen = false
+	e.rxBase = 0
+	e.harqFails = 0
+}
+
+// harqSeq picks the sequence number used to key a HARQ buffer. A CRC-failed
+// header is trusted only when its sequence sits in the current burst window;
+// otherwise the expected next sequence is used so a missed chirp cannot
+// poison another frame's combining buffer. Sequence 0 is valid on wrap.
+func (e *Engine) harqSeq(dec phy.DecodeResult) byte {
+	expected := e.rxSeq + 1 + byte(e.rxBurstG)
+	seq := dec.Header.Seq
+	window := e.rxBurstN
+	if window < 1 {
+		window = proto.MaxBurst
+	}
+	if seqDelta(seq, e.rxSeq+1) < window {
+		return seq
+	}
+	return expected
 }
 
 func (e *Engine) rxHARQFor(seq byte, gear int) *fec.HARQBuffer {

@@ -1,10 +1,12 @@
-# IonLink v0.3 Wire Protocol
+# IonLink v0.4 Wire Protocol
 
-IonLink is an HF adaptive ARQ modem. This document specifies the v0.3 on-air
+IonLink is an HF adaptive ARQ modem. This document specifies the v0.4 on-air
 format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
 TNC) can encode, decode, and audit frames without reading the Go sources.
-v0.3 keeps the v0.1 TCP TNC ports and command set, upgrades Gear 8 to
-64-QAM R=3/4, and adds multi-codeword ARQ bursts with selective ACK/NAK.
+v0.4 keeps the v0.1 TCP TNC ports and command set, and replaces the v0.3
+3 ms control FSK with orthogonal 8-FSK so control frames survive HF
+multipath and room echo. Gear 0 16-FSK symbols are lengthened to 32 ms for
+the same orthogonality.
 
 PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
 FEC information blocks are packed MSB-first. Bits inside a byte are also taken
@@ -74,8 +76,8 @@ OFDM data symbols use selected mapping, then iterative clipping and filtering:
   least one subcarrier outside the occupied edges is at or below −50 dBc
   relative to the in-band peak.
 
-Gear 0 and every control frame use constant-envelope 16-FSK, so their PAPR is
-0 dB.
+Gear 0 uses constant-envelope 16-FSK and control frames use constant-envelope
+8-FSK, so their PAPR is 0 dB.
 
 ## 2. Bandwidth, carriers, and pilots
 
@@ -147,11 +149,11 @@ estimate and picks the mask whose signed pilots best match.
 
 ## 3. Speed ladder
 
-v0.3 implements gears 0–8.
+v0.4 implements gears 0–8.
 
 | Gear | Mode | Modulation | FEC | Mother N | Info bits | TX bits | Design SNR | Design net |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | 500 Hz | 16-FSK | R=1/2 | 576 | 288 | 576 | ~ −14 dB | ~ 70–90 bps |
+| 0 | 500 Hz | 16-FSK | R=1/2 | 576 | 288 | 576 | ~ −14 dB | ~ 50–70 bps |
 | 1 | 500 Hz | OFDM BPSK | R=1/2 | 576 | 288 | 576 | ~ −9 dB | ~ 110 bps |
 | 2 | 500 Hz | OFDM QPSK | R=1/2 | 576 | 288 | 576 | ~ −6 dB | ~ 220 bps |
 | 3 | 2300 Hz | OFDM BPSK | R=1/2 | 1152 | 576 | 1152 | ~ −3 dB | ~ 570 bps |
@@ -212,17 +214,27 @@ Bits are taken MSB-first within each carrier.
   are `000 → +7`, `001 → +5`, `011 → +3`, `010 → +1`, `110 → −1`,
   `111 → −3`, `101 → −5`, `100 → −7`. Both axes are scaled by `1/√42`.
 
-### 16-FSK
+### FSK
 
-16 tones are spaced `500/16 = 31.25` Hz across 1,250–1,750 Hz:
+M-FSK tones are spaced evenly across 1,250–1,750 Hz:
 
 ```
-f(tone) = 1250 + (tone + 0.5) * 31.25 Hz,  tone = 0..15
+spacing = 500 / M Hz
+f(tone) = 1250 + (tone + 0.5) * spacing,  tone = 0..M-1
 ```
 
-A 4-bit value `v` selects tone `v XOR (v >> 1)`. Gear 0 symbols are 240
-samples (20 ms) and carry the 576-bit mother codeword in 144 symbols.
-Control symbols are 36 samples (3 ms).
+A bits-per-symbol value `v` selects tone `v XOR (v >> 1)` (Gray coding).
+Goertzel demodulation is carrier-phase invariant.
+
+Gear 0 uses 16-FSK (`M = 16`, 31.25 Hz spacing). Symbols are 384 samples
+(32 ms), so `Δf = 1/T = 31.25 Hz` and the tones are strictly orthogonal.
+The 576-bit mother codeword occupies 144 symbols.
+
+Control frames use 8-FSK (`M = 8`, 62.5 Hz spacing). Symbols are 192
+samples (16 ms), so `Δf = 1/T = 62.5 Hz`. The 16 ms window is longer than
+typical 2–5 ms HF delay spread and longer than the 3 ms v0.3 control
+symbol, whose 333 Hz main lobe was far wider than the 31.25 Hz tone
+spacing.
 
 ## 4. Preamble, sync, and CFO
 
@@ -257,15 +269,18 @@ between neighbouring pilots, with a 0.85/0.15 blend against the previous
 estimate.
 
 After coarse CFO correction, residual CFO may be refined from the cyclic
-prefix of the first training symbol. The analytic correlation of the prefix
-with the samples 256 symbols later gives
+prefix of the first training symbol. The analytic Schmidl-Cox correlation
+`sum conj(CP[n]) * symbol[n+256]` gives
 
 ```
 cfo = angle * 12000 / (2π * 256)
 ```
 
+A positive receive CFO produces a positive angle. The receiver then mixes
+the burst by `−cfo` before the training FFTs.
+
 Gear 0 has no training symbols. Its 16-FSK body starts immediately after the
-chirp.
+chirp. Control frames likewise start 8-FSK immediately after the chirp.
 
 ## 5. FEC, interleaving, CRC, and HARQ
 
@@ -418,11 +433,11 @@ sequence is acknowledged again and is not delivered twice.
 
 ## 7. Control frames
 
-CONNECT, CONACK, ACK, NAK, PING, and DISC are constant-envelope 500 Hz 16-FSK
+CONNECT, CONACK, ACK, NAK, PING, and DISC are constant-envelope 500 Hz 8-FSK
 bursts. Including the chirp they last:
 
 ```
-960 + 70 × 36 = 3,480 samples = 290 ms
+960 + 94 × 192 = 19,008 samples = 1,584 ms
 ```
 
 The 48-bit payload is:
@@ -434,7 +449,7 @@ The 48-bit payload is:
 | 16–23 | Sequence. ACK/NAK carry the base sequence of the burst window. |
 | 24–31 | SACK bitmap. Bit `i` set means base sequence `+ i` was received. |
 | 32–35 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
-| 36–39 | Recommended next gear, 0–15 (v0.3 uses 0–8) |
+| 36–39 | Recommended next gear, 0–15 (v0.4 uses 0–8) |
 | 40–43 | Burst length, 1–8 |
 | 44–47 | Reserved, transmitted as 0 |
 
@@ -451,9 +466,10 @@ Types:
 
 The 48 bits are followed by CRC-16. The 64-bit block is encoded with a
 constraint-length-7 rate-1/4 convolutional code, generators octal
-`171, 165, 153, 133`, plus 6 tail bits, producing 280 coded bits (70 FSK
-symbols). Including the chirp, a control frame is 3,480 samples (290 ms).
-The receiver uses soft Viterbi decoding. Positive LLR means bit 0.
+`171, 165, 153, 133`, plus 6 tail bits, producing 280 coded bits. Two zero
+pad bits fill the last 8-FSK symbol (282 bits, 94 symbols). Including the
+chirp, a control frame is 19,008 samples (1,584 ms). The receiver uses soft
+Viterbi decoding on the first 280 LLRs. Positive LLR means bit 0.
 
 Callsigns are not packed into the 48-bit control word. A listener that accepts
 CONNECT answers with CONACK using the session id from the caller. Host
@@ -468,6 +484,10 @@ at a time.
 ## 8. ARQ behaviour
 
 States: `DISC`, `CALLING`, `CONNECTED`, `DISCONNECTING`.
+
+A connected station that receives DISC echoes DISC and enters `DISC`. The
+station that started teardown leaves `DISCONNECTING` when that echo arrives,
+and retransmits DISC if the reply window expires.
 
 - A TX burst carries 1–8 data codewords back-to-back. Each codeword is a
   complete data frame with its own chirp, training symbols, sequence number,
@@ -508,7 +528,7 @@ Commands:
 | `DISCONNECT` | Orderly teardown |
 | `PING` | Send PING |
 | `ABORT` | Drop the session immediately |
-| `VERSION` | Report `VERSION 0.3.1` |
+| `VERSION` | Report `VERSION 0.4.0` |
 | `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth |
 | `COMP ON\|OFF` | Enable or disable per-frame compression |
 | `PTT ON\|OFF` | Key or unkey the configured PTT controller |
@@ -534,8 +554,11 @@ COMP <0|1>
 Bytes written to the data port are queued for transmission once the session
 is `CONNECTED`. Bytes received from the peer are written to the data port.
 
-A host may integrate the TNC by moving PCM itself, or start `ionlink --audio`
-to open a sound card. Live capture and playback use 20–40 ms periods.
+A host may integrate the TNC by moving PCM itself, or start `ionlink` to open
+the default sound card. Live audio is the default; `--audio=false` selects
+headless mode. `CGO_ENABLED=0` builds have no audio backend and stay headless.
+Live capture and playback use 20–40 ms periods. `--sim`, `--list-audio`, and
+`--version` do not open audio devices.
 `--ptt-lead` keys the radio before audio, `--ptt-tail` holds PTT after the
 burst, and the receiver blanks AGC recovery samples after local transmit.
 

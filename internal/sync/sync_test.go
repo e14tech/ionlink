@@ -187,3 +187,18 @@ func TestDetectNoiseStreamingChunks(t *testing.T) {
 		detectNoPanic(t, noise, 0.18)
 	}
 }
+
+func TestDetectFindsChirpAfterOddPrefix(t *testing.T) {
+	pre := Preamble(0.4)
+	// A 143-sample prefix puts the chirp between stride-4 search points.
+	// The coarse pass used to lock a weaker sidelobe and miss the preamble.
+	buf := append(make([]float64, 143), pre...)
+	buf = append(buf, make([]float64, 400)...)
+	r := Detect(buf, 0.18)
+	if !r.Found || r.Peak < 0.7 {
+		t.Fatalf("chirp missed after 143-sample prefix: found=%v off=%d peak=%.3f", r.Found, r.Offset, r.Peak)
+	}
+	if r.Offset < 135 || r.Offset > 150 {
+		t.Fatalf("chirp offset %d, want about 143", r.Offset)
+	}
+}

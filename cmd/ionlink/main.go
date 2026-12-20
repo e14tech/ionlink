@@ -31,7 +31,7 @@ func main() {
 	payload := flag.String("payload", "IonLink", "payload text for --encode-wav")
 	sim := flag.Bool("sim", false, "run the built-in adaptive-gear benchmark")
 	simChannel := flag.String("sim-channel", "awgn", "simulator channel: awgn, good, moderate, poor, disturbed")
-	useAudio := flag.Bool("audio", false, "open live sound-card audio")
+	useAudio := flag.Bool("audio", true, "open live sound-card audio (default true; --audio=false for headless)")
 	listAudio := flag.Bool("list-audio", false, "list capture and playback devices")
 	inDev := flag.String("in-dev", "default", "capture device name, id, or default")
 	outDev := flag.String("out-dev", "default", "playback device name, id, or default")
@@ -126,6 +126,7 @@ func main() {
 		AudioDrain: *pttTail,
 		AGCBlank:   *pttTail + 40*time.Millisecond,
 		NoCompress: *noCompress,
+		ReplyWait:  4 * time.Second,
 	})
 	srv, err := host.Listen(*port, *port+1, eng)
 	if err != nil {
@@ -138,15 +139,28 @@ func main() {
 	fmt.Printf("IonLink %s TNC command :%d data :%d call %s bw %d ptt %s\n", proto.Version, *port, *port+1, *call, *bw, mode)
 
 	stopAudio := make(chan struct{})
+	audioExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "audio" {
+			audioExplicit = true
+		}
+	})
 	if *useAudio {
 		stream, err := audio.Open(audio.Config{InDev: *inDev, OutDev: *outDev, PeriodMs: audio.DefaultPeriodMs})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "audio: %v\n", err)
-			os.Exit(1)
+			// CGO_ENABLED=0 stubs and machines without a usable device stay
+			// in headless mode unless the operator explicitly required audio.
+			if !audio.Available() || !audioExplicit {
+				fmt.Fprintf(os.Stderr, "audio: %v; continuing headless\n", err)
+			} else {
+				fmt.Fprintf(os.Stderr, "audio: %v\n", err)
+				os.Exit(1)
+			}
+		} else {
+			defer stream.Close()
+			go runAudio(eng, stream, ctrl, *pttLead, *pttTail, stopAudio)
+			fmt.Printf("live audio in=%s out=%s period %d ms\n", *inDev, *outDev, audio.DefaultPeriodMs)
 		}
-		defer stream.Close()
-		go runAudio(eng, stream, ctrl, *pttLead, *pttTail, stopAudio)
-		fmt.Printf("live audio in=%s out=%s period %d ms\n", *inDev, *outDev, audio.DefaultPeriodMs)
 	}
 
 	ch := make(chan os.Signal, 1)
@@ -166,6 +180,10 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 		default:
 		}
 		n, err := stream.Read(rx)
+		if keyed {
+			// Half-duplex: discard capture while the local burst is on air.
+			n = 0
+		}
 		if err == nil && n > 0 {
 			eng.PushRX(rx[:n])
 		}
@@ -178,9 +196,15 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 				}
 			}
 			_ = stream.Write(tx)
-			// Wait for the queued audio to drain plus the configured tail.
+			// Wait for the queued audio to drain plus the configured tail,
+			// draining capture so local speaker audio is not decoded.
 			drain := time.Duration(len(tx)) * time.Second / time.Duration(proto.SampleRate)
-			time.Sleep(drain + tail)
+			deadline := time.Now().Add(drain + tail)
+			for time.Now().Before(deadline) {
+				_, _ = stream.Read(rx)
+				time.Sleep(5 * time.Millisecond)
+			}
+			_, _ = stream.Read(rx)
 			_ = ctrl.SetPTT(false)
 			keyed = false
 		} else {

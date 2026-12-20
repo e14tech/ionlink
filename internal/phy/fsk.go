@@ -6,35 +6,61 @@ import (
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
-const fskTones = 16
+func bitsPerTone(tones int) int {
+	switch tones {
+	case 4:
+		return 2
+	case 8:
+		return 3
+	case 16:
+		return 4
+	default:
+		return 0
+	}
+}
 
-func fskFreq(tone int) float64 {
-	spacing := 500.0 / float64(fskTones)
+func fskFreq(tone, tones int) float64 {
+	spacing := 500.0 / float64(tones)
 	return proto.ChirpHzLo + (float64(tone)+0.5)*spacing
 }
 
-// gray16 maps a 4-bit value to a tone index using Gray coding.
-func gray16(v int) int {
+// gray maps a bitsPerTone-wide value onto a tone index.
+func gray(v int) int {
 	return v ^ (v >> 1)
 }
 
-func ungray16(g int) int {
-	v := g
-	v ^= v >> 1
-	v ^= v >> 2
-	v ^= v >> 4
-	return v & 15
+func padFSKBits(bits []byte, bps int) []byte {
+	if bps <= 0 {
+		return bits
+	}
+	rem := len(bits) % bps
+	if rem == 0 {
+		return bits
+	}
+	out := make([]byte, len(bits)+bps-rem)
+	copy(out, bits)
+	return out
 }
 
-// ModulateFSK generates constant-envelope 16-FSK samples for bits (length multiple of 4).
-func ModulateFSK(bits []byte, symSamp int, amp float64) []float64 {
-	nsym := len(bits) / 4
+// ModulateFSK generates constant-envelope M-FSK samples. tones must be 4, 8, or 16.
+// bits are packed MSB-first into Gray-coded symbols; a short tail is zero-padded.
+func ModulateFSK(bits []byte, tones, symSamp int, amp float64) []float64 {
+	bps := bitsPerTone(tones)
+	if bps == 0 || symSamp <= 0 {
+		return nil
+	}
+	bits = padFSKBits(bits, bps)
+	nsym := len(bits) / bps
 	out := make([]float64, nsym*symSamp)
 	phase := 0.0
+	mask := (1 << bps) - 1
 	for s := 0; s < nsym; s++ {
-		v := int(bits[s*4]&1)<<3 | int(bits[s*4+1]&1)<<2 | int(bits[s*4+2]&1)<<1 | int(bits[s*4+3]&1)
-		tone := gray16(v)
-		f := fskFreq(tone)
+		v := 0
+		for b := 0; b < bps; b++ {
+			v = (v << 1) | int(bits[s*bps+b]&1)
+		}
+		tone := gray(v) & mask
+		f := fskFreq(tone, tones)
 		w := 2 * math.Pi * f / float64(proto.SampleRate)
 		for n := 0; n < symSamp; n++ {
 			out[s*symSamp+n] = amp * math.Sin(phase)
@@ -58,31 +84,30 @@ func goertzel(samples []float64, freq float64) float64 {
 	return re*re + im*im
 }
 
-// DemodFSK returns soft LLRs (positive => bit 0) for 16-FSK symbols.
-func DemodFSK(samples []float64, symSamp int) []float64 {
+// DemodFSK returns soft LLRs (positive => bit 0) for M-FSK symbols.
+// Goertzel energy is independent of carrier phase. tones must be 4, 8, or 16.
+func DemodFSK(samples []float64, tones, symSamp int) []float64 {
+	bps := bitsPerTone(tones)
+	if bps == 0 || symSamp <= 0 {
+		return nil
+	}
 	nsym := len(samples) / symSamp
-	out := make([]float64, nsym*4)
-	energy := make([]float64, fskTones)
+	out := make([]float64, nsym*bps)
+	energy := make([]float64, tones)
+	metric := make([]float64, tones)
+	nVals := 1 << bps
 	for s := 0; s < nsym; s++ {
 		seg := samples[s*symSamp : (s+1)*symSamp]
-		maxE := 1e-18
-		for t := 0; t < fskTones; t++ {
-			energy[t] = goertzel(seg, fskFreq(t))
-			if energy[t] > maxE {
-				maxE = energy[t]
-			}
-		}
-		// Convert energy to a metric. Use log-energy for max-log LLRs.
-		metric := make([]float64, fskTones)
-		for t := 0; t < fskTones; t++ {
+		for t := 0; t < tones; t++ {
+			energy[t] = goertzel(seg, fskFreq(t, tones))
 			metric[t] = math.Log(energy[t] + 1e-18)
 		}
-		for b := 0; b < 4; b++ {
+		for b := 0; b < bps; b++ {
 			max0 := -1e30
 			max1 := -1e30
-			shift := 3 - b
-			for v := 0; v < 16; v++ {
-				tone := gray16(v)
+			shift := bps - 1 - b
+			for v := 0; v < nVals; v++ {
+				tone := gray(v)
 				m := metric[tone]
 				if (v>>shift)&1 == 0 {
 					if m > max0 {
@@ -92,13 +117,17 @@ func DemodFSK(samples []float64, symSamp int) []float64 {
 					max1 = m
 				}
 			}
-			out[s*4+b] = max0 - max1
+			out[s*bps+b] = max0 - max1
 		}
 	}
 	return out
 }
 
-// FSKSymbolCount returns how many 16-FSK symbols are needed for nbits.
-func FSKSymbolCount(nbits int) int {
-	return (nbits + 3) / 4
+// FSKSymbolCount returns how many M-FSK symbols are needed for nbits.
+func FSKSymbolCount(nbits, tones int) int {
+	bps := bitsPerTone(tones)
+	if bps <= 0 {
+		return 0
+	}
+	return (nbits + bps - 1) / bps
 }

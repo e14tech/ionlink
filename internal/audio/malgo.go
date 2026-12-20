@@ -167,8 +167,9 @@ func (s *malgoStream) pushCapture(in []byte, frames uint32) {
 		v := int16(uint16(in[2*i]) | uint16(in[2*i+1])<<8)
 		s.rx = append(s.rx, float64(v)/32768.0)
 	}
-	// Bound the capture queue to about 2 seconds.
-	max := proto.SampleRate * 2
+	// Bound the capture queue to about 8 seconds so a Gear 0 or control
+	// burst plus turnaround is not truncated while the reader is in TX.
+	max := proto.SampleRate * 8
 	if len(s.rx) > max {
 		s.rx = s.rx[len(s.rx)-max:]
 	}

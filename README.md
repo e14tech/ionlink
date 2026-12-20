@@ -1,16 +1,19 @@
 # IonLink
 
-IonLink is an HF adaptive OFDM / 16-FSK ARQ modem. v0.3 upgrades Gear 8 to
-true 64-QAM R=3/4 and adds multi-codeword ARQ bursts with selective ACK/NAK
-so half-duplex turnaround is amortized. Live audio, rig PTT/CAT, IR-HARQ,
-optional zstd compression, and the ITU-R F.1487 Watterson simulator remain.
+IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.4 makes control and
+Gear 0 FSK strictly orthogonal and long enough for HF multipath and room
+echo, and fixes live-audio half-duplex turnaround so CONNECT/CONACK can
+complete on a real sound card. Gear 8 remains 64-QAM R=3/4 with
+multi-codeword ARQ bursts.
 
-The on-air format is specified in [SPEC.md](SPEC.md).
+The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
 - 12 kHz, 16-bit mono PCM, 1,500 Hz audio centre
 - 500 Hz and 2,300 Hz OFDM plus a 500 Hz 16-FSK survival gear
+- Orthogonal 8-FSK control frames (16 ms symbols) for multipath and room echo
 - Adaptive gears 0–8 with 1-RTT SNR/gear feedback
 - Multi-codeword ARQ bursts with selective ACK/NAK and QRN fallback
 - QC-LDPC, CRC-32C, block interleaving, Chase combining, and IR-HARQ
@@ -31,13 +34,16 @@ go run ./cmd/ionlink --sim --sim-channel moderate
 go run ./cmd/ionlink --call KE0CPH --bw 2300 --port 8300
 ```
 
-Live radio, when CGO and a sound card are available:
+Live audio is on by default. `ionlink` opens the default capture and playback
+devices. Use `--audio=false` for headless or virtual-pipe operation. A
+`CGO_ENABLED=0` build has no sound-card backend and stays headless.
 
 ```bash
 go run ./cmd/ionlink --list-audio
-go run ./cmd/ionlink --audio --in-dev default --out-dev default \
+go run ./cmd/ionlink --in-dev default --out-dev default \
   --ptt-mode xmlrpc --xmlrpc-url http://127.0.0.1:12345 \
   --ptt-lead 80ms --ptt-tail 40ms --call KE0CPH
+go run ./cmd/ionlink --audio=false --call KE0CPH
 ```
 
 Encode and decode a WAV file:
@@ -47,10 +53,12 @@ go run ./cmd/ionlink --encode-wav frame.wav --gear 8 --payload "hello"
 go run ./cmd/ionlink --decode-wav frame.wav
 ```
 
-Headless / CI build without C audio headers:
+Headless / CI build without C audio headers. The binary still starts, and
+because live audio is unavailable it continues in headless mode:
 
 ```bash
 CGO_ENABLED=0 go build -o ionlink ./cmd/ionlink
+./ionlink --audio=false --call KE0CPH
 ```
 
 ## Architecture
@@ -60,20 +68,20 @@ CGO_ENABLED=0 go build -o ionlink ./cmd/ionlink
 | `internal/dsp` | FFT, ICF, WOLA, WAV |
 | `internal/fec` | QC-LDPC, convolutional FEC, CRC, interleaver, HARQ |
 | `internal/sync` | Chirp preamble, timing, CFO |
-| `internal/phy` | 16-FSK, OFDM, frame codec |
+| `internal/phy` | 8/16-FSK, OFDM, frame codec |
 | `internal/compress` | zstd dictionary compression |
 | `internal/channel` | AWGN, CFO, QRN, ITU Watterson fading |
 | `internal/audio` | Live PCM (`malgo` or CGO stub) |
 | `internal/rig` | XML-RPC CAT, serial PTT, VOX |
 | `internal/arq` | Link state machine and PCM loopback |
 | `internal/host` | TCP command and data ports |
-| `cmd/ionlink` | CLI, WAV tools, simulator, optional live audio |
+| `cmd/ionlink` | CLI, WAV tools, simulator, live audio by default |
 
 ## Gear table
 
 | Gear | Mode | Net rate (design) | SNR (2.5 kHz) |
 | --- | --- | --- | --- |
-| 0 | 500 Hz 16-FSK R=1/2 | ~70–90 bps | ~ −14 dB |
+| 0 | 500 Hz 16-FSK R=1/2 | ~50–70 bps | ~ −14 dB |
 | 1 | 500 Hz BPSK R=1/2 | ~110 bps | ~ −9 dB |
 | 2 | 500 Hz QPSK R=1/2 | ~220 bps | ~ −6 dB |
 | 3 | 2300 Hz BPSK R=1/2 | ~570 bps | ~ −3 dB |
