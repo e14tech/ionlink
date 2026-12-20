@@ -5,8 +5,9 @@ format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
 TNC) can encode, decode, and audit frames without reading the Go sources.
 v0.4 keeps the v0.1 TCP TNC ports and command set, and replaces the v0.3
 3 ms control FSK with orthogonal 8-FSK so control frames survive HF
-multipath and room echo. Gear 0 16-FSK symbols are lengthened to 32 ms for
-the same orthogonality.
+multipath and room echo. Gear L 16-FSK symbols are lengthened to 32 ms for
+the same orthogonality. Operators see that survival gear as Gear L; on the
+wire and in TNC commands it is encoded as integer 0.
 
 PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
 FEC information blocks are packed MSB-first. Bits inside a byte are also taken
@@ -76,7 +77,7 @@ OFDM data symbols use selected mapping, then iterative clipping and filtering:
   least one subcarrier outside the occupied edges is at or below −50 dBc
   relative to the in-band peak.
 
-Gear 0 uses constant-envelope 16-FSK and control frames use constant-envelope
+Gear L uses constant-envelope 16-FSK and control frames use constant-envelope
 8-FSK, so their PAPR is 0 dB.
 
 ## 2. Bandwidth, carriers, and pilots
@@ -149,11 +150,14 @@ estimate and picks the mask whose signed pilots best match.
 
 ## 3. Speed ladder
 
-v0.4 implements gears 0–8.
+v0.4 implements gears L, 1–8. Gear L is the human-facing name of the
+survival gear, analogous to a vehicle's low/granny gear. Protocol frames,
+header bitfields, gear indices, and TNC commands encode Gear L as integer
+`0`. Host software that reads `GEAR` therefore still sees `GEAR 0`.
 
 | Gear | Mode | Modulation | FEC | Mother N | Info bits | TX bits | Design SNR | Design net |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | 500 Hz | 16-FSK | R=1/2 | 576 | 288 | 576 | ~ −14 dB | ~ 50–70 bps |
+| L | 500 Hz | 16-FSK | R=1/2 | 576 | 288 | 576 | ~ −14 dB | ~ 50–70 bps |
 | 1 | 500 Hz | OFDM BPSK | R=1/2 | 576 | 288 | 576 | ~ −9 dB | ~ 110 bps |
 | 2 | 500 Hz | OFDM QPSK | R=1/2 | 576 | 288 | 576 | ~ −6 dB | ~ 220 bps |
 | 3 | 2300 Hz | OFDM BPSK | R=1/2 | 1152 | 576 | 1152 | ~ −3 dB | ~ 570 bps |
@@ -226,7 +230,7 @@ f(tone) = 1250 + (tone + 0.5) * spacing,  tone = 0..M-1
 A bits-per-symbol value `v` selects tone `v XOR (v >> 1)` (Gray coding).
 Goertzel demodulation is carrier-phase invariant.
 
-Gear 0 uses 16-FSK (`M = 16`, 31.25 Hz spacing). Symbols are 384 samples
+Gear L uses 16-FSK (`M = 16`, 31.25 Hz spacing). Symbols are 384 samples
 (32 ms), so `Δf = 1/T = 31.25 Hz` and the tones are strictly orthogonal.
 The 576-bit mother codeword occupies 144 symbols.
 
@@ -279,7 +283,7 @@ cfo = angle * 12000 / (2π * 256)
 A positive receive CFO produces a positive angle. The receiver then mixes
 the burst by `−cfo` before the training FFTs.
 
-Gear 0 has no training symbols. Its 16-FSK body starts immediately after the
+Gear L has no training symbols. Its 16-FSK body starts immediately after the
 chirp. Control frames likewise start 8-FSK immediately after the chirp.
 
 ## 5. FEC, interleaving, CRC, and HARQ
@@ -292,7 +296,7 @@ identity. Entry `−1` means the `Z × Z` zero block.
 
 | Use | N | K | Lifting Z |
 | --- | --- | --- | --- |
-| 500 Hz and gear 0 | 576 | 288 | 24 |
+| 500 Hz and Gear L | 576 | 288 | 24 |
 | 2300 Hz | 1152 | 576 | 48 |
 
 Columns 0–11 are information columns. Columns 12–23 are parity columns. The
@@ -344,7 +348,7 @@ stops early when every parity check is satisfied.
 ### Interleaver
 
 Coded bits are written row-wise and read column-wise. The column count is 16
-for gear 0 and `data_carriers * bits_per_carrier` for OFDM gears. The
+for Gear L and `data_carriers * bits_per_carrier` for OFDM gears. The
 interleaver pads with zeros to a whole number of rows. The receiver discards
 the pad after deinterleaving. OFDM modulation may add further zero bits so
 the padded stream fills the last data symbol; those filler bits are not part
@@ -399,7 +403,7 @@ one mother codeword so LLR combining is valid.
 
 ```
 [ 80 ms chirp preamble ]
-[ OFDM: 2 training symbols ]     gear 0 omits training symbols
+[ OFDM: 2 training symbols ]     Gear L omits training symbols
 [ modulated, interleaved LDPC codeword ]
 ```
 
@@ -411,7 +415,7 @@ The LDPC information block is:
 | Session | 1 byte |
 | Sequence | 1 byte |
 | Length/RV | 1 byte. Bits 5–0 are the on-air payload length (0–63). Bits 7–6 are reserved and transmitted as 0; the RV is recovered by puncture search. |
-| Gear/burst | 1 byte. Bits 3–0 are the gear (0–8). Bits 6–4 are burst length minus one (0–7 → 1–8 codewords). Bit 7 is reserved 0. |
+| Gear/burst | 1 byte. Bits 3–0 are the gear (0–8). Gear L is encoded as integer 0. Bits 6–4 are burst length minus one (0–7 → 1–8 codewords). Bit 7 is reserved 0. |
 | Payload | `length` on-air bytes |
 | CRC-32C | 4 bytes |
 | Zero pad | to K bits |
@@ -424,7 +428,7 @@ otherwise be sent and compression cannot carry more user data than the
 on-air maximum. Decompressed output is limited to 512 bytes.
 
 The gear byte lets a receiver resynchronise after the peer steps down.
-Maximum on-air payload is `K/8 − 5 − 4` bytes: 27 bytes for gears 0–2 and
+Maximum on-air payload is `K/8 − 5 − 4` bytes: 27 bytes for gears L–2 and
 63 bytes for gears 3–8. Compression may carry more than that many user
 bytes when the zstd frame still fits.
 
@@ -449,7 +453,7 @@ The 48-bit payload is:
 | 16–23 | Sequence. ACK/NAK carry the base sequence of the burst window. |
 | 24–31 | SACK bitmap. Bit `i` set means base sequence `+ i` was received. |
 | 32–35 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
-| 36–39 | Recommended next gear, 0–15 (v0.4 uses 0–8) |
+| 36–39 | Recommended next gear, 0–15 (v0.4 uses 0–8; Gear L is integer 0) |
 | 40–43 | Burst length, 1–8 |
 | 44–47 | Reserved, transmitted as 0 |
 
@@ -492,7 +496,7 @@ and retransmits DISC if the reply window expires.
 - A TX burst carries 1–8 data codewords back-to-back. Each codeword is a
   complete data frame with its own chirp, training symbols, sequence number,
   and burst-length field.
-- Nominal burst size is 1 on gears 0–2, 2 on gears 3–4, 4 on gears 5–6, and
+- Nominal burst size is 1 on gears L–2, 2 on gears 3–4, 4 on gears 5–6, and
   8 on gears 7–8. After a NAK the transmitter falls back to one codeword
   until later successful bursts raise the size again.
 - The receiver holds out-of-order codewords and delivers user bytes in
@@ -528,8 +532,8 @@ Commands:
 | `DISCONNECT` | Orderly teardown |
 | `PING` | Send PING |
 | `ABORT` | Drop the session immediately |
-| `VERSION` | Report `VERSION 0.4.0` |
-| `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth |
+| `VERSION` | Report `VERSION 0.4.1` |
+| `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports integer 0–8; Gear L is `GEAR 0`. |
 | `COMP ON\|OFF` | Enable or disable per-frame compression |
 | `PTT ON\|OFF` | Key or unkey the configured PTT controller |
 | `PTTMODE` | Report or set `NONE`, `VOX`, `XMLRPC`, or `SERIAL` |
@@ -547,7 +551,7 @@ PTT ON
 PTT OFF
 BUFFER <n>
 SNR <dB>
-GEAR <0..8>
+GEAR <0..8>   (Gear L is reported as 0)
 COMP <0|1>
 ```
 

@@ -27,7 +27,7 @@ func main() {
 	bw := flag.Int("bw", 2300, "bandwidth 500 or 2300")
 	encodeWAV := flag.String("encode-wav", "", "write a modulated WAV file")
 	decodeWAV := flag.String("decode-wav", "", "decode a WAV file")
-	gear := flag.Int("gear", 4, "gear for --encode-wav (0..8)")
+	gear := flag.Int("gear", 4, "gear for --encode-wav (L, 1..8; Gear L is integer 0)")
 	payload := flag.String("payload", "IonLink", "payload text for --encode-wav")
 	sim := flag.Bool("sim", false, "run the built-in adaptive-gear benchmark")
 	simChannel := flag.String("sim-channel", "awgn", "simulator channel: awgn, good, moderate, poor, disturbed")
@@ -72,7 +72,7 @@ func main() {
 	}
 	if *encodeWAV != "" {
 		if *gear < 0 || *gear > proto.MaxGear {
-			fmt.Fprintf(os.Stderr, "gear must be 0..%d\n", proto.MaxGear)
+			fmt.Fprintf(os.Stderr, "gear must be L (integer 0) through %s\n", proto.GearLabel(proto.MaxGear))
 			os.Exit(1)
 		}
 		h := phy.DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}
@@ -81,7 +81,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "encode-wav: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("wrote %s gear %d samples %d papr %.2f dB\n", *encodeWAV, *gear, len(frame), phy.PAPROf(frame))
+		fmt.Printf("wrote %s gear %s samples %d papr %.2f dB\n", *encodeWAV, proto.GearLabel(*gear), len(frame), phy.PAPROf(frame))
 		return
 	}
 	if *decodeWAV != "" {
@@ -224,7 +224,7 @@ func decodeFile(samples []float64) bool {
 		aligned = sync.ApplyCFOCorrection(aligned, r.CFOHz)
 	}
 	if cf, ok := phy.DecodeControl(aligned); ok {
-		fmt.Printf("CONTROL type=0x%02x session=%d seq=%d snr=%d gear=%d\n", cf.Type, cf.Session, cf.Seq, cf.SNR, cf.Gear)
+		fmt.Printf("CONTROL type=0x%02x session=%d seq=%d snr=%d gear=%s\n", cf.Type, cf.Session, cf.Seq, cf.SNR, proto.GearLabel(int(cf.Gear)))
 		return true
 	}
 	for g := 0; g <= proto.MaxGear; g++ {
@@ -234,7 +234,7 @@ func decodeFile(samples []float64) bool {
 		}
 		dec := phy.DecodeDataFrame(aligned[:need], g, nil)
 		if dec.OK {
-			fmt.Printf("DATA gear=%d session=%d seq=%d payload=%q\n", g, dec.Header.Session, dec.Header.Seq, dec.Payload)
+			fmt.Printf("DATA gear=%s session=%d seq=%d payload=%q\n", proto.GearLabel(g), dec.Header.Session, dec.Header.Seq, dec.Payload)
 			return true
 		}
 	}
@@ -286,10 +286,10 @@ func runSim(chName string) {
 			a.Write(payload)
 			wrote = true
 			lastGear = a.Gear()
-			fmt.Printf("connected at gear %d\n", lastGear)
+			fmt.Printf("connected at gear %s\n", proto.GearLabel(lastGear))
 		}
 		if g := a.Gear(); g != lastGear {
-			fmt.Printf("t=%3d gear %d -> %d  snr %.1f dB  harq %d\n", step, lastGear, g, a.SNR(), a.HARQCombines+b.HARQCombines)
+			fmt.Printf("t=%3d gear %s -> %s  snr %.1f dB  harq %d\n", step, proto.GearLabel(lastGear), proto.GearLabel(g), a.SNR(), a.HARQCombines+b.HARQCombines)
 			if g < lastGear {
 				sawDrop = true
 			}
@@ -310,7 +310,7 @@ func runSim(chName string) {
 		bps = float64(n*8) / air
 	}
 	fmt.Printf("HARQ combines: %d\n", a.HARQCombines+b.HARQCombines)
-	fmt.Printf("final gear: %d  snr: %.1f dB\n", a.Gear(), a.SNR())
+	fmt.Printf("final gear: %s  snr: %.1f dB\n", proto.GearLabel(a.Gear()), a.SNR())
 	fmt.Printf("received %d bytes  match=%v\n", n, ok)
 	fmt.Printf("on-air samples: %d  duration: %.2f s  net: %.0f bps\n", samples, air, bps)
 	fmt.Printf("wall time: %.2f s\n", elapsed)
