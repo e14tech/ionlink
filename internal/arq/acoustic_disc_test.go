@@ -50,17 +50,28 @@ func TestAcousticShortTransferDisconnect(t *testing.T) {
 		for poll := 0; poll < 6; poll++ {
 			if tx := a.PullTX(); len(tx) > 0 {
 				streamBurst(b, tx)
+				a.NoteTXDone()
 				moved = true
 			}
 			if tx := b.PullTX(); len(tx) > 0 {
 				streamBurst(a, tx)
+				b.NoteTXDone()
 				moved = true
 			}
 		}
 		if !moved {
 			time.Sleep(20 * time.Millisecond)
-			_ = a.PullTX()
-			_ = b.PullTX()
+			silence := make([]float64, proto.SampleRate/50)
+			a.PushRX(silence)
+			b.PushRX(silence)
+			if tx := a.PullTX(); len(tx) > 0 {
+				streamBurst(b, tx)
+				a.NoteTXDone()
+			}
+			if tx := b.PullTX(); len(tx) > 0 {
+				streamBurst(a, tx)
+				b.NoteTXDone()
+			}
 		}
 		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
 			a.Write(payload)
@@ -85,17 +96,28 @@ func TestAcousticShortTransferDisconnect(t *testing.T) {
 		for poll := 0; poll < 6; poll++ {
 			if tx := a.PullTX(); len(tx) > 0 {
 				streamBurst(b, tx)
+				a.NoteTXDone()
 			}
 			if tx := b.PullTX(); len(tx) > 0 {
 				streamBurst(a, tx)
+				b.NoteTXDone()
 			}
 		}
 		if a.State() == StateDisc && b.State() == StateDisc {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
-		_ = a.PullTX()
-		_ = b.PullTX()
+		silence := make([]float64, proto.SampleRate/50)
+		a.PushRX(silence)
+		b.PushRX(silence)
+		if tx := a.PullTX(); len(tx) > 0 {
+			streamBurst(b, tx)
+			a.NoteTXDone()
+		}
+		if tx := b.PullTX(); len(tx) > 0 {
+			streamBurst(a, tx)
+			b.NoteTXDone()
+		}
 	}
 	t.Fatalf("disconnect did not complete a=%s b=%s lock=%v pcm=%d", a.State(), b.State(), b.rxLock, len(b.rxPCM))
 }

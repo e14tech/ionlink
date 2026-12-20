@@ -49,4 +49,6 @@ type Stream interface {
 	Read(buf []float64) (int, error)
 	Write(buf []float64) error
 	Close() error
+	// PendingPlayback is the number of samples queued but not yet played.
+	PendingPlayback() int
 }

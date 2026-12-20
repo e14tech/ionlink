@@ -4,7 +4,10 @@ package proto
 import "strconv"
 
 const (
-	Version = "0.4.2"
+	Version = "0.5.0"
+
+	// ProtoVersion is the 4-bit wire version carried in control frames.
+	ProtoVersion = 5
 
 	SampleRate = 12000
 	FFTSize    = 256
@@ -14,10 +17,12 @@ const (
 	CenterHz   = 1500.0
 	CenterBin  = 32
 
-	ChirpHzLo     = 1250.0
-	ChirpHzHi     = 1750.0
-	ChirpHalfSamp = 480 // 40 ms
-	ChirpSamples  = 960 // 80 ms
+	ChirpHzLo        = 1250.0
+	ChirpHzHi        = 1750.0
+	ChirpHalfSamp    = 480 // 40 ms
+	ChirpSamples     = 960 // 80 ms; data-frame preamble
+	CtrlChirpCopies  = 2
+	CtrlChirpSamples = ChirpSamples * CtrlChirpCopies // 160 ms double chirp
 
 	TrainSymbols = 2
 
@@ -53,12 +58,13 @@ const (
 
 	// Control frames use 8-FSK so 16 ms symbols are exactly orthogonal
 	// (Δf = 62.5 Hz = 1/0.016 s) and longer than HF delay spread and room echo.
+	// v0.5.0 uses a rate-1/2 K=7 convolutional code so the body is 47 symbols.
 	CtrlFSKTones   = 8
 	CtrlBitsPerSym = 3
 	CtrlSymSamp    = 192 // 16 ms
-	CtrlCodedBits  = 280 // (64 payload+CRC + 6 tail) * 4
-	CtrlPadBits    = 2   // 280 is not divisible by 3; pad to 282
-	CtrlFSKSymbols = 94  // (280+2)/3
+	CtrlCodedBits  = 140 // (64 payload+CRC + 6 tail) * 2
+	CtrlPadBits    = 1   // 140 is not divisible by 3; pad to 141
+	CtrlFSKSymbols = 47  // (140+1)/3
 
 	CtrlPayloadBits = 48
 	CtrlCRCBits     = 16
@@ -114,6 +120,19 @@ const (
 	FramePING    = 0x14
 	FrameDISC    = 0x15
 	FrameID      = 0x16
+	FrameOVER    = 0x17
+	FrameBREAK   = 0x18
+)
+
+// Timing constants for v0.5.0 live turnaround.
+const (
+	TurnaroundMs    = 480
+	ReplyMarginMs   = 300
+	PostTXGuardMs   = 50
+	IRSClearGuardMs = 50
+	BusyHangMs      = 300
+	PTTLeadMinMs    = 50
+	PTTLeadMaxMs    = 80
 )
 
 // MaxPayload is the largest on-air payload that fits in one LDPC information block

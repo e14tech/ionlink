@@ -277,8 +277,13 @@ func (e *Engine) closeRXBurst() {
 	if n < 1 {
 		n = 1
 	}
-	e.queueControl(phy.ControlFrame{
-		Type: byte(typ), Session: e.session, Seq: base, SACK: sack,
+	replyType := byte(typ)
+	if all && e.role == roleIRS && len(e.txData) > 0 {
+		// IRS may BREAK only in the reply slot after decoding an ISS frame.
+		replyType = proto.FrameBREAK
+	}
+	e.queueReply(phy.ControlFrame{
+		Type: replyType, Session: e.session, Seq: base, SACK: sack,
 		SNR: int(e.snr), Gear: byte(rec), BurstLen: byte(n),
 	})
 	e.rxOpen = false
@@ -300,6 +305,11 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	}
 	e.rxBurstN = n
 	e.rxBurstG++
+	if g := int(dec.Header.Gear); g >= 0 && g <= proto.MaxGear {
+		e.incomingG = g
+	} else if dec.Gear >= 0 {
+		e.incomingG = dec.Gear
+	}
 	if h := e.rxHARQ[seq]; h != nil {
 		h.Reset()
 	}
@@ -344,15 +354,36 @@ func (e *Engine) maybeCloseRXBurst(pushed int) {
 	if !e.rxOpen || e.state != StateConnected {
 		return
 	}
+	if e.rxLockHolding() || (e.busy != nil && e.busy.Busy() && e.live()) {
+		return
+	}
 	if e.rxBurstN > 0 && e.rxBurstG >= e.rxBurstN {
 		e.closeRXBurst()
 		return
 	}
-	timeout := phy.FrameSamples(e.gear)
+	// Whole-burst loopback deliveries have no trailing idle samples. Once
+	// the decoder has released rxLock, close the observation window.
+	if e.rxBulk && !e.rxLock {
+		e.closeRXBurst()
+		return
+	}
+	inGear := e.incomingG
+	if inGear < 0 {
+		inGear = 0 // unknown incoming gear defaults to Gear 0 length
+	}
+	frame := phy.FrameSamples(inGear)
+	scaled := frame + frame/4 // *1.25
+	local := phy.FrameSamples(e.gear)
+	timeout := scaled
+	if local > timeout {
+		timeout = local
+	}
+	timeout += proto.SampleRate * proto.BusyHangMs / 1000
 	if timeout < proto.SampleRate/20 {
 		timeout = proto.SampleRate / 20
 	}
-	if e.rxIdle > timeout || pushed >= phy.FrameSamples(e.gear) {
+	_ = pushed
+	if e.rxIdle > timeout {
 		e.closeRXBurst()
 	}
 }

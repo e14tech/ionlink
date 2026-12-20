@@ -155,14 +155,34 @@ func CorrelateComplex(sig, tmpl []complex128) []complex128 {
 	if n <= 0 {
 		return nil
 	}
-	out := make([]complex128, n)
-	for i := 0; i < n; i++ {
-		var s complex128
-		for k, t := range tmpl {
-			s += sig[i+k] * Conj(t)
+	if n*len(tmpl) < 250000 {
+		out := make([]complex128, n)
+		for i := 0; i < n; i++ {
+			var s complex128
+			for k, t := range tmpl {
+				s += sig[i+k] * Conj(t)
+			}
+			out[i] = s
 		}
-		out[i] = s
+		return out
 	}
+	nfft := NextPow2(len(sig) + len(tmpl) - 1)
+	fs := make([]complex128, nfft)
+	fh := make([]complex128, nfft)
+	copy(fs, sig)
+	// Correlation is convolution with the conjugated time-reversed template.
+	for k := range tmpl {
+		fh[k] = Conj(tmpl[len(tmpl)-1-k])
+	}
+	FFT(fs)
+	FFT(fh)
+	for i := 0; i < nfft; i++ {
+		fs[i] *= fh[i]
+	}
+	IFFT(fs)
+	out := make([]complex128, n)
+	off := len(tmpl) - 1
+	copy(out, fs[off:off+n])
 	return out
 }
 

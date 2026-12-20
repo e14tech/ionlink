@@ -225,6 +225,12 @@ func (s *malgoStream) Write(buf []float64) error {
 	return nil
 }
 
+func (s *malgoStream) PendingPlayback() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.tx)
+}
+
 func (s *malgoStream) Close() error {
 	s.mu.Lock()
 	s.closed = true
