@@ -4,7 +4,7 @@ package proto
 import "strconv"
 
 const (
-	Version = "0.4.1"
+	Version = "0.4.2"
 
 	SampleRate = 12000
 	FFTSize    = 256

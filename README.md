@@ -6,6 +6,8 @@ echo, and fixes live-audio half-duplex turnaround so CONNECT/CONACK can
 complete on a real sound card. Gear 8 remains 64-QAM R=3/4 with
 multi-codeword ARQ bursts. v0.4.1 names the survival gear Gear L in
 human-facing output; the wire and TNC protocol still encode it as integer 0.
+v0.4.2 starts live ReplyWait after the local burst drains, holds TX while
+an inbound chirp is locked, and lengthens the default PTT tail.
 
 The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 [CHANGELOG.md](CHANGELOG.md).
@@ -43,7 +45,7 @@ devices. Use `--audio=false` for headless or virtual-pipe operation. A
 go run ./cmd/ionlink --list-audio
 go run ./cmd/ionlink --in-dev default --out-dev default \
   --ptt-mode xmlrpc --xmlrpc-url http://127.0.0.1:12345 \
-  --ptt-lead 80ms --ptt-tail 40ms --call KE0CPH
+  --ptt-lead 80ms --ptt-tail 250ms --reply-wait 6s --call KE0CPH
 go run ./cmd/ionlink --audio=false --call KE0CPH
 ```
 
