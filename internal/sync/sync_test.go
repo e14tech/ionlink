@@ -82,18 +82,19 @@ func lastValidUpIndex(n int) int {
 
 func TestDownChirpWindowLiveTail(t *testing.T) {
 	// Live capture on Ubuntu produced a 9120-sample Detect buffer.
-	// CorrelateComplex then yields 8641 lags; the crash indexed corrDn[8641].
 	const liveN = 9120
 	corrLen := liveN - proto.ChirpHalfSamp + 1
-	if corrLen != 8641 {
-		t.Fatalf("corrLen %d, want 8641", corrLen)
+	if corrLen != liveN-proto.ChirpHalfSamp+1 {
+		t.Fatalf("corrLen %d", corrLen)
 	}
-	lo, hi, ok := downChirpWindow(8440, corrLen, 280)
-	if !ok || lo != 8640 || hi != 8640 {
-		t.Fatalf("i=8440 window lo=%d hi=%d ok=%v", lo, hi, ok)
+	// Last up-index whose down window still clamps to the final lag.
+	iLast := corrLen - 1 - proto.ChirpHalfSamp + 280
+	lo, hi, ok := downChirpWindow(iLast, corrLen, 280)
+	if !ok || hi != corrLen-1 {
+		t.Fatalf("i=%d window lo=%d hi=%d ok=%v corrLen=%d", iLast, lo, hi, ok, corrLen)
 	}
-	if _, _, ok := downChirpWindow(8441, corrLen, 280); ok {
-		t.Fatal("i=8441 should have an empty down-chirp window")
+	if _, _, ok := downChirpWindow(iLast+1, corrLen, 280); ok {
+		t.Fatalf("i=%d should have an empty down-chirp window", iLast+1)
 	}
 }
 

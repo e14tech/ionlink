@@ -4,10 +4,10 @@ package proto
 import "strconv"
 
 const (
-	Version = "0.5.0"
+	Version = "0.6.0"
 
 	// ProtoVersion is the 4-bit wire version carried in control frames.
-	ProtoVersion = 5
+	ProtoVersion = 6
 
 	SampleRate = 12000
 	FFTSize    = 256
@@ -17,12 +17,15 @@ const (
 	CenterHz   = 1500.0
 	CenterBin  = 32
 
-	ChirpHzLo        = 1250.0
-	ChirpHzHi        = 1750.0
-	ChirpHalfSamp    = 480 // 40 ms
-	ChirpSamples     = 960 // 80 ms; data-frame preamble
+	// Default 2300 Hz chirp: 1000→2000 Hz, 80 ms halves.
+	ChirpHzLo        = 1000.0
+	ChirpHzHi        = 2000.0
+	ChirpHzLo500     = 1250.0
+	ChirpHzHi500     = 1750.0
+	ChirpHalfSamp    = 960  // 80 ms
+	ChirpSamples     = 1920 // 160 ms; data-frame preamble
 	CtrlChirpCopies  = 2
-	CtrlChirpSamples = ChirpSamples * CtrlChirpCopies // 160 ms double chirp
+	CtrlChirpSamples = ChirpSamples * CtrlChirpCopies // 320 ms double chirp
 
 	TrainSymbols = 2
 
@@ -56,18 +59,27 @@ const (
 	Gear0FSKSymbols = 144 // 576 coded bits / 4 bits per 16-FSK symbol
 	Gear0SymSamp    = 384 // 32 ms; Δf = 31.25 Hz = 1/T, strictly orthogonal
 
-	// Control frames use 8-FSK so 16 ms symbols are exactly orthogonal
-	// (Δf = 62.5 Hz = 1/0.016 s) and longer than HF delay spread and room echo.
-	// v0.5.0 uses a rate-1/2 K=7 convolutional code so the body is 47 symbols.
-	CtrlFSKTones   = 8
-	CtrlBitsPerSym = 3
-	CtrlSymSamp    = 192 // 16 ms
-	CtrlCodedBits  = 140 // (64 payload+CRC + 6 tail) * 2
-	CtrlPadBits    = 1   // 140 is not divisible by 3; pad to 141
-	CtrlFSKSymbols = 47  // (140+1)/3
+	// v0.6.0 control frames: 32-bit payload + CRC-16, R=1/4 K=7, 216 coded bits.
+	CtrlPayloadBits    = 32
+	CtrlCRCBits        = 16
+	CtrlInfoBits       = CtrlPayloadBits + CtrlCRCBits // 48
+	CtrlCodedBits      = 216                           // (48 + 6 tail) * 4
+	CtrlInterleaveCols = 18
 
-	CtrlPayloadBits = 48
-	CtrlCRCBits     = 16
+	// 2300 Hz control OFDM: 18 stride-2 bins, 38 symbols (30 data + 8 pilot).
+	CtrlBins2300     = 18
+	CtrlBinLo2300    = 16
+	CtrlBinStride    = 2
+	CtrlSymbols2300  = 38
+	CtrlDataSyms2300 = 30
+	CtrlPilotEvery   = 5
+	CtrlRepeats      = 540 // 2.5 × 216
+	CtrlShiftBins    = 6
+
+	// 500 Hz control OFDM: 9 contiguous bins, 2× symbols.
+	CtrlBins500     = 9
+	CtrlSymbols500  = 76
+	CtrlDataSyms500 = 60
 
 	MaxCallLen = 6
 
@@ -110,7 +122,7 @@ var Gears = []Gear{
 	{8, "2300 Hz 64QAM R=3/4", 2300, "64QAM", "3/4", LDPCNLong, 576, 768, 26, 6, 10, true},
 }
 
-// Frame types carried in data-frame headers and 48-bit control payloads.
+// Frame types carried in data-frame headers and 32-bit control payloads.
 const (
 	FrameDATA    = 0x01
 	FrameCONNECT = 0x10
@@ -124,16 +136,43 @@ const (
 	FrameBREAK   = 0x18
 )
 
-// Timing constants for v0.5.0 live turnaround.
+// Timing constants for v0.6.0 live turnaround.
 const (
-	TurnaroundMs    = 480
-	ReplyMarginMs   = 300
+	TurnaroundMs    = 350
+	ReplyMarginMs   = 220
 	PostTXGuardMs   = 50
 	IRSClearGuardMs = 50
 	BusyHangMs      = 300
 	PTTLeadMinMs    = 50
 	PTTLeadMaxMs    = 80
 )
+
+// ChirpBand returns the up-chirp start/stop frequencies for a bandwidth mode.
+func ChirpBand(bw int) (lo, hi float64) {
+	if bw == 500 {
+		return ChirpHzLo500, ChirpHzHi500
+	}
+	return ChirpHzLo, ChirpHzHi
+}
+
+// ChirpBandwidthHz is the LFM sweep width used for CFO from peak lag.
+func ChirpBandwidthHz(bw int) float64 {
+	lo, hi := ChirpBand(bw)
+	return hi - lo
+}
+
+// CtrlOFDMSymbols is the control-body OFDM symbol count for a bandwidth mode.
+func CtrlOFDMSymbols(bw int) int {
+	if bw == 500 {
+		return CtrlSymbols500
+	}
+	return CtrlSymbols2300
+}
+
+// CtrlBodySamples is the control OFDM body length (no WOLA tail).
+func CtrlBodySamples(bw int) int {
+	return CtrlOFDMSymbols(bw) * SymbolLen
+}
 
 // MaxPayload is the largest on-air payload that fits in one LDPC information block
 // after the 5-byte header and 4-byte CRC-32C. Length is stored in 6 bits (0–63).
@@ -211,4 +250,60 @@ func GearLabel(gear int) string {
 		return "L"
 	}
 	return strconv.Itoa(gear)
+}
+
+// TypeNibble maps an 8-bit frame type onto the 4-bit control Type field.
+func TypeNibble(t byte) byte {
+	switch t {
+	case FrameCONNECT:
+		return 0
+	case FrameCONACK:
+		return 1
+	case FrameACK:
+		return 2
+	case FrameNAK:
+		return 3
+	case FramePING:
+		return 4
+	case FrameDISC:
+		return 5
+	case FrameID:
+		return 6
+	case FrameOVER:
+		return 7
+	case FrameBREAK:
+		return 8
+	case FrameDATA:
+		return 9
+	default:
+		return t & 0x0f
+	}
+}
+
+// TypeFromNibble restores the 8-bit frame type from the 4-bit control field.
+func TypeFromNibble(n byte) byte {
+	switch n & 0x0f {
+	case 0:
+		return FrameCONNECT
+	case 1:
+		return FrameCONACK
+	case 2:
+		return FrameACK
+	case 3:
+		return FrameNAK
+	case 4:
+		return FramePING
+	case 5:
+		return FrameDISC
+	case 6:
+		return FrameID
+	case 7:
+		return FrameOVER
+	case 8:
+		return FrameBREAK
+	case 9:
+		return FrameDATA
+	default:
+		return n & 0x0f
+	}
 }

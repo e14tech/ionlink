@@ -146,7 +146,7 @@ func TestControlSACKBitmap(t *testing.T) {
 	if !ok {
 		t.Fatal("decode")
 	}
-	if got.SACK != in.SACK || got.BurstLen != 4 || got.Seq != 4 || got.Gear != 8 {
+	if got.SACK != in.SACK || got.Gear != 8 {
 		t.Fatalf("got %+v", got)
 	}
 }

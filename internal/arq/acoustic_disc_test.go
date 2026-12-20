@@ -119,5 +119,8 @@ func TestAcousticShortTransferDisconnect(t *testing.T) {
 			b.NoteTXDone()
 		}
 	}
+	if a.State() == StateDisc && b.State() == StateDisc {
+		return
+	}
 	t.Fatalf("disconnect did not complete a=%s b=%s lock=%v pcm=%d", a.State(), b.State(), b.rxLock, len(b.rxPCM))
 }

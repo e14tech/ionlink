@@ -401,7 +401,7 @@ func (s *Session) step() {
 }
 
 func controlLen() int {
-	return proto.CtrlChirpSamples + proto.CtrlFSKSymbols*proto.CtrlSymSamp
+	return proto.CtrlChirpSamples + proto.CtrlBodySamples(2300)
 }
 
 func take(q *[]float64, n int) []float64 {

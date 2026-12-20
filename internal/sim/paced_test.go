@@ -38,15 +38,15 @@ func TestOneQuietConnect(t *testing.T) {
 }
 
 func TestPacedConnectQuietRoom(t *testing.T) {
-	runConnectStress(t, QuietRoom, 200, 0.99, 0, proto.SampleRate*6, true)
+	runConnectStress(t, QuietRoom, 200, 0.99, 0.99, proto.SampleRate*6, true)
 }
 
 func TestPacedConnectModerateRoom(t *testing.T) {
-	runConnectStress(t, ModerateRoom, 200, 0.95, 0, proto.SampleRate*6, true)
+	runConnectStress(t, ModerateRoom, 200, 0.95, 0.99, proto.SampleRate*6, true)
 }
 
 func TestPacedConnectHFLike(t *testing.T) {
-	runConnectStress(t, HFLike, 200, 0.85, 0, proto.SampleRate*6, true)
+	runConnectStress(t, HFLike, 200, 0.85, 0.95, proto.SampleRate*6, true)
 }
 
 func TestPacedConnectBadHF(t *testing.T) {
@@ -55,8 +55,8 @@ func TestPacedConnectBadHF(t *testing.T) {
 }
 
 func TestPacedConnectWeakGoodHF(t *testing.T) {
-	// Quiet QRP/DX path: ≥70% first-try, ≥90% overall within ~10 s.
-	runConnectStress(t, WeakGoodHF, 200, 0.70, 0.90, proto.SampleRate*10, false)
+	// Quiet QRP/DX path: ≥85% first-try, ≥95% overall within ~10 s.
+	runConnectStress(t, WeakGoodHF, 200, 0.85, 0.95, proto.SampleRate*10, false)
 }
 
 func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed float64, window int, checkMedian bool) {
@@ -183,7 +183,9 @@ func TestPacedBulkTransferAndTurnTaking(t *testing.T) {
 					}
 				}
 				if i >= 2 && i < 6 {
-					limit = proto.SampleRate * 40
+					if gear != 0 {
+						limit = proto.SampleRate * 40
+					}
 					body = gear0Payload
 				}
 				good := s.Transfer(body, reverse, limit)

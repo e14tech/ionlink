@@ -3,6 +3,25 @@
 All notable IonLink releases are recorded here. Wire-format details live in
 [SPEC.md](SPEC.md).
 
+## v0.6.0 — 2026-12-20
+
+Wire-breaking weak-signal HF control and PHY.
+
+- Protocol version 6. Control payload is 32 bits plus CRC-16 (48-bit block).
+- Control FEC is rate-1/4 K=7 (216 coded bits) with an 18-column interleaver.
+- Control body is coherent pilot-aided OFDM-BPSK (38 symbols, 1,333 ms with
+  the 320 ms double chirp).
+- Data preamble is 160 ms; control preamble is 320 ms. 2300 Hz chirps sweep
+  1,000–2,000 Hz. Detection uses QRN soft-clipping, CFAR, and 4-half-chirp
+  combining.
+- Repeated control frames Chase-combine in a 4-entry, 10 s ring.
+- ReplyWait no longer double-counts TX air time after `NoteTXDone`.
+  `TurnaroundMs = 350`, `ReplyMarginMs = 220`.
+- Gear L demodulation uses a QRN clipper and a median noise floor. CONNECT
+  or CONACK SNR below 0 dB starts the session in Gear 0.
+
+v0.5.0 stations cannot decode v0.6.0 control frames.
+
 ## v0.5.0 — 2026-12-20
 
 Wire-breaking first-try CONNECT, ISS/IRS turn-taking, and live-audio deaf-window fix.

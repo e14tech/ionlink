@@ -3,6 +3,7 @@ package phy
 import (
 	"math"
 
+	"github.com/e14tech/ionlink/internal/dsp"
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
@@ -21,7 +22,7 @@ func bitsPerTone(tones int) int {
 
 func fskFreq(tone, tones int) float64 {
 	spacing := 500.0 / float64(tones)
-	return proto.ChirpHzLo + (float64(tone)+0.5)*spacing
+	return proto.ChirpHzLo500 + (float64(tone)+0.5)*spacing
 }
 
 // gray maps a bitsPerTone-wide value onto a tone index.
@@ -96,21 +97,30 @@ func DemodFSK(samples []float64, tones, symSamp int) []float64 {
 	energy := make([]float64, tones)
 	metric := make([]float64, tones)
 	nVals := 1 << bps
+	clipped := dsp.SoftClipQRN(samples)
+	allE := make([]float64, 0, nsym*tones)
+	frameE := make([][]float64, nsym)
 	for s := 0; s < nsym; s++ {
-		seg := samples[s*symSamp : (s+1)*symSamp]
-		var noise float64
+		seg := clipped[s*symSamp : (s+1)*symSamp]
+		row := make([]float64, tones)
 		for t := 0; t < tones; t++ {
-			energy[t] = goertzel(seg, fskFreq(t, tones))
-			noise += energy[t]
+			row[t] = goertzel(seg, fskFreq(t, tones))
+			allE = append(allE, row[t])
 		}
-		noise /= float64(tones)
-		if noise < 1e-18 {
-			noise = 1e-18
-		}
+		frameE[s] = row
+	}
+	n0 := dsp.Median(allE) / math.Ln2
+	if n0 < 1e-18 {
+		n0 = 1e-18
+	}
+	for s := 0; s < nsym; s++ {
+		copy(energy, frameE[s])
 		for t := 0; t < tones; t++ {
-			// Normalize by the mean tone energy so low-SNR LLRs stay scaled
-			// for the Viterbi decoder instead of collapsing toward zero.
-			metric[t] = energy[t] / noise
+			m := energy[t] / n0
+			if m > 20 {
+				m = 20
+			}
+			metric[t] = m
 		}
 		for b := 0; b < bps; b++ {
 			max0 := -1e30
@@ -127,7 +137,7 @@ func DemodFSK(samples []float64, tones, symSamp int) []float64 {
 					max1 = m
 				}
 			}
-			out[s*bps+b] = max0 - max1
+			out[s*bps+b] = 0.5 * (max0 - max1)
 		}
 	}
 	return out

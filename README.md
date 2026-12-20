@@ -1,11 +1,11 @@
 # IonLink
 
-IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.5.0 is a wire-breaking
-release: control frames use a repeated 80 ms chirp and a 912 ms 8-FSK body,
-ISS/IRS `OVER`/`BREAK` turn-taking, an FFT busy detector, and a single
-50 ms post-TX receive guard so first-try CONNECT can complete on a real
-sound card. Gear 8 remains 64-QAM R=3/4 with multi-codeword ARQ bursts.
-Gear L is the human-facing name of integer gear 0.
+IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.6.0 is a wire-breaking
+release: control frames use a 320 ms double chirp and coherent pilot-aided
+OFDM-BPSK with a compact 48-bit control block, aimed at weak-signal HF
+paths. ISS/IRS `OVER`/`BREAK` turn-taking is unchanged. Gear 8 remains
+64-QAM R=3/4 with multi-codeword ARQ bursts. Gear L is the human-facing
+name of integer gear 0.
 
 The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 [CHANGELOG.md](CHANGELOG.md).
@@ -14,13 +14,13 @@ The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 
 - 12 kHz, 16-bit mono PCM, 1,500 Hz audio centre
 - 500 Hz and 2,300 Hz OFDM plus a 500 Hz 16-FSK survival gear
-- Orthogonal 8-FSK control frames (16 ms symbols) with a 160 ms double chirp
+- Pilot-aided OFDM-BPSK control frames with a 320 ms double chirp
 - ISS/IRS half-duplex turn-taking with OVER/BREAK
 - FFT spectral busy detector for listen-before-talk
 - Adaptive gears L, 1–8 with 1-RTT SNR/gear feedback
 - Multi-codeword ARQ bursts with selective ACK/NAK and QRN fallback
 - QC-LDPC, CRC-32C, block interleaving, Chase combining, and IR-HARQ
-- 80 ms up/down chirp preamble with CFO recovery
+- 160 ms up/down chirp preamble with CFAR detection and CFO recovery
 - Optional per-frame zstd compression with a pinned public dictionary
 - Live sound-card audio via `malgo` (CGO) with a pure-Go stub
 - PTT/CAT: XML-RPC (flrig), serial RTS/DTR, or VOX/none

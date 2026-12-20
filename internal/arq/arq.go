@@ -137,8 +137,18 @@ type Engine struct {
 	overSent      bool
 	overIdle      int
 	lastTXSamples int
+	txDone        bool
 	issAt         time.Time
 	hostQueued    bool
+	ctrlChase     [4]ctrlChaseEntry
+	ctrlChaseN    int
+}
+
+type ctrlChaseEntry struct {
+	llr       [216]float64
+	count     int
+	updated   time.Time
+	expecting State
 }
 
 // New creates an engine.
@@ -275,6 +285,8 @@ func (e *Engine) Disconnect() {
 		return
 	}
 	e.state = StateDisconnecting
+	e.rxPCM = nil
+	e.setRXLock(false)
 	e.queueControl(phy.ControlFrame{Type: proto.FrameDISC, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear), Extra: proto.ProtoVersion})
 }
 
@@ -371,6 +383,7 @@ func (e *Engine) NoteTXDone() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.waitSince = e.now()
+	e.txDone = true
 	if e.busy != nil {
 		e.busy.SetTX(false)
 	}
@@ -516,6 +529,7 @@ func (e *Engine) PullTX() []float64 {
 	e.ackWait = 0
 	e.replyTX = false
 	e.lastTXSamples = len(out)
+	e.txDone = false
 	if e.busy != nil {
 		e.busy.SetTX(true)
 	}
@@ -551,12 +565,11 @@ func (e *Engine) PushRX(samples []float64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.blankLeft > 0 && len(samples) > 0 {
-		if len(samples) <= e.blankLeft {
-			e.blankLeft -= len(samples)
-			return
+		// Keep the samples: a 50 ms AGC blank must not eat the 160 ms chirp.
+		e.blankLeft -= len(samples)
+		if e.blankLeft < 0 {
+			e.blankLeft = 0
 		}
-		samples = samples[e.blankLeft:]
-		e.blankLeft = 0
 	}
 	if e.busy != nil && len(samples) > 0 {
 		e.busy.SetChirpLock(e.rxLock)
@@ -596,7 +609,7 @@ func (e *Engine) queueControl(c phy.ControlFrame) {
 	if c.Extra == 0 {
 		c.Extra = proto.ProtoVersion
 	}
-	pcm := phy.EncodeControl(c)
+	pcm := phy.EncodeControlBW(c, e.cfg.Bandwidth)
 	e.txPCM = append(e.txPCM, pcm...)
 	e.ptt = true
 	e.lastTXOver = c.Type == proto.FrameOVER
@@ -647,11 +660,14 @@ func (e *Engine) maybeSendData() {
 }
 
 func longestFrameSamples() int {
-	need := phy.ControlSamples()
+	need := phy.ControlSamplesBW(2300)
 	for g := 0; g <= proto.MaxGear; g++ {
 		if n := phy.FrameSamples(g); n > need {
 			need = n
 		}
+	}
+	if n := phy.ControlSamplesBW(500); n > need {
+		need = n
 	}
 	return need
 }
@@ -672,6 +688,9 @@ func (e *Engine) consumeRX() {
 			aligned []float64
 			peak    int
 		)
+		if e.expectingControl() && !e.rxLock && len(e.rxPCM) > e.ctrlNeed()*2 {
+			e.rxPCM = e.rxPCM[len(e.rxPCM)-e.ctrlNeed()*2:]
+		}
 		if e.rxLock {
 			// Stay on the locked chirp while the body streams in. Re-running
 			// Detect on every 30 ms chunk is both slow and prone to peak wander.
@@ -686,8 +705,8 @@ func (e *Engine) consumeRX() {
 					e.rxWaitLen = 0
 					continue
 				}
-			} else if e.rxLockPeak > 0 && e.rxLockPeak < 0.85 {
-				if r := syncx.DetectCandidates(e.rxPCM, 0.18, 3); len(r) > 0 && r[0].Found && r[0].Peak >= 0.50 && r[0].Peak > e.rxLockPeak+0.15 {
+			} else if e.rxLockPeak > 0 && e.rxLockPeak < 40 {
+				if r := syncx.DetectCandidates(e.rxPCM, 0.18, 3); len(r) > 0 && r[0].Found && r[0].Peak >= 20 && r[0].Peak > e.rxLockPeak+4 {
 					e.setRXLock(false)
 					e.rxTriedLen = 0
 					e.rxWaitLen = 0
@@ -699,7 +718,7 @@ func (e *Engine) consumeRX() {
 				return
 			}
 			if !e.rxBulk {
-				ctrlNeed := e.rxLockOff + phy.ControlSamples()
+				ctrlNeed := e.rxLockOff + e.ctrlNeed()
 				// Unconnected stations and a sender awaiting ACK/NAK must
 				// collect the full 1.58 s control frame. Connected data RX
 				// must not sit on a failed OFDM frame until that window fills.
@@ -790,26 +809,26 @@ func (e *Engine) consumeRX() {
 			e.rxTriedLen = 0
 		}
 
-		ctrlReady := controlWindowReady(aligned, peak)
+		ctrlReady := controlWindowReady(aligned, peak, e.ctrlNeed())
 
 		// Multipath and room echo can move the correlation peak by several
 		// milliseconds. Search a wide window before declaring failure.
-		ctrlSized := len(aligned) <= phy.ControlSamples()+proto.SampleRate/5
+		ctrlSized := len(aligned) <= e.ctrlNeed()+proto.SampleRate/5
 		if ctrlReady {
 			// Data bursts that are much longer than one control frame should
 			// not pay a ±20 ms control timing search on every failed header.
-			if cf, used, ok := e.decodeControlSearch(aligned, peak, ctrlSized); ok {
+			if cf, _, ok := e.decodeControlSearch(aligned, peak, ctrlSized); ok {
 				e.handleControl(cf)
 				e.setRXLock(false)
 				e.rxCtrlFail = 0
-				e.rxPCM = e.rxPCM[min(len(e.rxPCM), used):]
+				e.rxPCM = nil
 				continue
 			}
 			if e.state == StateConnected && ctrlSized && e.expectingControl() {
 				// Failed control decode, and there is not yet a full data
 				// frame. Drop the control attempt so leftover samples cannot
 				// accumulate and stall ACK/NAK reception.
-				drop := peak + phy.ControlSamples()
+				drop := peak + e.ctrlNeed()
 				if drop > len(e.rxPCM) {
 					drop = len(e.rxPCM)
 				}
@@ -832,7 +851,7 @@ func (e *Engine) consumeRX() {
 			e.rxCtrlFail++
 			drop := peak + proto.ChirpSamples
 			if e.rxCtrlFail >= 3 {
-				drop = peak + phy.ControlSamples()
+				drop = peak + e.ctrlNeed()
 				e.rxCtrlFail = 0
 			}
 			if drop < proto.ChirpSamples/2 {
@@ -846,11 +865,11 @@ func (e *Engine) consumeRX() {
 			continue
 		}
 
-		if e.rxLockDouble || (e.rxLockPeak > 0 && e.rxLockPeak < 0.40) {
+		if e.rxLockDouble || (e.rxLockPeak > 0 && e.rxLockPeak < 12) {
 			if !ctrlReady {
 				return
 			}
-			drop := peak + phy.ControlSamples()
+			drop := peak + e.ctrlNeed()
 			if drop > len(e.rxPCM) {
 				drop = len(e.rxPCM)
 			}
@@ -860,6 +879,28 @@ func (e *Engine) consumeRX() {
 		}
 
 		dec, need, ready := e.decodeDataSearch(aligned, peak)
+		if ready && !dec.OK && e.rxBulk {
+			if r := syncx.Detect(e.rxPCM, 0.18); r.Found {
+				aligned2 := e.rxPCM
+				if absf(r.CFOHz) > 0.5 {
+					aligned2 = syncx.ApplyCFOCorrection(e.rxPCM, r.CFOHz)
+				}
+				if r.Offset >= 0 && r.Offset < len(aligned2) {
+					dec2, need2, ready2 := e.decodeDataSearch(aligned2, r.Offset)
+					if ready2 && dec2.OK {
+						dec, need, ready = dec2, need2, ready2
+						peak = r.Offset
+					}
+				}
+			}
+		}
+		if ready && !dec.OK && !e.rxBulk && len(e.rxPCM) >= e.rxLockOff+phy.FrameSamples(e.gear) {
+			// A streaming lock taken on a partial chirp can freeze a wrong CFO.
+			// Drop it once the current-gear frame is fully present and redetect.
+			e.setRXLock(false)
+			e.rxTriedLen = 0
+			continue
+		}
 		if ready && dec.OK && dec.Header.Type == proto.FrameDATA {
 			if e.state != StateConnected || dec.Header.Session != e.session {
 				e.setRXLock(false)
@@ -872,7 +913,7 @@ func (e *Engine) consumeRX() {
 			continue
 		}
 		if !ctrlReady || !ready {
-			if len(aligned) > phy.ControlSamples()+phy.FrameSamples(e.gear)+proto.SampleRate/5 {
+			if len(aligned) > e.ctrlNeed()+phy.FrameSamples(e.gear)+proto.SampleRate/5 {
 				drop := peak + proto.ChirpSamples
 				if drop > len(e.rxPCM) {
 					drop = len(e.rxPCM)
@@ -959,7 +1000,7 @@ func (e *Engine) consumeRX() {
 		// A weak lock is treated as a false chirp: skip the preamble only so a
 		// real frame immediately behind it is still searchable.
 		drop := need
-		if e.state != StateConnected || (e.rxLockPeak > 0 && e.rxLockPeak < 0.35) {
+		if e.state != StateConnected || (e.rxLockPeak > 0 && e.rxLockPeak < 10) {
 			drop = peak + proto.ChirpSamples/2
 		}
 		if drop < proto.ChirpSamples/2 {
@@ -975,19 +1016,39 @@ func (e *Engine) consumeRX() {
 	}
 }
 
+func (e *Engine) ctrlNeed() int {
+	return phy.ControlSamplesBW(e.cfg.Bandwidth)
+}
+
 func (e *Engine) decodeControlSearch(aligned []float64, peak int, wide bool) (phy.ControlFrame, int, bool) {
-	need := phy.ControlSamples()
+	need := e.ctrlNeed()
 	tryOff := func(buf []float64, d int) (phy.ControlFrame, int, bool) {
 		off := peak + d
 		if off < 0 || off+need > len(buf) {
 			return phy.ControlFrame{}, 0, false
 		}
 		slice := buf[off : off+need]
+		llr, demodOK := phy.DemodControlLLRBW(slice, e.cfg.Bandwidth)
+		if demodOK {
+			if cf, ok := phy.DecodeControlFromLLR(llr); ok {
+				e.clearCtrlChase()
+				return cf, off + need, true
+			}
+			if d == 0 && e.rxLockPeak >= 18 {
+				if cf, ok := e.chaseCtrl(llr); ok {
+					e.clearCtrlChase()
+					return cf, off + need, true
+				}
+				e.storeCtrlChase(llr)
+			}
+		}
 		if d == 0 {
 			if cf, ok := phy.DecodeControl(slice); ok {
+				e.clearCtrlChase()
 				return cf, off + need, true
 			}
 		} else if cf, ok := phy.DecodeControlFast(slice); ok {
+			e.clearCtrlChase()
 			return cf, off + need, true
 		}
 		return phy.ControlFrame{}, 0, false
@@ -1084,8 +1145,7 @@ func timingDeltas() []int {
 	return []int{0, -2, 2, -4, 4, -8, 8, -12, 12, -16, 16, -24, 24}
 }
 
-func controlWindowReady(aligned []float64, peak int) bool {
-	need := phy.ControlSamples()
+func controlWindowReady(aligned []float64, peak, need int) bool {
 	for _, d := range controlTimingDeltas() {
 		off := peak + d
 		if off >= 0 && off+need <= len(aligned) {
@@ -1172,7 +1232,98 @@ func (e *Engine) decodeCombinedLLR(gear int, llr []float64) phy.DecodeResult {
 	return phy.DecodeMother(gear, llr)
 }
 
+func (e *Engine) maybeGear0(cf phy.ControlFrame) {
+	// Weak-signal HF: start Gear 0 when the CONNECT/CONACK SNR is below 0 dB.
+	// Ignore the -30 floor that estimateSNR uses for a missing lock.
+	localWeak := e.snr < -6 && e.snr > -25
+	peerWeak := cf.SNR < -6 && cf.SNR > -16
+	if localWeak || peerWeak {
+		e.gear = 0
+		e.txGear = 0
+	}
+}
+
+func (e *Engine) clearCtrlChase() {
+	e.ctrlChase = [4]ctrlChaseEntry{}
+	e.ctrlChaseN = 0
+}
+
+func (e *Engine) storeCtrlChase(llr []float64) {
+	if len(llr) < 216 {
+		return
+	}
+	now := e.now()
+	// Expire entries older than 10 s.
+	for i := range e.ctrlChase {
+		if e.ctrlChase[i].count > 0 && now.Sub(e.ctrlChase[i].updated) > 10*time.Second {
+			e.ctrlChase[i] = ctrlChaseEntry{}
+		}
+	}
+	slot := -1
+	oldest := 0
+	for i := range e.ctrlChase {
+		if e.ctrlChase[i].count == 0 {
+			slot = i
+			break
+		}
+		if e.ctrlChase[i].updated.Before(e.ctrlChase[oldest].updated) {
+			oldest = i
+		}
+	}
+	if slot < 0 {
+		slot = oldest
+	}
+	var ent ctrlChaseEntry
+	copy(ent.llr[:], llr[:216])
+	ent.count = 1
+	ent.updated = now
+	ent.expecting = e.state
+	e.ctrlChase[slot] = ent
+}
+
+func (e *Engine) chaseCtrl(llr []float64) (phy.ControlFrame, bool) {
+	if len(llr) < 216 {
+		return phy.ControlFrame{}, false
+	}
+	now := e.now()
+	for i := range e.ctrlChase {
+		ent := e.ctrlChase[i]
+		if ent.count <= 0 || ent.count > 4 {
+			continue
+		}
+		if now.Sub(ent.updated) > 10*time.Second {
+			e.ctrlChase[i] = ctrlChaseEntry{}
+			continue
+		}
+		sum := make([]float64, 216)
+		for k := 0; k < 216; k++ {
+			sum[k] = ent.llr[k] + llr[k]
+		}
+		cf, ok := phy.DecodeControlFromLLR(sum)
+		if !ok {
+			// Keep accumulating up to 4 observations.
+			if ent.count < 4 {
+				for k := 0; k < 216; k++ {
+					e.ctrlChase[i].llr[k] += llr[k]
+				}
+				e.ctrlChase[i].count++
+				e.ctrlChase[i].updated = now
+			}
+			continue
+		}
+		if cf.Extra != proto.ProtoVersion {
+			continue
+		}
+		if (e.state == StateConnected || e.state == StateCalling) && cf.Session != e.session {
+			continue
+		}
+		return cf, true
+	}
+	return phy.ControlFrame{}, false
+}
+
 func (e *Engine) handleControl(cf phy.ControlFrame) {
+	e.clearCtrlChase()
 	if cf.SNR != 0 {
 		e.snr = float64(cf.SNR)
 	}
@@ -1187,6 +1338,8 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 		e.rxSeq = 0
 		e.incomingG = -1
 		e.resetRXSession()
+		e.maybeGear0(cf)
+		e.clearCtrlChase()
 		e.queueReply(phy.ControlFrame{Type: proto.FrameCONACK, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear)})
 		e.emit("CONNECTED " + e.cfg.MyCall)
 	case proto.FrameCONACK:
@@ -1200,6 +1353,8 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 			e.hostQueued = len(e.txData) > 0
 			e.incomingG = -1
 			e.resetRXSession()
+			e.maybeGear0(cf)
+			e.clearCtrlChase()
 			e.emit("CONNECTED " + e.peer)
 		}
 	case proto.FrameACK:
@@ -1365,7 +1520,7 @@ func (e *Engine) decodeLengthReady(ctrlNeed int) bool {
 }
 
 func (e *Engine) minDecodeSamples() int {
-	need := phy.ControlSamples()
+	need := e.ctrlNeed()
 	maxGear := proto.MaxGear
 	if e.cfg.Bandwidth == 500 {
 		maxGear = 2
@@ -1432,8 +1587,8 @@ func (e *Engine) dataBurstEnded(aligned []float64, peak, need int) bool {
 	}
 	// A following frame starts with another chirp. A loud tail that is
 	// only the rest of a longer frame must not close this observation.
-	if len(tail) >= quietNeed && len(aligned) < peak+phy.ControlSamples() {
-		if r := syncx.Detect(tail, 0.55); r.Found && r.Peak >= 0.55 {
+	if len(tail) >= quietNeed && len(aligned) < peak+e.ctrlNeed() {
+		if r := syncx.Detect(tail, 0.55); r.Found && r.Peak >= 15 {
 			return true
 		}
 	}

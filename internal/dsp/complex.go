@@ -1,6 +1,9 @@
 package dsp
 
-import "math"
+import (
+	"math"
+	"sort"
+)
 
 // Mag returns |z|.
 func Mag(z complex128) float64 {
@@ -196,4 +199,49 @@ func Mean(x []float64) float64 {
 		s += v
 	}
 	return s / float64(len(x))
+}
+
+// Median returns the median of x. The input is not modified.
+func Median(x []float64) float64 {
+	n := len(x)
+	if n == 0 {
+		return 0
+	}
+	cp := make([]float64, n)
+	copy(cp, x)
+	sort.Float64s(cp)
+	if n%2 == 1 {
+		return cp[n/2]
+	}
+	return 0.5 * (cp[n/2-1] + cp[n/2])
+}
+
+// SoftClipQRN clamps |x[n]| > 3.5 * 1.4826 * median(|x|) while preserving sign.
+func SoftClipQRN(x []float64) []float64 {
+	out := make([]float64, len(x))
+	copy(out, x)
+	if len(x) == 0 {
+		return out
+	}
+	abs := make([]float64, len(x))
+	for i, v := range x {
+		if v < 0 {
+			abs[i] = -v
+		} else {
+			abs[i] = v
+		}
+	}
+	sigma := 1.4826 * Median(abs)
+	if sigma < 1e-12 {
+		return out
+	}
+	lim := 3.5 * sigma
+	for i, v := range out {
+		if v > lim {
+			out[i] = lim
+		} else if v < -lim {
+			out[i] = -lim
+		}
+	}
+	return out
 }

@@ -140,6 +140,16 @@ func (e *Engine) encodeBurst() []float64 {
 
 func (e *Engine) applySACK(cf phy.ControlFrame) {
 	base := cf.Seq
+	if cf.Type == proto.FrameACK || cf.Type == proto.FrameNAK || cf.Type == proto.FrameBREAK {
+		// v0.6.0 ACK/NAK/BREAK carry SACK in Arg; the ISS already knows the
+		// outstanding burst base sequence.
+		for _, cw := range e.burst {
+			if !cw.ack {
+				base = cw.seq
+				break
+			}
+		}
+	}
 	sack := cf.SACK
 	if sack == 0 && cf.Type == proto.FrameACK {
 		sack = 0x01
