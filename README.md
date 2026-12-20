@@ -34,13 +34,16 @@ go run ./cmd/ionlink --sim --sim-channel moderate
 go run ./cmd/ionlink --call KE0CPH --bw 2300 --port 8300
 ```
 
-Live radio, when CGO and a sound card are available:
+Live audio is on by default. `ionlink` opens the default capture and playback
+devices. Use `--audio=false` for headless or virtual-pipe operation. A
+`CGO_ENABLED=0` build has no sound-card backend and stays headless.
 
 ```bash
 go run ./cmd/ionlink --list-audio
-go run ./cmd/ionlink --audio --in-dev default --out-dev default \
+go run ./cmd/ionlink --in-dev default --out-dev default \
   --ptt-mode xmlrpc --xmlrpc-url http://127.0.0.1:12345 \
   --ptt-lead 80ms --ptt-tail 40ms --call KE0CPH
+go run ./cmd/ionlink --audio=false --call KE0CPH
 ```
 
 Encode and decode a WAV file:
@@ -50,10 +53,12 @@ go run ./cmd/ionlink --encode-wav frame.wav --gear 8 --payload "hello"
 go run ./cmd/ionlink --decode-wav frame.wav
 ```
 
-Headless / CI build without C audio headers:
+Headless / CI build without C audio headers. The binary still starts, and
+because live audio is unavailable it continues in headless mode:
 
 ```bash
 CGO_ENABLED=0 go build -o ionlink ./cmd/ionlink
+./ionlink --audio=false --call KE0CPH
 ```
 
 ## Architecture
@@ -70,7 +75,7 @@ CGO_ENABLED=0 go build -o ionlink ./cmd/ionlink
 | `internal/rig` | XML-RPC CAT, serial PTT, VOX |
 | `internal/arq` | Link state machine and PCM loopback |
 | `internal/host` | TCP command and data ports |
-| `cmd/ionlink` | CLI, WAV tools, simulator, optional live audio |
+| `cmd/ionlink` | CLI, WAV tools, simulator, live audio by default |
 
 ## Gear table
 

@@ -485,6 +485,10 @@ at a time.
 
 States: `DISC`, `CALLING`, `CONNECTED`, `DISCONNECTING`.
 
+A connected station that receives DISC echoes DISC and enters `DISC`. The
+station that started teardown leaves `DISCONNECTING` when that echo arrives,
+and retransmits DISC if the reply window expires.
+
 - A TX burst carries 1–8 data codewords back-to-back. Each codeword is a
   complete data frame with its own chirp, training symbols, sequence number,
   and burst-length field.
@@ -550,8 +554,11 @@ COMP <0|1>
 Bytes written to the data port are queued for transmission once the session
 is `CONNECTED`. Bytes received from the peer are written to the data port.
 
-A host may integrate the TNC by moving PCM itself, or start `ionlink --audio`
-to open a sound card. Live capture and playback use 20–40 ms periods.
+A host may integrate the TNC by moving PCM itself, or start `ionlink` to open
+the default sound card. Live audio is the default; `--audio=false` selects
+headless mode. `CGO_ENABLED=0` builds have no audio backend and stay headless.
+Live capture and playback use 20–40 ms periods. `--sim`, `--list-audio`, and
+`--version` do not open audio devices.
 `--ptt-lead` keys the radio before audio, `--ptt-tail` holds PTT after the
 burst, and the receiver blanks AGC recovery samples after local transmit.
 

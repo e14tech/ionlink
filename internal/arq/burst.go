@@ -102,6 +102,9 @@ func (e *Engine) fillBurst() {
 }
 
 func (e *Engine) encodeBurst() []float64 {
+	if e.gear != e.txGear && e.outstanding() > 0 {
+		e.resegmentBurst(e.gear)
+	}
 	var pcm []float64
 	n := 0
 	for _, cw := range e.burst {
@@ -152,6 +155,16 @@ func (e *Engine) applySACK(cf phy.ControlFrame) {
 			delta += 256
 		}
 		if delta < 8 && sack&(1<<uint(delta)) != 0 {
+			cw.ack = true
+			changed = true
+			continue
+		}
+		// A NAK/ACK base past this sequence means the peer already delivered it.
+		back := int(base - cw.seq)
+		if back < 0 {
+			back += 256
+		}
+		if back > 0 && back < 128 {
 			cw.ack = true
 			changed = true
 		}
@@ -365,6 +378,11 @@ func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
 			for i := range e.burst {
 				e.burst[i].rv = 0
 			}
+		} else {
+			// The recommended gear cannot carry the in-flight payloads.
+			// Rebuild the unacked user bytes at that gear so both stations
+			// can step down together instead of stranding the receiver.
+			e.resegmentBurst(next)
 		}
 	} else if proto.Rate34(e.txGear) {
 		for i := range e.burst {
@@ -385,6 +403,31 @@ func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
 		e.state = StateDisc
 		e.emit("DISCONNECTED")
 	}
+}
+
+func (e *Engine) resegmentBurst(next int) {
+	var user []byte
+	var first byte
+	have := false
+	for _, cw := range e.burst {
+		if cw.ack {
+			continue
+		}
+		if !have {
+			first = cw.seq
+			have = true
+		}
+		user = append(user, cw.user...)
+	}
+	e.gear = next
+	e.txGear = next
+	if !have {
+		return
+	}
+	e.burst = nil
+	e.seq = first - 1
+	e.txData = append(user, e.txData...)
+	e.fillBurst()
 }
 
 func (e *Engine) resetRXSession() {

@@ -86,8 +86,8 @@ func TestFalseChirpDoesNotDropFollowingConnect(t *testing.T) {
 }
 
 func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 24, Session: 17, NoCompress: true, ReplyWait: 150 * time.Millisecond})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 24, Session: 17, NoCompress: true, ReplyWait: 150 * time.Millisecond})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 64, Session: 17, NoCompress: true, ReplyWait: 150 * time.Millisecond})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 64, Session: 17, NoCompress: true, ReplyWait: 150 * time.Millisecond})
 	a.Connect("KE0AAA", "KE0BBB")
 
 	payload := bytes.Repeat([]byte("IonLink-air-modem-"), 58) // 1044 bytes
@@ -129,11 +129,15 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 			}
 			dst.PushRX(pcm[off:end])
 		}
-		dst.PushRX(make([]float64, 960))
+		// 100 ms of post-burst audio lets data-RX see the noise floor and
+		// emit a NAK without waiting for a 1.58 s control window.
+		dst.PushRX(make([]float64, proto.SampleRate/10))
 	}
 
-	deadline := time.Now().Add(40 * time.Second)
-	for step := 0; step < 80; step++ {
+	// Gear 0 frames are 4.69 s. A 1 KB payload can need about 40 of them
+	// after the link steps down off OFDM, plus CONNECT/ACK control frames.
+	deadline := time.Now().Add(720 * time.Second)
+	for step := 0; step < 800; step++ {
 		if time.Now().After(deadline) {
 			break
 		}
@@ -178,21 +182,32 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 	if n < len(payload) || !bytes.Equal(got[:len(payload)], payload) {
 		t.Fatalf("acoustic transfer failed n=%d state=%s/%s gear=%d drop=%v", n, a.State(), b.State(), a.Gear(), sawDrop)
 	}
+	if !sawDrop {
+		t.Fatalf("expected gear step-down on the room-echo path, gear %d", a.Gear())
+	}
 	if !wrote {
 		t.Fatal("never connected")
 	}
 	t.Logf("delivered %d bytes gear %d->%d drop=%v", n, startGear, a.Gear(), sawDrop)
 
+	silence := make([]float64, proto.SampleRate/5)
+	a.PushRX(silence)
+	b.PushRX(silence)
 	a.Disconnect()
-	for step := 0; step < 40; step++ {
-		if tx := a.PullTX(); len(tx) > 0 {
-			streamBurst(b, tx)
-		}
-		if tx := b.PullTX(); len(tx) > 0 {
-			streamBurst(a, tx)
+	for step := 0; step < 80; step++ {
+		for poll := 0; poll < 6; poll++ {
+			if tx := a.PullTX(); len(tx) > 0 {
+				streamBurst(b, tx)
+			}
+			if tx := b.PullTX(); len(tx) > 0 {
+				streamBurst(a, tx)
+			}
 		}
 		if a.State() == StateDisc && b.State() == StateDisc {
 			return
+		}
+		if a.PullTX() == nil && b.PullTX() == nil {
+			time.Sleep(20 * time.Millisecond)
 		}
 	}
 	t.Fatalf("disconnect did not complete a=%s b=%s", a.State(), b.State())

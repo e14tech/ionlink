@@ -327,6 +327,18 @@ func (e *Engine) PullTX() []float64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if len(e.txPCM) == 0 {
+		if e.state == StateDisconnecting {
+			if e.replyTimedOut(&e.callWait) {
+				e.callWait = 0
+				e.retries++
+				if e.retries > e.cfg.MaxRetry {
+					e.state = StateDisc
+					e.emit("DISCONNECTED")
+				} else {
+					e.queueControl(phy.ControlFrame{Type: proto.FrameDISC, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear)})
+				}
+			}
+		}
 		if e.state == StateCalling {
 			if e.replyTimedOut(&e.callWait) {
 				e.callWait = 0
@@ -481,23 +493,36 @@ func (e *Engine) consumeRX() {
 		if e.rxLock {
 			// Stay on the locked chirp while the body streams in. Re-running
 			// Detect on every 30 ms chunk is both slow and prone to peak wander.
-			if e.rxLockOff+phy.ControlSamples() > len(e.rxPCM) &&
-				e.rxLockOff+phy.FrameSamples(e.gear) > len(e.rxPCM) &&
+			// A weak lock on leftover echo must still yield when the real
+			// preamble arrives, or DISC never decodes.
+			if e.rxLockPeak > 0 && e.rxLockPeak < 0.55 {
+				if r := syncx.Detect(e.rxPCM, 0.18); r.Found && r.Peak >= 0.50 && r.Peak > e.rxLockPeak+0.15 {
+					e.rxLock = false
+					e.rxTriedLen = 0
+					e.rxWaitLen = 0
+					continue
+				}
+			}
+			if e.rxLockOff+e.minDecodeSamples() > len(e.rxPCM) &&
 				len(e.rxPCM) <= maxRXKeep() {
 				return
 			}
 			if !e.rxBulk {
-				dataNeed := e.rxLockOff + phy.FrameSamples(e.gear)
 				ctrlNeed := e.rxLockOff + phy.ControlSamples()
-				if len(e.rxPCM) < dataNeed && len(e.rxPCM) < ctrlNeed {
+				// Unconnected stations and a sender awaiting ACK/NAK must
+				// collect the full 1.58 s control frame. Connected data RX
+				// must not sit on a failed OFDM frame until that window fills.
+				if e.expectingControl() {
+					if len(e.rxPCM) < ctrlNeed && len(e.rxPCM) <= maxRXKeep() {
+						return
+					}
+				} else if len(e.rxPCM) < e.rxLockOff+e.minDecodeSamples() {
 					return
 				}
-				// Decode once when the data frame first completes, then again
-				// only after a full control window has arrived.
-				if e.rxTriedLen >= dataNeed && len(e.rxPCM) < ctrlNeed {
+				if e.rxTriedLen == len(e.rxPCM) {
 					return
 				}
-				if e.rxTriedLen >= ctrlNeed && e.rxTriedLen == len(e.rxPCM) {
+				if e.rxTriedLen > 0 && !e.expectingControl() && !e.decodeLengthReady(ctrlNeed) {
 					return
 				}
 				e.rxTriedLen = len(e.rxPCM)
@@ -572,7 +597,7 @@ func (e *Engine) consumeRX() {
 				e.rxPCM = e.rxPCM[min(len(e.rxPCM), used):]
 				continue
 			}
-			if e.state == StateConnected && (ctrlSized || len(aligned) < peak+phy.FrameSamples(e.gear)) {
+			if e.state == StateConnected && ctrlSized && e.expectingControl() {
 				// Failed control decode, and there is not yet a full data
 				// frame. Drop the control attempt so leftover samples cannot
 				// accumulate and stall ACK/NAK reception.
@@ -647,16 +672,26 @@ func (e *Engine) consumeRX() {
 				e.rxWaitLen = 0
 				continue
 			}
-			// Control frames are longer than most OFDM data frames. If a
-			// data-length buffer stops growing, treat it as a failed data
-			// observation instead of waiting forever for a control body.
-			if ready && !ctrlReady && (e.rxBulk || len(e.rxPCM) <= e.rxWaitLen) {
+			// Connected data RX: once the OFDM/FSK data body is present and
+			// decode failed, do not wait for the 1.58 s control window.
+			// Room noise keeps a live capture growing, so the old
+			// "buffer stopped growing" escape never fired and the NAK
+			// missed the sender's reply window.
+			if ready && !ctrlReady && !e.expectingControl() && e.dataBurstEnded(aligned, peak, need) {
+				// fall through to the failed-data path
+			} else if ready && !ctrlReady && (e.rxBulk || len(e.rxPCM) <= e.rxWaitLen) {
 				// fall through to the failed-data path
 			} else {
 				e.rxWaitLen = len(e.rxPCM)
 				e.rxTriedLen = len(e.rxPCM)
 				return
 			}
+		} else if e.state == StateConnected && !e.expectingControl() && !e.dataBurstEnded(aligned, peak, need) && len(aligned) < peak+phy.FrameSamples(0) {
+			// Control window is present, but a longer data frame may still
+			// be arriving. Do not discard it as a failed control attempt.
+			e.rxWaitLen = len(e.rxPCM)
+			e.rxTriedLen = len(e.rxPCM)
+			return
 		} else {
 			e.rxWaitLen = 0
 		}
@@ -845,8 +880,8 @@ func (e *Engine) decodeAnyGear(aligned []float64) (phy.DecodeResult, int, bool) 
 		e.gear = maxGear
 	}
 	order := []int{e.gear}
-	if e.gear < maxGear {
-		order = append(order, e.gear+1)
+	for g := e.gear + 1; g <= maxGear; g++ {
+		order = append(order, g)
 	}
 	for g := e.gear - 1; g >= 0; g-- {
 		order = append(order, g)
@@ -941,6 +976,7 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 					e.gear = e.smoothUp(e.gear + 1)
 					e.ackRun = 0
 				}
+				e.txGear = e.gear
 				e.GearLog = append(e.GearLog, e.gear)
 				e.emit("GEAR " + itoa(e.gear))
 			} else {
@@ -958,9 +994,10 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 		}
 		e.queueControl(phy.ControlFrame{Type: proto.FrameACK, Session: e.session, Seq: cf.Seq, SNR: int(e.snr), Gear: byte(e.gear)})
 	case proto.FrameDISC:
-		if e.state == StateConnected && cf.Session != e.session {
+		if (e.state == StateConnected || e.state == StateDisconnecting) && cf.Session != e.session {
 			return
 		}
+		reply := e.state == StateConnected
 		e.state = StateDisc
 		e.resetRXSession()
 		e.pending = nil
@@ -969,6 +1006,10 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 		e.rv = 0
 		e.awaitAck = false
 		e.rxOpen = false
+		if reply {
+			// Echo DISC so the station that started teardown can leave DISCONNECTING.
+			e.queueControl(phy.ControlFrame{Type: proto.FrameDISC, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear)})
+		}
 		e.emit("DISCONNECTED")
 	}
 }
@@ -1009,9 +1050,126 @@ func (e *Engine) recommendGear() int {
 	}
 }
 
+// decodeLengthReady reports whether a streaming buffer has grown enough to
+// retry a decode. A receiver on gear 0 must still notice a shorter OFDM
+// frame from a peer that has not stepped down yet.
+func (e *Engine) decodeLengthReady(ctrlNeed int) bool {
+	longest := e.rxLockOff + phy.FrameSamples(0)
+	if len(e.rxPCM) >= ctrlNeed {
+		// After the control window, wait for the longest data frame
+		// instead of re-decoding every 30 ms chunk.
+		return e.rxTriedLen < ctrlNeed || len(e.rxPCM) >= longest
+	}
+	maxGear := proto.MaxGear
+	if e.cfg.Bandwidth == 500 {
+		maxGear = 2
+	}
+	for g := 0; g <= maxGear; g++ {
+		need := e.rxLockOff + phy.FrameSamples(g)
+		if e.rxTriedLen < need && len(e.rxPCM) >= need {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) minDecodeSamples() int {
+	need := phy.ControlSamples()
+	maxGear := proto.MaxGear
+	if e.cfg.Bandwidth == 500 {
+		maxGear = 2
+	}
+	for g := 0; g <= maxGear; g++ {
+		if n := phy.FrameSamples(g); n < need {
+			need = n
+		}
+	}
+	return need
+}
+
+func (e *Engine) expectingControl() bool {
+	// A caller, a listener, or a station waiting for ACK/NAK is looking
+	// for a control frame. A connected receiver that is not awaiting an
+	// acknowledgement is in data-RX mode.
+	return e.state != StateConnected || e.awaitAck
+}
+
+// dataBurstEnded reports whether a failed data frame can be closed now.
+// After the data body, 80 ms near the noise floor means the burst ended.
+// A following chirp means the next frame has started. If the tail energy
+// stays high, the capture may still be a longer control frame, so wait
+// until that window arrives or 150 ms pass with no control decode.
+func (e *Engine) dataBurstEnded(aligned []float64, peak, need int) bool {
+	if need <= 0 {
+		need = phy.FrameSamples(e.gear)
+	}
+	end := peak + need
+	if end > len(aligned) {
+		return false
+	}
+	tail := aligned[end:]
+	quietNeed := proto.SampleRate * 80 / 1000
+	deadline := proto.SampleRate * 150 / 1000
+	if len(tail) < quietNeed {
+		return false
+	}
+	window := tail
+	if maxWin := proto.SampleRate / 10; len(window) > maxWin {
+		window = window[:maxWin]
+	}
+	frame := aligned[peak:end]
+	if tailQuiet(frame, window) {
+		return true
+	}
+	// A following frame starts with another chirp. A loud tail that is
+	// only the rest of a longer frame must not close this observation.
+	if len(tail) >= quietNeed && len(aligned) < peak+phy.ControlSamples() {
+		if r := syncx.Detect(tail, 0.55); r.Found && r.Peak >= 0.55 {
+			return true
+		}
+	}
+	longest := phy.FrameSamples(0)
+	if e.cfg.Bandwidth == 500 && phy.FrameSamples(2) > longest {
+		longest = phy.FrameSamples(2)
+	}
+	if len(tail) >= deadline && len(aligned) >= peak+longest {
+		return true
+	}
+	// A loud tail can be the rest of a longer frame. Do not close until
+	// the longest data frame has arrived or the tail goes quiet.
+	return false
+}
+
+func tailQuiet(frame, tail []float64) bool {
+	fp := meanSquare(frame)
+	tp := meanSquare(tail)
+	if fp <= 0 {
+		return true
+	}
+	return tp < fp*0.20
+}
+
+func meanSquare(x []float64) float64 {
+	if len(x) == 0 {
+		return 0
+	}
+	var s float64
+	for _, v := range x {
+		s += v * v
+	}
+	return s / float64(len(x))
+}
+
 func (e *Engine) stepDown() int {
-	if e.gear > 0 {
+	// Two failed bursts should move decisively toward Gear 0. One-gear
+	// steps leave an indoor OFDM link retrying above the cyclic prefix.
+	if e.gear > 2 {
+		e.gear -= 2
+	} else if e.gear > 0 {
 		e.gear--
+	}
+	if e.gear < 0 {
+		e.gear = 0
 	}
 	if e.cfg.Bandwidth == 500 && e.gear > 2 {
 		e.gear = 2

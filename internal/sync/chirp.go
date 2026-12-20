@@ -217,6 +217,23 @@ func Detect(samples []float64, minPeak float64) Result {
 	if peak < minPeak {
 		return Result{Peak: peak}
 	}
+	// A sharp chirp can sit between stride-4 samples. If the coarse lock
+	// is only moderate, rescan every sample before accepting it.
+	if bestNorm < 0.75 {
+		for i := 0; i < len(corrUp); i++ {
+			score, norm, dnI, ok := scoreAt(i)
+			if !ok {
+				continue
+			}
+			if score > bestScore {
+				bestScore = score
+				bestUp = i
+				bestDn = dnI
+				bestNorm = norm
+			}
+		}
+		peak = bestNorm
+	}
 
 	start := (bestUp + bestDn - proto.ChirpHalfSamp) / 2
 	if start < 0 {

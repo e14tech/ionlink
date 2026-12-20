@@ -44,6 +44,15 @@ v0.4.0 changes:
 - ARQ checks session IDs, treats sequence 0 as valid on wrap, resets HARQ
   maps on CONNECT, and keeps 500 Hz stations at gear 2 or below.
 - Gear 8 CIR interpolation uses 16 taps; data timing search covers ±2 ms.
+- Connected data RX NAKs a failed frame after a short quiet tail instead of
+  waiting for the 1.58 s control window. Two failed bursts step down two
+  gears toward Gear 0.
+- `ionlink` opens live audio by default. `--audio=false` selects headless
+  mode. `CGO_ENABLED=0` builds fall back to headless when the audio stub
+  cannot open a device. `--sim`, `--list-audio`, and `--version` do not open
+  audio devices.
+- A weak chirp lock yields when a stronger preamble arrives, and DISC is
+  echoed so the station that started teardown can leave DISCONNECTING.
 
 See [RF_AUDIT.md](RF_AUDIT.md) for the acoustic shakedown and DSP review
 notes.
