@@ -225,6 +225,12 @@ func Detect(samples []float64, minPeak float64) Result {
 	}
 
 	peak := bestNorm
+	// Boost a weak control preamble by non-coherently summing the other
+	// 80 ms copy before the lock threshold. Search itself stays single-chirp
+	// so a later unrelated preamble cannot steal an earlier lock.
+	if startGuess := (bestUp + bestDn - proto.ChirpHalfSamp) / 2; startGuess >= 0 {
+		peak = boostFromScores(scoreAt, bestUp, peak)
+	}
 	if peak < minPeak {
 		return Result{Peak: peak}
 	}
@@ -244,6 +250,9 @@ func Detect(samples []float64, minPeak float64) Result {
 			}
 		}
 		peak = bestNorm
+		if startGuess := (bestUp + bestDn - proto.ChirpHalfSamp) / 2; startGuess >= 0 {
+			peak = boostFromScores(scoreAt, bestUp, peak)
+		}
 	}
 
 	start := (bestUp + bestDn - proto.ChirpHalfSamp) / 2
@@ -362,7 +371,6 @@ func DetectCandidates(samples []float64, minPeak float64, maxN int) []Result {
 		}
 		return 0.5 * (upN + dnN), true
 	}
-
 	type peak struct {
 		i    int
 		norm float64
@@ -447,9 +455,11 @@ func DetectCandidates(samples []float64, minPeak float64, maxN int) []Result {
 				break
 			}
 		}
-		if dup || bestN < minPeak {
+		boosted := boostFromScoreAt(scoreAt, bestI, bestN)
+		if dup || boosted < minPeak {
 			continue
 		}
+		bestN = boosted
 		used = append(used, bestI)
 		_, _, dnI, _ := func() (float64, float64, int, bool) {
 			lo, hi, windowOK := downChirpWindow(bestI, len(corrDn), maxShift)
@@ -478,6 +488,46 @@ func DetectCandidates(samples []float64, minPeak float64, maxN int) []Result {
 		}
 	}
 	return out
+}
+
+func boostFromScores(scoreAt func(int) (float64, float64, int, bool), up int, peak float64) float64 {
+	best := 0.0
+	for _, off := range []int{up - proto.ChirpSamples, up + proto.ChirpSamples} {
+		if off < 0 {
+			continue
+		}
+		_, n, _, ok := scoreAt(off)
+		if ok && n > best {
+			best = n
+		}
+	}
+	return combinePair(peak, best)
+}
+
+func boostFromScoreAt(scoreAt func(int) (float64, bool), up int, peak float64) float64 {
+	best := 0.0
+	for _, off := range []int{up - proto.ChirpSamples, up + proto.ChirpSamples} {
+		if off < 0 {
+			continue
+		}
+		n, ok := scoreAt(off)
+		if ok && n > best {
+			best = n
+		}
+	}
+	return combinePair(peak, best)
+}
+
+// combinePair non-coherently sums two control-chirp copy peaks. A data frame
+// has only one chirp, so its peak is unchanged.
+func combinePair(peak, other float64) float64 {
+	if other < 0.12 || peak < 0.08 {
+		return peak
+	}
+	if other < 0.45*peak || peak < 0.45*other {
+		return peak
+	}
+	return math.Hypot(peak, other)
 }
 
 func resolveDoubleChirp(samples []float64, r Result) Result {

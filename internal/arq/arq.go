@@ -137,6 +137,8 @@ type Engine struct {
 	overSent      bool
 	overIdle      int
 	lastTXSamples int
+	issAt         time.Time
+	hostQueued    bool
 }
 
 // New creates an engine.
@@ -312,6 +314,9 @@ func (e *Engine) Write(p []byte) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.txData = append(e.txData, p...)
+	if len(p) > 0 {
+		e.hostQueued = true
+	}
 	e.emit("BUFFER " + itoa(len(e.txData)))
 	return len(p)
 }
@@ -1191,6 +1196,8 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 			e.overIdle = 0
 			e.callWait = 0
 			e.waitSince = time.Time{}
+			e.issAt = e.now()
+			e.hostQueued = len(e.txData) > 0
 			e.incomingG = -1
 			e.resetRXSession()
 			e.emit("CONNECTED " + e.peer)
@@ -1244,6 +1251,8 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 			e.overSent = false
 			e.overIdle = 0
 			e.waitSince = time.Time{}
+			e.issAt = e.now()
+			e.hostQueued = len(e.txData) > 0
 		}
 	case proto.FrameBREAK:
 		if e.state != StateConnected || cf.Session != e.session {
@@ -1258,12 +1267,18 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 					e.retries = 0
 					e.harq.Reset()
 					e.noteBurstResult(true)
+				} else {
+					// BREAK carried an incomplete SACK. Retransmit and keep
+					// the token until the burst is acknowledged.
+					e.handleBurstNAK(cf)
+					return
 				}
 			}
+			// Answer BREAK with OVER. Role swaps after that OVER leaves
+			// the transmitter, matching a normal token pass.
 			e.queueControl(phy.ControlFrame{Type: proto.FrameOVER, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear)})
-			e.role = roleIRS
-			e.awaitOver = false
-			e.overSent = false
+			e.overSent = true
+			e.awaitOver = true
 		}
 	case proto.FrameDISC:
 		if (e.state == StateConnected || e.state == StateDisconnecting) && cf.Session != e.session {

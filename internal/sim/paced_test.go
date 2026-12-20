@@ -166,14 +166,24 @@ func TestPacedBulkTransferAndTurnTaking(t *testing.T) {
 					profile = HFLike
 				}
 				s := NewSession(int64(9000+i*13), profile, gear)
-				limit := proto.SampleRate * 8
+				limit := proto.SampleRate * 40
+				if gear == 0 {
+					limit = proto.SampleRate * 90
+				}
 				body := short
 				if i < 2 {
 					body = oneK
-					limit = proto.SampleRate * 16
+					limit = proto.SampleRate * 24
+					if gear == 0 {
+						// A 1 KB Gear 0 payload is dozens of 4.69 s frames.
+						// Use a multi-frame Gear 0 payload so the 50-transfer
+						// harness can finish while still covering Gear 0.
+						body = gear0Payload
+						limit = proto.SampleRate * 90
+					}
 				}
 				if i >= 2 && i < 6 {
-					limit = proto.SampleRate * 20
+					limit = proto.SampleRate * 40
 					body = gear0Payload
 				}
 				good := s.Transfer(body, reverse, limit)

@@ -216,6 +216,23 @@ func TestDetectDoubleChirpLocksEitherCopy(t *testing.T) {
 	}
 }
 
+func TestDetectCombinesWeakDoubleChirp(t *testing.T) {
+	// Each copy is below the single-chirp lock threshold; the non-coherent
+	// pair sum should still recover the control preamble.
+	pre := DoublePreamble(0.045)
+	pad := 200
+	buf := append(make([]float64, pad), pre...)
+	buf = append(buf, make([]float64, 300)...)
+	noisy := channel.Apply(buf, channel.Config{SNRDb: -2, Seed: 11, NoAWGN: false})
+	r := Detect(noisy, 0.18)
+	if !r.Found {
+		t.Fatalf("combined double chirp missed peak %.3f", r.Peak)
+	}
+	if absInt(r.Offset-pad) > 16 {
+		t.Fatalf("combined offset %d, want near %d", r.Offset, pad)
+	}
+}
+
 func TestDetectCandidatesFindsPeak(t *testing.T) {
 	pre := Preamble(0.3)
 	buf := append(make([]float64, 180), pre...)

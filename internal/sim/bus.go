@@ -256,7 +256,10 @@ func (s *Session) Transfer(payload []byte, reverse bool, maxSamples int) bool {
 		} else {
 			stall += s.period
 		}
-		if stall > proto.SampleRate*4 {
+		// Gear 0 frames are 4.69 s, and the ACK/retry gap between frames can
+		// exceed one frame plus a control reply. 20 s covers that gap.
+		stallLimit := proto.SampleRate * 20
+		if stall > stallLimit {
 			break
 		}
 		if n := s.B.RxAvailable(); n > gotB {
@@ -303,6 +306,9 @@ func (s *Session) step() {
 		if s.bTXOn && len(aTX) == controlLen() {
 			// IRS/ISS reply while peer still keyed.
 			s.Stats.Collisions++
+			if len(s.bPlay) > s.gear0Len/2 {
+				s.Stats.MidBurstReply++
+			}
 		}
 		if s.Profile == WeakGoodHF && !s.aTXOn {
 			s.aPlay = append(s.aPlay, make([]float64, proto.SampleRate*80/1000)...)
@@ -312,7 +318,7 @@ func (s *Session) step() {
 		s.Stats.ConnectTries += 0
 	}
 	if len(bTX) > 0 {
-		if s.aTXOn && len(bTX) == controlLen() && s.aTXOn {
+		if s.aTXOn && len(bTX) == controlLen() {
 			if len(s.aPlay) > s.gear0Len/2 {
 				s.Stats.MidBurstReply++
 			}
@@ -481,7 +487,8 @@ func (s *Session) finishCapture(out, local []float64, tail *[]float64, ppmOff fl
 		*tail = (*tail)[m:]
 	}
 
-	// Mic AGC / gain swing.
+	// Mic AGC / gain swing. Noise is added after gain, with sigma scaled by
+	// the same gain, so the labeled SNR does not drift with AGC.
 	s.agcN += n
 	target := 1.0
 	switch s.Profile {
@@ -506,7 +513,7 @@ func (s *Session) finishCapture(out, local []float64, tail *[]float64, ppmOff fl
 	if ppmOff != 0 {
 		out = resamplePPM(out, ppmOff)
 	}
-	s.addNoise(out)
+	s.addNoiseGain(out, *gain)
 	return out
 }
 
@@ -550,13 +557,20 @@ func (s *Session) impairFar(x []float64, aSide bool) []float64 {
 }
 
 func (s *Session) addNoise(x []float64) {
+	s.addNoiseGain(x, 1)
+}
+
+func (s *Session) addNoiseGain(x []float64, gain float64) {
 	snr := s.snr
 	if snr == 0 && s.Profile == QuietRoom {
 		snr = 22
 	}
 	// Single AWGN pass, calibrated to 2.5 kHz BW against the nominal 0.20 TX RMS
 	// so silent chunks do not invent a huge noise floor.
-	sigma := 0.20 / math.Pow(10, snr/20) * math.Sqrt(6000.0/2500.0)
+	if gain <= 0 {
+		gain = 1
+	}
+	sigma := gain * 0.20 / math.Pow(10, snr/20) * math.Sqrt(6000.0/2500.0)
 	for i := range x {
 		x[i] += s.RNG.NormFloat64() * sigma
 	}

@@ -31,10 +31,25 @@ func (e *Engine) maybeSendOver() {
 	if len(e.txPCM) > 0 {
 		return
 	}
-	// Hold OVER for one turnaround so the host can Write after CONNECTED
-	// and so a just-finished ACK is not immediately followed by a token pass
-	// before the next payload is queued.
-	if e.live() {
+	// Hold OVER so the host can Write after CONNECTED. An 80 ms idle is
+	// shorter than the paced harness drain and a real host scheduling gap,
+	// which let ISS pass the token before the first payload was queued.
+	if !e.hostQueued {
+		if e.issAt.IsZero() {
+			e.issAt = e.now()
+			return
+		}
+		hold := 800 * time.Millisecond
+		if e.live() && e.now().Sub(e.issAt) < hold {
+			return
+		}
+		if !e.live() {
+			e.overIdle++
+			if e.overIdle < 4 {
+				return
+			}
+		}
+	} else if e.live() {
 		if e.waitSince.IsZero() {
 			e.waitSince = e.now()
 			return
