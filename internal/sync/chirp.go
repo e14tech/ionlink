@@ -790,7 +790,7 @@ func earliestS4(sUp, sDn []float64, best chirpScore, maxLag int, thresh float64)
 	if need < thresh {
 		need = thresh
 	}
-	nearMax, nearArg := windowMax(pairs, n, half, maxLag)
+	nearMax, nearArg := farMax, farArg
 	start := best.i - 24
 	if start < 0 {
 		start = 0

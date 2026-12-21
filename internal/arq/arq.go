@@ -3,7 +3,6 @@
 package arq
 
 import (
-	"math"
 	"sync"
 	"time"
 
@@ -106,7 +105,6 @@ type Engine struct {
 	retries      int
 	ptt          bool
 	ackRun       int
-	gearHold     int
 	ackWait      int
 	HARQCombines int
 	GearLog      []int
@@ -123,7 +121,9 @@ type Engine struct {
 	rxLockCFO    float64
 	rxLockPeak   float64
 	rxLockDouble bool
+	rxLockBW     int // 500 or 2300 chirp band that locked
 	rxLockEnergy float64
+	rxExpectGear int // next upshift gear after a recommending ACK; -1 if unset
 	rxWaitLen    int
 	rxBulk       bool // true when the last PushRX carried a whole-frame buffer
 	rxCtrlFail   int
@@ -133,8 +133,6 @@ type Engine struct {
 	rxPendOff    int
 	rxPendLen    int
 	rxCtrlRetry  bool
-	rxDecodeFail int
-	rxSlowWait   bool
 
 	role          role
 	busy          *dsp.BusyDetector
@@ -179,12 +177,13 @@ func New(cfg Config) *Engine {
 	}
 	return &Engine{
 		cfg: cfg, gear: cfg.StartGear, state: StateDisc, snr: 0,
-		burstCap:  proto.DefaultBurst(cfg.StartGear),
-		rxHold:    map[byte][]byte{},
-		rxHARQ:    map[byte]*fec.HARQBuffer{},
-		rxFail:    map[byte]int{},
-		busy:      dsp.NewBusyDetector(),
-		incomingG: -1,
+		burstCap:     proto.DefaultBurst(cfg.StartGear),
+		rxHold:       map[byte][]byte{},
+		rxHARQ:       map[byte]*fec.HARQBuffer{},
+		rxFail:       map[byte]int{},
+		busy:         dsp.NewBusyDetector(),
+		incomingG:    -1,
+		rxExpectGear: -1,
 	}
 }
 
@@ -473,6 +472,7 @@ func (e *Engine) setRXLock(on bool) {
 	} else {
 		e.rxLockSince = time.Time{}
 		e.rxLockDouble = false
+		e.rxLockBW = 0
 		e.rxLockEnergy = 0
 		e.rxPreambleOK = false
 		e.rxCtrlRetry = false
@@ -481,14 +481,6 @@ func (e *Engine) setRXLock(on bool) {
 }
 
 func (e *Engine) rxLockHolding() bool {
-	if e.rxPendLen > 0 {
-		return true
-	}
-	// A noise peak just above the lock floor is not an incoming frame.
-	// Holding TX on it keeps the next data burst from leaving after an ACK.
-	if e.rxLock && !e.rxLockDouble && e.rxLockPeak > 0 && e.rxLockPeak < 80 {
-		return false
-	}
 	return e.rxLock && !e.rxLockSince.IsZero() && e.now().Sub(e.rxLockSince) < 6*time.Second
 }
 
@@ -615,7 +607,7 @@ func (e *Engine) PushRX(samples []float64) {
 		}
 	}
 	if e.busy != nil && len(samples) > 0 {
-		e.busy.SetChirpLock(e.rxLockHolding())
+		e.busy.SetChirpLock(e.rxLock)
 		e.busy.Push(samples)
 	}
 	if len(samples) > 0 {
@@ -753,21 +745,12 @@ func (e *Engine) consumeRX() {
 						continue
 					}
 				}
-			} else if e.rxLockPeak > 0 && (e.rxLockPeak < 200 || absf(e.rxLockCFO) > 25) {
-				// A noise peak just over the lock floor, or a lock with a
-				// large CFO, can freeze timing before the real preamble
-				// arrives. Recheck only after more audio, and yield only to
-				// a later, clearly stronger chirp.
-				if e.rxScanLen == 0 || len(e.rxPCM) >= e.rxScanLen+proto.ChirpHalfSamp {
-					e.rxScanLen = len(e.rxPCM)
-					r := syncx.Detect(e.rxPCM, 0.18)
-					if r.Found && absInt(r.Offset-e.rxLockOff) > proto.ChirpHalfSamp && r.Peak >= 80 && r.Peak > e.rxLockPeak*1.5 {
-						e.setRXLock(false)
-						e.rxTriedLen = 0
-						e.rxWaitLen = 0
-						e.rxDecodeFail = 0
-						continue
-					}
+			} else if e.rxLockPeak > 0 && e.rxLockPeak < 40 {
+				if r := syncx.DetectCandidates(e.rxPCM, 0.18, 3); len(r) > 0 && r[0].Found && r[0].Peak >= 20 && r[0].Peak > e.rxLockPeak+4 {
+					e.setRXLock(false)
+					e.rxTriedLen = 0
+					e.rxWaitLen = 0
+					continue
 				}
 			}
 			if e.rxLockOff+e.minDecodeSamples() > len(e.rxPCM) &&
@@ -836,23 +819,21 @@ func (e *Engine) consumeRX() {
 			// can lock onto leftover echo; the real preamble wins once it is
 			// fully present.
 			if !e.rxBulk {
-				// Short-buffer noise tops out near 50. A clear chirp may lock
-				// immediately; a weaker peak waits one chirp half so a partial
-				// or noise maximum cannot freeze CFO. TX stays held while
-				// rxPendLen > 0.
-				strong := r.Double || r.Peak >= 80
-				if !strong {
-					if e.rxPendLen == 0 || absInt(r.Offset-e.rxPendOff) > 32 {
-						e.rxPendOff = r.Offset
-						e.rxPendLen = len(e.rxPCM)
-						return
-					}
-					if len(e.rxPCM) < e.rxPendLen+proto.ChirpHalfSamp {
-						return
-					}
+				if e.rxPendLen == 0 || absInt(r.Offset-e.rxPendOff) > 32 {
+					e.rxPendOff = r.Offset
+					e.rxPendLen = len(e.rxPCM)
+					return
+				}
+				if len(e.rxPCM) < e.rxPendLen+proto.ChirpHalfSamp {
+					return
 				}
 			}
 			e.rxPendLen = 0
+			if en := chirpEnergy(e.rxPCM, r.Offset); en > 0 {
+				if maxE := maxChirpEnergy(e.rxPCM); maxE > 0 && en < 0.35*maxE {
+					return
+				}
+			}
 			if len(e.rxPCM) > maxRXKeep() {
 				keep := maxRXKeep() - proto.SampleRate/2
 				if keep < proto.ChirpSamples*2 {
@@ -891,6 +872,7 @@ func (e *Engine) consumeRX() {
 			e.rxLockCFO = r.CFOHz
 			e.rxLockPeak = r.Peak
 			e.rxLockDouble = r.Double
+			e.rxLockBW = r.BW
 			e.rxLockEnergy = chirpEnergy(e.rxPCM, peak)
 			e.rxWaitLen = 0
 			e.rxTriedLen = 0
@@ -902,19 +884,18 @@ func (e *Engine) consumeRX() {
 			// Refresh timing/CFO once more preamble has arrived. A lock taken
 			// on a partial chirp can sit on leftover audio ahead of the frame.
 			if r := syncx.Detect(e.rxPCM, 0.18); r.Found {
-				e.rxLockOff = r.Offset
+				off := r.Offset
+				if r.Offset > proto.SampleRate/10 {
+					e.rxPCM = e.rxPCM[r.Offset-proto.SampleRate/10:]
+					off = proto.SampleRate / 10
+				}
+				e.rxLockOff = off
 				e.rxLockCFO = r.CFOHz
 				e.rxLockPeak = r.Peak
 				e.rxLockDouble = r.Double
-				e.rxLockEnergy = chirpEnergy(e.rxPCM, r.Offset)
+				e.rxLockBW = r.BW
+				e.rxLockEnergy = chirpEnergy(e.rxPCM, off)
 				e.rxTriedLen = 0
-			}
-			// A weak lock with a large CFO may still be leftover audio ahead
-			// of the real preamble. Keep refreshing until the peak is clear
-			// or another chirp of audio has arrived.
-			if e.rxLockPeak < 200 && absf(e.rxLockCFO) > 15 && len(e.rxPCM) < e.rxLockOff+proto.CtrlChirpSamples+proto.ChirpSamples {
-				e.rxTriedLen = 0
-				return
 			}
 			// One refresh is enough once the 320 ms control preamble span is
 			// present. Re-running Detect on every later 30 ms chunk stalls
@@ -941,7 +922,8 @@ func (e *Engine) consumeRX() {
 				e.dropRXPrefix(used)
 				continue
 			}
-			// Redetect before rxCtrlRetry is set, otherwise this refresh never runs.
+			// A streaming lock can freeze CFO from a partial chirp. Redetect
+			// once per lock after the full control body is present.
 			if !e.rxCtrlRetry && (e.rxLockDouble || e.expectingControl()) {
 				e.rxCtrlRetry = true
 				if r := syncx.Detect(e.rxPCM, 0.18); r.Found {
@@ -1062,31 +1044,11 @@ func (e *Engine) consumeRX() {
 			}
 		}
 		if ready && !dec.OK && !e.rxBulk && len(e.rxPCM) >= e.rxLockOff+phy.FrameSamples(e.gear) {
-			// A lock can sit a few samples off the OFDM start even when the
-			// chirp peak looks strong. Redetect the same buffer a couple of
-			// times before a slower-gear wait or a NAK. The shorter-gear
-			// scan already ran, so this does not wait out a Gear 0 length.
-			if e.rxDecodeFail < 2 {
-				e.rxDecodeFail++
-				e.setRXLock(false)
-				e.rxTriedLen = 0
-				continue
-			}
-			frameNeed := need - peak
-			if frameNeed < 0 {
-				frameNeed = 0
-			}
-			if e.slowGearStillArriving(aligned, peak, frameNeed) {
-				// A slower gear is still on the air. Keep the lock and do
-				// not re-decode every 20 ms until that longer frame, or a
-				// quiet tail, is present.
-				e.rxSlowWait = true
-				e.rxWaitLen = len(e.rxPCM)
-				e.rxTriedLen = len(e.rxPCM)
-				return
-			}
-			e.rxSlowWait = false
-			e.rxDecodeFail = 0
+			// A streaming lock taken on a partial chirp can freeze a wrong CFO.
+			// Drop it once the current-gear frame is fully present and redetect.
+			e.setRXLock(false)
+			e.rxTriedLen = 0
+			continue
 		}
 		if ready && dec.OK && dec.Header.Type == proto.FrameDATA {
 			if e.state != StateConnected || dec.Header.Session != e.session {
@@ -1095,8 +1057,6 @@ func (e *Engine) consumeRX() {
 				continue
 			}
 			e.acceptData(dec)
-			e.rxDecodeFail = 0
-			e.rxSlowWait = false
 			e.setRXLock(false)
 			e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
 			continue
@@ -1137,11 +1097,9 @@ func (e *Engine) consumeRX() {
 				e.rxTriedLen = len(e.rxPCM)
 				return
 			}
-		} else if e.state == StateConnected && !e.expectingControl() && !e.dataBurstEnded(aligned, peak, need-peak) && !e.shorterBurstEnded(aligned, peak) && e.longerGearStillArriving(aligned, peak) {
-			// Shorter gears failed, but a longer frame may still be on the
-			// air. Wait for that frame instead of NAKing a partial capture.
-			// A finished shorter frame leaves a tail well below the frame
-			// level; that is not the continuation of a slower gear.
+		} else if e.state == StateConnected && !e.expectingControl() && !e.dataBurstEnded(aligned, peak, need-peak) && len(aligned) < peak+e.longestInBandFrame() {
+			// Control window is present, but a longer data frame may still
+			// be arriving. Do not discard it as a failed control attempt.
 			e.rxWaitLen = len(e.rxPCM)
 			e.rxTriedLen = len(e.rxPCM)
 			return
@@ -1178,8 +1136,6 @@ func (e *Engine) consumeRX() {
 				continue
 			}
 			e.acceptData(dec)
-			e.rxDecodeFail = 0
-			e.rxSlowWait = false
 			e.setRXLock(false)
 			e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
 			continue
@@ -1302,70 +1258,50 @@ func (e *Engine) decodeControlSearch(aligned []float64, peak int, wide bool) (ph
 }
 
 func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult, int, bool) {
-	var dec phy.DecodeResult
-	need := 0
-	ready := false
-	for _, d := range timingDeltas() {
-		off := peak + d
-		if off < 0 || off >= len(aligned) {
+	if peak < 0 {
+		peak = 0
+	}
+	if peak > len(aligned) {
+		return phy.DecodeResult{}, 0, false
+	}
+	waitGear := e.gear
+	if e.rxExpectGear >= 0 && e.gearInBand(e.rxExpectGear) {
+		waitGear = e.rxExpectGear
+	} else if !e.gearInBand(waitGear) {
+		waitGear = e.firstInBandGear()
+	}
+	waitNeed := phy.FrameSamples(waitGear)
+	var failed phy.DecodeResult
+	failNeed := 0
+	tried := false
+	for _, g := range e.rxCandidateGears() {
+		n := phy.FrameSamples(g)
+		if peak+n > len(aligned) {
 			continue
 		}
-		var got phy.DecodeResult
-		var n int
-		var ok bool
-		if d == 0 {
-			got, n, ok = e.decodeAnyGear(aligned[off:])
-		} else {
-			n = phy.FrameSamples(e.gear)
-			if off+n > len(aligned) {
-				continue
-			}
-			got = phy.DecodeDataFrame(aligned[off:off+n], e.gear, nil)
-			ok = true
-		}
-		if !ok {
-			if d == 0 {
-				return got, n, false
-			}
-			continue
-		}
-		if d == 0 {
-			dec, need, ready = got, off+n, true
-		}
-		if got.OK {
-			return got, off + n, true
-		}
-	}
-	if !ready {
-		if peak < 0 {
-			peak = 0
-		}
-		if peak > len(aligned) {
-			return phy.DecodeResult{}, 0, false
-		}
-		return e.decodeAnyGear(aligned[peak:])
-	}
-	// Coarse steps of 2 to 24 samples can land beside the OFDM start.
-	// A failed frame gets one sample-by-sample pass before the lock is abandoned.
-	// Only after the current-gear frame is present: shorter-gear probes run
-	// on every new length and must not pay this search.
-	if !dec.OK && peak >= 0 && len(aligned) >= peak+phy.FrameSamples(e.gear) {
-		n := phy.FrameSamples(e.gear)
-		for d := -32; d <= 32; d++ {
-			if d == 0 {
-				continue
-			}
+		for _, d := range timingDeltas() {
 			off := peak + d
 			if off < 0 || off+n > len(aligned) {
 				continue
 			}
-			got := phy.DecodeDataFrame(aligned[off:off+n], e.gear, nil)
+			got := phy.DecodeDataFrame(aligned[off:off+n], g, nil)
+			if d == 0 && (!tried || g == waitGear) {
+				failed, failNeed, tried = got, off+n, true
+			}
 			if got.OK {
+				e.gear = g
+				e.rxExpectGear = -1
 				return got, off + n, true
 			}
 		}
 	}
-	return dec, need, true
+	if peak+waitNeed > len(aligned) {
+		return failed, failNeed, false
+	}
+	if !tried {
+		return e.decodeAnyGear(aligned[peak:])
+	}
+	return failed, failNeed, true
 }
 
 func timingDeltas() []int {
@@ -1389,9 +1325,81 @@ func controlTimingDeltas() []int {
 	return out
 }
 
+func (e *Engine) gearInBand(g int) bool {
+	if g < 0 || g > proto.MaxGear {
+		return false
+	}
+	bw := e.rxLockBW
+	if bw != 500 && bw != 2300 {
+		if e.cfg.Bandwidth == 500 {
+			bw = 500
+		} else {
+			return true
+		}
+	}
+	if bw == 500 {
+		return g <= 2
+	}
+	return g >= 3
+}
+
+func (e *Engine) firstInBandGear() int {
+	for g := 0; g <= proto.MaxGear; g++ {
+		if e.gearInBand(g) {
+			return g
+		}
+	}
+	return 0
+}
+
+func (e *Engine) longestInBandFrame() int {
+	longest := 0
+	for g := 0; g <= proto.MaxGear; g++ {
+		if !e.gearInBand(g) {
+			continue
+		}
+		if n := phy.FrameSamples(g); n > longest {
+			longest = n
+		}
+	}
+	if longest == 0 {
+		return phy.FrameSamples(0)
+	}
+	return longest
+}
+
+func (e *Engine) rxCandidateGears() []int {
+	order := make([]int, 0, proto.MaxGear+1)
+	add := func(g int) {
+		if !e.gearInBand(g) {
+			return
+		}
+		for _, x := range order {
+			if x == g {
+				return
+			}
+		}
+		order = append(order, g)
+	}
+	if e.rxExpectGear >= 0 {
+		add(e.rxExpectGear)
+	}
+	add(e.gear)
+	for d := 1; d <= proto.MaxGear; d++ {
+		add(e.gear + d)
+		add(e.gear - d)
+	}
+	if len(order) == 0 {
+		for g := 0; g <= proto.MaxGear; g++ {
+			add(g)
+		}
+	}
+	return order
+}
+
 func (e *Engine) decodeAnyGear(aligned []float64) (phy.DecodeResult, int, bool) {
-	// Prefer the current gear, then scan the ladder so a peer that has
-	// already stepped down is still decoded.
+	// Prefer the expected upshift gear, then the current gear, then the
+	// rest of the locked chirp band so a peer that stepped is still decoded.
 	maxGear := proto.MaxGear
 	if e.cfg.Bandwidth == 500 {
 		maxGear = 2
@@ -1399,33 +1407,16 @@ func (e *Engine) decodeAnyGear(aligned []float64) (phy.DecodeResult, int, bool) 
 	if e.gear > maxGear {
 		e.gear = maxGear
 	}
-	order := make([]int, 0, maxGear+1)
-	curNeed := phy.FrameSamples(e.gear)
-	// Current gear first, once its own frame is present.
-	if len(aligned) >= curNeed {
-		order = append(order, e.gear)
-	}
-	// A peer that upshifted sends a shorter frame. Try those gears as soon
-	// as that shorter length is buffered. Waiting for the current long
-	// frame leaves a Gear 0 receiver idle until the transfer stalls.
-	for g := e.gear + 1; g <= maxGear; g++ {
-		if len(aligned) >= phy.FrameSamples(g) {
-			order = append(order, g)
-		}
-	}
-	// Longer gears only after the current-gear frame is present, and only
-	// once that longer frame itself has arrived.
-	if len(aligned) >= curNeed {
-		for g := e.gear - 1; g >= 0; g-- {
-			if len(aligned) >= phy.FrameSamples(g) {
-				order = append(order, g)
-			}
-		}
+	waitGear := e.gear
+	if e.rxExpectGear >= 0 && e.gearInBand(e.rxExpectGear) {
+		waitGear = e.rxExpectGear
+	} else if !e.gearInBand(waitGear) {
+		waitGear = e.firstInBandGear()
 	}
 	tried := false
 	var failed phy.DecodeResult
 	failNeed := 0
-	for _, g := range order {
+	for _, g := range e.rxCandidateGears() {
 		need := phy.FrameSamples(g)
 		if len(aligned) < need {
 			continue
@@ -1437,11 +1428,15 @@ func (e *Engine) decodeAnyGear(aligned []float64) (phy.DecodeResult, int, bool) 
 				g = maxGear
 			}
 			e.gear = g
+			e.rxExpectGear = -1
 			return dec, need, true
 		}
-		if g == e.gear || failNeed == 0 {
+		if g == waitGear || failNeed == 0 {
 			failed, failNeed = dec, need
 		}
+	}
+	if len(aligned) < phy.FrameSamples(waitGear) {
+		return phy.DecodeResult{}, 0, false
 	}
 	if !tried {
 		return phy.DecodeResult{}, 0, false
@@ -1606,9 +1601,7 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 				e.harq.Reset()
 				e.ackRun++
 				e.noteBurstResult(true)
-				if e.gearHold > 0 {
-					e.gearHold--
-				} else if int(cf.Gear) > e.gear {
+				if int(cf.Gear) > e.gear {
 					e.gear = e.smoothUp(int(cf.Gear))
 				} else if int(cf.Gear) < e.gear && cf.Gear <= proto.MaxGear {
 					e.gear = int(cf.Gear)
@@ -1639,6 +1632,14 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 	case proto.FrameOVER:
 		if e.state != StateConnected || cf.Session != e.session {
 			return
+		}
+		if cf.Gear <= proto.MaxGear {
+			g := int(cf.Gear)
+			if e.cfg.Bandwidth == 500 && g > 2 {
+				g = 2
+			}
+			e.gear = g
+			e.txGear = g
 		}
 		if e.role == roleIRS {
 			e.role = roleISS
@@ -1737,64 +1738,27 @@ func (e *Engine) recommendGear() int {
 // retry a decode. A receiver on gear 0 must still notice a shorter OFDM
 // frame from a peer that has not stepped down yet.
 func (e *Engine) decodeLengthReady(ctrlNeed int) bool {
-	if e.rxSlowWait {
-		// Hold the failed short-gear attempt until the next longer frame
-		// arrives or the tail goes quiet. Re-decoding every 20 ms stalls RX.
-		if e.dataBurstEnded(e.rxPCM, e.rxLockOff, phy.FrameSamples(e.gear)) {
-			e.rxSlowWait = false
-			return true
-		}
-		have := len(e.rxPCM) - e.rxLockOff
-		maxGear := proto.MaxGear
-		if e.cfg.Bandwidth == 500 {
-			maxGear = 2
-		}
-		cur := phy.FrameSamples(e.gear)
-		next := 0
-		for g := 0; g <= maxGear; g++ {
-			n := phy.FrameSamples(g)
-			if n > cur && (next == 0 || n < next) {
-				next = n
-			}
-		}
-		if next > 0 && have >= next {
-			e.rxSlowWait = false
-			return true
-		}
-		return false
-	}
 	// Retry as soon as the current-gear frame is present. Waiting for a
 	// Gear 0 length after the control window stalled live data RX.
-	cur := e.rxLockOff + phy.FrameSamples(e.gear)
+	curGear := e.gear
+	if e.rxExpectGear >= 0 && e.gearInBand(e.rxExpectGear) {
+		curGear = e.rxExpectGear
+	} else if !e.gearInBand(curGear) {
+		curGear = e.firstInBandGear()
+	}
+	cur := e.rxLockOff + phy.FrameSamples(curGear)
 	if len(e.rxPCM) >= cur && len(e.rxPCM)-e.rxTriedLen >= proto.SampleRate/50 {
 		return true
 	}
 	if len(e.rxPCM) >= ctrlNeed && e.rxTriedLen < ctrlNeed {
 		return true
 	}
-	maxGear := proto.MaxGear
-	if e.cfg.Bandwidth == 500 {
-		maxGear = 2
-	}
-	for g := 0; g <= maxGear; g++ {
+	for g := 0; g <= proto.MaxGear; g++ {
+		if !e.gearInBand(g) {
+			continue
+		}
 		need := e.rxLockOff + phy.FrameSamples(g)
 		if e.rxTriedLen < need && len(e.rxPCM) >= need {
-			return true
-		}
-	}
-	// A shorter frame may already have ended while the current long gear is
-	// still incomplete. Keep watching the tail until 80 ms are present so a
-	// finished burst can NAK without waiting for the Gear 0 length.
-	if len(e.rxPCM) < cur {
-		end := 0
-		for g := e.gear + 1; g <= maxGear; g++ {
-			n := e.rxLockOff + phy.FrameSamples(g)
-			if len(e.rxPCM) >= n && n > end {
-				end = n
-			}
-		}
-		quietNeed := proto.SampleRate * 80 / 1000
-		if end > 0 && e.rxTriedLen < end+quietNeed && len(e.rxPCM) >= end+quietNeed {
 			return true
 		}
 	}
@@ -1803,11 +1767,10 @@ func (e *Engine) decodeLengthReady(ctrlNeed int) bool {
 
 func (e *Engine) minDecodeSamples() int {
 	need := e.ctrlNeed()
-	maxGear := proto.MaxGear
-	if e.cfg.Bandwidth == 500 {
-		maxGear = 2
-	}
-	for g := 0; g <= maxGear; g++ {
+	for g := 0; g <= proto.MaxGear; g++ {
+		if !e.gearInBand(g) {
+			continue
+		}
 		if n := phy.FrameSamples(g); n < need {
 			need = n
 		}
@@ -1854,158 +1817,18 @@ func (e *Engine) expectingControl() bool {
 	return e.state != StateConnected || e.awaitAck
 }
 
-// shorterBurstEnded reports whether every shorter candidate already failed
-// and the audio after that shorter frame is too weak to be the rest of a
-// longer gear. Gear 0 continuing past a Gear 1 length stays near the frame
-// level; room noise after a finished Gear 1 frame does not.
-func (e *Engine) shorterBurstEnded(aligned []float64, peak int) bool {
-	if peak < 0 || peak >= len(aligned) {
-		return false
-	}
-	maxGear := proto.MaxGear
-	if e.cfg.Bandwidth == 500 {
-		maxGear = 2
-	}
-	// The sender climbs at most one gear per ACK. A still-shorter probe
-	// failing does not mean that next frame has finished.
-	next := e.gear + 1
-	if next > maxGear {
-		return false
-	}
-	end := peak + phy.FrameSamples(next)
-	if end > len(aligned) {
-		return false
-	}
-	quietNeed := proto.SampleRate * 80 / 1000
-	if len(aligned) < end+quietNeed {
-		return false
-	}
-	tail := aligned[end : end+quietNeed]
-	// Gear 0 is 16-FSK. HF fading can drop a continuing Gear 0 body to the
-	// same energy as room noise after a finished short frame, so energy
-	// alone cannot tell those apart. A dominant FSK tone means the slower
-	// frame is still on the air.
-	if e.gear == 0 && phy.FrameSamples(0) > len(aligned)-peak {
-		return !gear0TonePresent(tail)
-	}
-	frame := aligned[peak:end]
-	fp := meanSquare(frame)
-	tp := meanSquare(tail)
-	if fp <= 0 {
-		return true
-	}
-	return tp < fp*0.45
-}
-
-// gear0TonePresent reports whether an 80 ms slice is still 16-FSK rather
-// than noise. Symbol boundaries are unknown, so the window slides.
-func gear0TonePresent(tail []float64) bool {
-	win := proto.Gear0SymSamp
-	if len(tail) < win {
-		return false
-	}
-	best := 0.0
-	for off := 0; off+win <= len(tail); off += win / 4 {
-		score := fskToneScore(tail[off : off+win])
-		if score > best {
-			best = score
-		}
-	}
-	// Continuing Gear 0 scored above 0.8. A finished OFDM tail scored near 0.3.
-	return best >= 0.50
-}
-
-func fskToneScore(x []float64) float64 {
-	var sum, peak float64
-	for tone := 0; tone < proto.Gear0FSKTones; tone++ {
-		freq := proto.ChirpHzLo500 + (float64(tone)+0.5)*500.0/float64(proto.Gear0FSKTones)
-		p := tonePower(x, freq)
-		sum += p
-		if p > peak {
-			peak = p
-		}
-	}
-	if sum <= 0 {
-		return 0
-	}
-	return peak / sum
-}
-
-func tonePower(x []float64, freq float64) float64 {
-	w := 2 * math.Pi * freq / float64(proto.SampleRate)
-	coeff := 2 * math.Cos(w)
-	var s1, s2 float64
-	for _, v := range x {
-		s0 := v + coeff*s1 - s2
-		s2 = s1
-		s1 = s0
-	}
-	return s1*s1 + s2*s2 - coeff*s1*s2
-}
-
 // dataBurstEnded reports whether a failed data frame can be closed now.
 // After the data body, 80 ms near the noise floor means the burst ended.
 // A following chirp means the next frame has started. If the tail energy
 // stays high, the capture may still be a longer control frame, so wait
 // until that window arrives or 150 ms pass with no control decode.
-// longerGearStillArriving reports whether the capture is still shorter than
-// some slower gear, so a failed short-gear decode may be only the front of
-// a frame that has not finished arriving.
-func (e *Engine) longerGearStillArriving(aligned []float64, peak int) bool {
-	if peak < 0 || peak >= len(aligned) {
-		return false
-	}
-	have := len(aligned) - peak
-	maxGear := proto.MaxGear
-	if e.cfg.Bandwidth == 500 {
-		maxGear = 2
-	}
-	for g := 0; g <= maxGear; g++ {
-		if phy.FrameSamples(g) > have {
-			return true
-		}
-	}
-	return false
-}
-
-// slowGearStillArriving reports whether a failed decode may still be the
-// front of a longer, slower-gear frame that has not fully arrived.
-func (e *Engine) slowGearStillArriving(aligned []float64, peak, need int) bool {
-	if peak < 0 || peak >= len(aligned) {
-		return false
-	}
-	have := len(aligned) - peak
-	if need <= 0 {
-		need = phy.FrameSamples(e.gear)
-	}
-	if e.dataBurstEnded(aligned, peak, need) {
-		return false
-	}
-	// Only a gear whose frame is longer than the samples already collected
-	// can still be arriving. Once that longer frame is present, or the tail
-	// goes quiet, the failed decode proceeds to HARQ/NAK.
-	maxGear := proto.MaxGear
-	if e.cfg.Bandwidth == 500 {
-		maxGear = 2
-	}
-	cur := phy.FrameSamples(e.gear)
-	if need > cur {
-		cur = need
-	}
-	// Wait only for the next longer frame, not all the way out to Gear 0.
-	next := 0
-	for g := 0; g <= maxGear; g++ {
-		n := phy.FrameSamples(g)
-		if n > cur && n > have && (next == 0 || n < next) {
-			next = n
-		}
-	}
-	return next > 0
-}
-
 func (e *Engine) dataBurstEnded(aligned []float64, peak, need int) bool {
 	if need <= 0 {
-		need = phy.FrameSamples(e.gear)
+		if e.gearInBand(e.gear) {
+			need = phy.FrameSamples(e.gear)
+		} else {
+			need = e.longestInBandFrame()
+		}
 	}
 	end := peak + need
 	if end > len(aligned) {
@@ -2032,10 +1855,7 @@ func (e *Engine) dataBurstEnded(aligned []float64, peak, need int) bool {
 			return true
 		}
 	}
-	longest := phy.FrameSamples(0)
-	if e.cfg.Bandwidth == 500 && phy.FrameSamples(2) > longest {
-		longest = phy.FrameSamples(2)
-	}
+	longest := e.longestInBandFrame()
 	if len(tail) >= deadline && len(aligned) >= peak+longest {
 		return true
 	}
