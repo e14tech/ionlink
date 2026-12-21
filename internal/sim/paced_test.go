@@ -2,9 +2,12 @@ package sim
 
 import (
 	"bytes"
+	"fmt"
+	"os"
 	"sort"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/e14tech/ionlink/internal/dsp"
 	"github.com/e14tech/ionlink/internal/proto"
@@ -65,6 +68,8 @@ func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed fl
 	ok := 0
 	first := 0
 	collisions := 0
+	done := 0
+	started := time.Now()
 	var times []int
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -95,6 +100,16 @@ func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed fl
 				}
 				if s.Stats.Collisions != 0 {
 					collisions += s.Stats.Collisions
+				}
+				done++
+				if profile == WeakGoodHF {
+					fmt.Printf("CONNECT progress profile=%s %d/%d pass=%v tries=%d elapsed=%s\n",
+						profile, done, n, success, s.Stats.ConnectTries, time.Since(started).Round(time.Second))
+					_ = os.Stdout.Sync()
+				} else if done%10 == 0 || done == n {
+					fmt.Printf("CONNECT progress profile=%s done=%d/%d ok=%d elapsed=%s\n",
+						profile, done, n, ok, time.Since(started).Round(time.Second))
+					_ = os.Stdout.Sync()
 				}
 				mu.Unlock()
 			}

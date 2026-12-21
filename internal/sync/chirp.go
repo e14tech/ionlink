@@ -134,6 +134,17 @@ func cfarNorm(p []float64) []float64 {
 		return out
 	}
 	n0 := dsp.Median(p) / math.Ln2
+	// A buffer that is mostly silence has a near-zero median. Dividing by
+	// that floor turns sidelobes into huge false chirp scores.
+	maxP := 0.0
+	for _, v := range p {
+		if v > maxP {
+			maxP = v
+		}
+	}
+	if floor := maxP * 1e-3; n0 < floor {
+		n0 = floor
+	}
 	if n0 < 1e-18 {
 		n0 = 1e-18
 	}
@@ -194,7 +205,8 @@ func scoreBuffer(samples []float64, bw, maxLag int) (best4, best2 chirpScore, sU
 	best2.s2 = -1
 	best4.bw, best2.bw = bw, bw
 	last2 := len(sUp) - 1
-	stride := 4
+	// Full sample resolution so the reported peak is the true maximum.
+	stride := 1
 	for i := 0; i <= last2; i += stride {
 		for d := -maxLag; d <= maxLag; d++ {
 			j := i + half + d
@@ -297,7 +309,7 @@ func resultFromScore(samples []float64, sc chirpScore, control bool, minPeak flo
 	if control {
 		peak = sc.s4
 		found = sc.s4 >= threshS4(minPeak)
-		dbl = found && sc.s2copy2 >= cfarS2copy2
+		dbl = found && sc.s2copy2 >= threshS2(0) && sc.s2copy2 >= 0.70*sc.s2
 	}
 	if start < 0 {
 		start = 0
@@ -309,7 +321,7 @@ func resultFromScore(samples []float64, sc chirpScore, control bool, minPeak flo
 		SNRDb:  snr,
 		Peak:   peak,
 		Found:  found,
-		Double: dbl || control && found,
+		Double: dbl,
 		BW:     sc.bw,
 	}
 }
@@ -324,7 +336,8 @@ func Detect(samples []float64, minPeak float64) Result {
 	}
 	// A chirp at sample 0 with large CFO can push the up-peak off the
 	// front of the buffer. Retry after trial derotations.
-	if !best.Found || (best.Offset < proto.ChirpHalfSamp && math.Abs(best.CFOHz) > 40) {
+	nearMiss := !best.Found && best.Peak >= 0.5*threshS2(minPeak)
+	if nearMiss || (best.Found && best.Offset < proto.ChirpHalfSamp && math.Abs(best.CFOHz) > 40) {
 		for _, trial := range []float64{-200, -150, -100, -50, 50, 100, 150, 200} {
 			corr := ApplyCFOCorrection(samples, trial)
 			r := detectOnce(corr, minPeak)
@@ -352,7 +365,10 @@ func detectOnce(samples []float64, minPeak float64) Result {
 		// Always use the wide lag window so ±200 Hz CFO still lands on the
 		// true up/down pair. A narrow-only lock can exceed S2 on a sidelobe.
 		r := detectBW(samples, minPeak, bw, lagWide)
-		if r.Found && (!best.Found || r.Peak > best.Peak) {
+		switch {
+		case r.Found && (!best.Found || r.Peak > best.Peak):
+			best = r
+		case !best.Found && !r.Found && r.Peak > best.Peak:
 			best = r
 		}
 		if best.Found && best.Peak >= 80 && best.BW == 2300 {
@@ -371,7 +387,7 @@ func preferEarlierLock(samples []float64, best Result, minPeak float64) Result {
 		return best
 	}
 	r := detectBW(prefix, minPeak, best.BW, lagWide)
-	if r.Found && r.Offset < best.Offset {
+	if r.Found && r.Offset < best.Offset && r.Peak >= best.Peak {
 		return r
 	}
 	return best
@@ -379,7 +395,10 @@ func preferEarlierLock(samples []float64, best Result, minPeak float64) Result {
 
 func detectBW(samples []float64, minPeak float64, bw, maxLag int) Result {
 	best4, best2, sUp, sDn := scoreBuffer(samples, bw, maxLag)
-	if best4.s4 >= threshS4(minPeak) && best4.s2copy2 >= threshS2(minPeak) && best4.s2copy2 >= 0.45*best4.s2 {
+
+	// A false S4 peak inside Gear L FSK must not override a much stronger
+	// single-chirp lock at the true data preamble.
+	if best4.s4 >= threshS4(minPeak) && best4.s2copy2 >= threshS2(minPeak) && best4.s2copy2 >= 0.70*best4.s2 && best4.s2 >= 0.60*best2.s2 {
 		best4 = earliestS4(sUp, sDn, best4, maxLag, threshS4(minPeak))
 		// S4 detection can bias the shared lag; recover timing/CFO from the
 		// stronger 2-half lock of copy #1 or copy #2.
@@ -390,20 +409,32 @@ func detectBW(samples []float64, minPeak float64, bw, maxLag int) Result {
 		best2 = earliestS2(sUp, sDn, best2, maxLag, threshS2(minPeak))
 		r := resultFromScore(samples, best2, false, minPeak)
 		// A data-length lock 160 ms into a control preamble is copy #2.
-		if best2.i >= proto.ChirpSamples {
-			prev4, _, _, _ := scoreAtCopy(samples, bw, maxLag, best2.i-proto.ChirpSamples)
-			if prev4.s2 >= threshS2(minPeak) && prev4.s2+best2.s2 >= threshS4(minPeak) {
-				r.Copy = 1
-				r.Double = true
-				r.Offset = best2.i - proto.ChirpSamples + best2.d/2
-				if r.Offset < 0 {
-					r.Offset = 0
-				}
-				r.Peak = prev4.s2 + best2.s2
-				r.Found = true
+		// Copy #2 of a control preamble sits one chirp after copy #1.
+		// A short leftover prefix must not be treated as that first copy.
+		if best2.i >= proto.ChirpSamples-80 {
+			prevI := best2.i - proto.ChirpSamples
+			scoreI := prevI
+			if scoreI < 0 {
+				scoreI = 0
 			}
-		} else if best2.i+proto.CtrlChirpSamples <= len(samples) {
+			if prevI >= -80 {
+				prev4, _, _, _ := scoreAtCopy(samples, bw, maxLag, scoreI)
+				if prev4.s2 >= threshS2(minPeak) && prev4.s2+best2.s2 >= threshS4(minPeak) {
+					r.Copy = 1
+					r.Double = true
+					r.Offset = scoreI + prev4.d/2
+					if r.Offset < 0 {
+						r.Offset = 0
+					}
+					r.Peak = prev4.s2 + best2.s2
+					r.Found = true
+				}
+			}
+		}
+		if !r.Double && best2.i+proto.CtrlChirpSamples <= len(samples) {
 			next, _, _, _ := scoreAtCopy(samples, bw, maxLag, best2.i+proto.ChirpSamples)
+			// A second copy must look like another chirp, not Gear L FSK or
+			// OFDM that happens to correlate with the LFM template.
 			if next.s2 >= threshS2(minPeak) && next.s2 >= 0.45*best2.s2 && best2.s2+next.s2 >= threshS4(minPeak) {
 				r.Double = true
 				r.Peak = best2.s2 + next.s2
@@ -461,12 +492,39 @@ func earliestS2(sUp, sDn []float64, best chirpScore, maxLag int, thresh float64)
 		return best
 	}
 	half := proto.ChirpHalfSamp
-	need := 0.85 * best.s2
+	// best is already the strongest S2 peak. A far earlier peak may
+	// replace it only when it is nearly as strong, so a weak precursor
+	// cannot steal the lock. A nearby earlier ray may replace it inside
+	// 2 ms when it is at least 70% of the peak.
+	far := 0.95 * best.s2
+	if far < thresh {
+		far = thresh
+	}
+	for i := 0; i < best.i; i++ {
+		localD, localS := 0, -1.0
+		for d := -maxLag; d <= maxLag; d++ {
+			j := i + half + d
+			if j < 0 || j >= len(sDn) {
+				continue
+			}
+			s2 := sUp[i] + sDn[j]
+			if s2 > localS {
+				localS, localD = s2, d
+			}
+		}
+		if localS >= far {
+			return chirpScore{i: i, d: localD, s2: localS, bw: best.bw}
+		}
+	}
+	need := 0.70 * best.s2
 	if need < thresh {
 		need = thresh
 	}
-	limit := best.i
-	for i := 0; i < limit; i++ {
+	start := best.i - 24
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < best.i; i++ {
 		localD, localS := 0, -1.0
 		for d := -maxLag; d <= maxLag; d++ {
 			j := i + half + d
@@ -490,11 +548,43 @@ func earliestS4(sUp, sDn []float64, best chirpScore, maxLag int, thresh float64)
 		return best
 	}
 	half := proto.ChirpHalfSamp
-	need := 0.85 * best.s4
+	// best is already the strongest S4 peak. A far earlier peak may
+	// replace it only when it is nearly as strong, so a weak precursor
+	// cannot steal the lock. A nearby earlier ray may replace it inside
+	// 2 ms when it is at least 70% of the peak.
+	far := 0.95 * best.s4
+	if far < thresh {
+		far = thresh
+	}
+	for i := 0; i < best.i; i++ {
+		local := chirpScore{i: i, s4: -1, bw: best.bw}
+		for d := -maxLag; d <= maxLag; d++ {
+			j := i + half + d
+			i2 := i + 2*half
+			j2 := i2 + half + d
+			if j < 0 || j >= len(sDn) || i2 >= len(sUp) || j2 < 0 || j2 >= len(sDn) {
+				continue
+			}
+			s2 := sUp[i] + sDn[j]
+			s2b := sUp[i2] + sDn[j2]
+			s4 := s2 + s2b
+			if s4 > local.s4 {
+				local = chirpScore{i: i, d: d, s2: s2, s4: s4, s2copy2: s2b, bw: best.bw}
+			}
+		}
+		if local.s4 >= far {
+			return local
+		}
+	}
+	need := 0.70 * best.s4
 	if need < thresh {
 		need = thresh
 	}
-	for i := 0; i < best.i; i++ {
+	start := best.i - 24
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < best.i; i++ {
 		local := chirpScore{i: i, s4: -1, bw: best.bw}
 		for d := -maxLag; d <= maxLag; d++ {
 			j := i + half + d
@@ -586,8 +676,18 @@ func analyticMetric(seg, tmpl []complex128, cfo float64) float64 {
 	}
 	var acc complex128
 	w := -2 * math.Pi * cfo / float64(proto.SampleRate)
+	step := dsp.Expj(w)
+	ph := complex(1, 0)
 	for i := 0; i < n; i++ {
-		acc += seg[i] * dsp.Expj(w*float64(i)) * dsp.Conj(tmpl[i])
+		acc += seg[i] * ph * dsp.Conj(tmpl[i])
+		ph *= step
+		if i&31 == 31 {
+			// Keep the rotating phasor on the unit circle.
+			mag := math.Hypot(real(ph), imag(ph))
+			if mag > 0 {
+				ph /= complex(mag, 0)
+			}
+		}
 	}
 	return dsp.Mag2(acc)
 }

@@ -233,7 +233,9 @@ Goertzel demodulation is carrier-phase invariant.
 
 Gear L uses 16-FSK (`M = 16`, 31.25 Hz spacing). Symbols are 384 samples
 (32 ms), so `Δf = 1/T = 31.25 Hz` and the tones are strictly orthogonal.
-The 576-bit mother codeword occupies 144 symbols.
+The 576-bit mother codeword occupies 144 symbols. The FSK body is scaled to
+the same RMS as the chirp and OFDM gears (`0.20`); each tone is a sine of
+peak `0.20 * sqrt(2)`.
 
 Control frames use coherent pilot-aided OFDM-BPSK on the existing
 12 kHz / 256-pt / 64-sample CP numerology. See section 7.
@@ -266,7 +268,10 @@ sample(n) = A * sin(phase(n))
 The two halves are concatenated and the 1,920-sample preamble is scaled to
 the burst RMS. The detector soft-clips QRN (`±3.5 × 1.4826 × median(|x|)`),
 CFAR-normalises `|corr|^2` by `median / ln(2)`, and combines chirp halves
-before thresholding. Data frames require `S2 ≥ 15`. Control frames combine
+before thresholding. The start lock is the strongest correlation peak.
+An earlier peak replaces it only when the earlier peak is at least 95% of
+that maximum, or when it lies within 24 samples (2 ms) and is at least 70%
+of the maximum. Data frames require `S2 ≥ 15`. Control frames combine
 four half-chirps and require `S4 ≥ 22`. Coarse CFO is
 `d × B / (2 × N_half)` and is refined over `±2.5 Hz` in `0.15 Hz` steps.
 

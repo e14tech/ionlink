@@ -45,7 +45,9 @@ func padFSKBits(bits []byte, bps int) []byte {
 
 // ModulateFSK generates constant-envelope M-FSK samples. tones must be 4, 8, or 16.
 // bits are packed MSB-first into Gray-coded symbols; a short tail is zero-padded.
-func ModulateFSK(bits []byte, tones, symSamp int, amp float64) []float64 {
+// rms is the target RMS, matching the chirp and OFDM gears. A sine of RMS rms
+// has peak rms*sqrt(2).
+func ModulateFSK(bits []byte, tones, symSamp int, rms float64) []float64 {
 	bps := bitsPerTone(tones)
 	if bps == 0 || symSamp <= 0 {
 		return nil
@@ -55,6 +57,7 @@ func ModulateFSK(bits []byte, tones, symSamp int, amp float64) []float64 {
 	out := make([]float64, nsym*symSamp)
 	phase := 0.0
 	mask := (1 << bps) - 1
+	peak := rms * math.Sqrt2
 	for s := 0; s < nsym; s++ {
 		v := 0
 		for b := 0; b < bps; b++ {
@@ -64,7 +67,7 @@ func ModulateFSK(bits []byte, tones, symSamp int, amp float64) []float64 {
 		f := fskFreq(tone, tones)
 		w := 2 * math.Pi * f / float64(proto.SampleRate)
 		for n := 0; n < symSamp; n++ {
-			out[s*symSamp+n] = amp * math.Sin(phase)
+			out[s*symSamp+n] = peak * math.Sin(phase)
 			phase += w
 		}
 	}
@@ -117,8 +120,11 @@ func DemodFSK(samples []float64, tones, symSamp int) []float64 {
 		copy(energy, frameE[s])
 		for t := 0; t < tones; t++ {
 			m := energy[t] / n0
-			if m > 20 {
-				m = 20
+			// Cap impulse metrics. The ceiling is 40 so a full-RMS Gear L
+			// body (peak 0.20*sqrt(2)) keeps the runner-up tone below the
+			// clip; 20 tied that runner-up with the winner after WAV rounding.
+			if m > 40 {
+				m = 40
 			}
 			metric[t] = m
 		}

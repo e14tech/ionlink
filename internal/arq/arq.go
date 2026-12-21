@@ -126,6 +126,11 @@ type Engine struct {
 	rxBulk       bool // true when the last PushRX carried a whole-frame buffer
 	rxCtrlFail   int
 	rxTriedLen   int
+	rxScanLen    int
+	rxPreambleOK bool
+	rxPendOff    int
+	rxPendLen    int
+	rxCtrlRetry  bool
 
 	role          role
 	busy          *dsp.BusyDetector
@@ -290,6 +295,26 @@ func (e *Engine) Disconnect() {
 	e.queueControl(phy.ControlFrame{Type: proto.FrameDISC, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear), Extra: proto.ProtoVersion})
 }
 
+// dropSilentSession ends a transfer whose peer stopped answering.
+func (e *Engine) dropSilentSession() {
+	e.state = StateDisc
+	e.role = roleNone
+	e.pending = nil
+	e.pendingAir = nil
+	e.pendingComp = false
+	e.burst = nil
+	e.txPCM = nil
+	e.awaitAck = false
+	e.ackWait = 0
+	e.ptt = false
+	e.replyTX = false
+	e.awaitOver = false
+	e.overSent = false
+	e.waitSince = time.Time{}
+	e.setRXLock(false)
+	e.emit("DISCONNECTED")
+}
+
 // Abort drops the session immediately.
 func (e *Engine) Abort() {
 	e.mu.Lock()
@@ -445,6 +470,8 @@ func (e *Engine) setRXLock(on bool) {
 		e.rxLockSince = time.Time{}
 		e.rxLockDouble = false
 		e.rxLockEnergy = 0
+		e.rxPreambleOK = false
+		e.rxCtrlRetry = false
 	}
 	e.rxLock = on
 }
@@ -496,6 +523,10 @@ func (e *Engine) PullTX() []float64 {
 				// ACK/NAK was lost: retransmit the pending frame.
 				e.awaitAck = false
 				e.ackWait = 0
+				e.retries++
+				if e.retries > e.cfg.MaxRetry {
+					e.dropSilentSession()
+				}
 			}
 		}
 		if e.awaitOver && e.role == roleISS {
@@ -698,12 +729,17 @@ func (e *Engine) consumeRX() {
 			// preamble arrives, or DISC never decodes.
 			weakEnergy := e.rxLockEnergy > 0 && e.rxLockEnergy < 0.002
 			if weakEnergy {
-				r := syncx.Detect(e.rxPCM, 0.18)
-				if r.Found && chirpEnergy(e.rxPCM, r.Offset) > e.rxLockEnergy*4 && r.Offset > e.rxLockOff+proto.ChirpHalfSamp {
-					e.setRXLock(false)
-					e.rxTriedLen = 0
-					e.rxWaitLen = 0
-					continue
+				// Recheck a weak lock only after more audio arrives. Detect on
+				// every 30 ms chunk makes a paced transfer miss its window.
+				if e.rxScanLen == 0 || len(e.rxPCM) >= e.rxScanLen+proto.ChirpHalfSamp {
+					e.rxScanLen = len(e.rxPCM)
+					r := syncx.Detect(e.rxPCM, 0.18)
+					if r.Found && chirpEnergy(e.rxPCM, r.Offset) > e.rxLockEnergy*4 && r.Offset > e.rxLockOff+proto.ChirpHalfSamp {
+						e.setRXLock(false)
+						e.rxTriedLen = 0
+						e.rxWaitLen = 0
+						continue
+					}
 				}
 			} else if e.rxLockPeak > 0 && e.rxLockPeak < 40 {
 				if r := syncx.DetectCandidates(e.rxPCM, 0.18, 3); len(r) > 0 && r[0].Found && r[0].Peak >= 20 && r[0].Peak > e.rxLockPeak+4 {
@@ -719,10 +755,10 @@ func (e *Engine) consumeRX() {
 			}
 			if !e.rxBulk {
 				ctrlNeed := e.rxLockOff + e.ctrlNeed()
-				// Unconnected stations and a sender awaiting ACK/NAK must
-				// collect the full 1.58 s control frame. Connected data RX
-				// must not sit on a failed OFDM frame until that window fills.
-				if e.expectingControl() {
+				// Double-chirp locks are control frames. Collect the full
+				// body before the wide timing search so a 30 ms chunk does
+				// not pay a ±30 ms OFDM sweep on every PushRX.
+				if e.rxLockDouble || e.expectingControl() {
 					if len(e.rxPCM) < ctrlNeed && len(e.rxPCM) <= maxRXKeep() {
 						return
 					}
@@ -743,6 +779,12 @@ func (e *Engine) consumeRX() {
 			}
 			peak = e.rxLockOff
 		} else {
+			// Live audio arrives in ~30 ms chunks. Re-running the wide
+			// CFAR search on every chunk dominates CPU and stalls DISC.
+			if !e.rxBulk && e.rxScanLen > 0 && len(e.rxPCM) < e.rxScanLen+proto.SampleRate/40 {
+				return
+			}
+			e.rxScanLen = len(e.rxPCM)
 			cands := syncx.DetectCandidates(e.rxPCM, 0.18, 4)
 			var r syncx.Result
 			for _, c := range cands {
@@ -755,16 +797,38 @@ func (e *Engine) consumeRX() {
 				r = cands[0]
 			}
 			if e.rxBulk {
-				if d := syncx.Detect(e.rxPCM, 0.18); d.Found && (!r.Found || d.Peak >= r.Peak) {
+				// Prefer the earliest lock so a later, louder codeword does
+				// not hide the first frame of a multi-second burst.
+				if d := syncx.Detect(e.rxPCM, 0.18); d.Found && (!r.Found || d.Offset <= r.Offset+proto.ChirpHalfSamp) {
 					r = d
 				}
 			}
 			if !r.Found {
+				e.rxPendLen = 0
 				// Keep a tail so a chirp split across calls can still be found.
 				if len(e.rxPCM) > proto.SampleRate {
 					e.rxPCM = e.rxPCM[len(e.rxPCM)-proto.CtrlChirpSamples*2:]
 				}
 				return
+			}
+			// Confirm the candidate after more audio arrives. A partial chirp
+			// can lock onto leftover echo; the real preamble wins once it is
+			// fully present.
+			if !e.rxBulk {
+				if e.rxPendLen == 0 || absInt(r.Offset-e.rxPendOff) > 32 {
+					e.rxPendOff = r.Offset
+					e.rxPendLen = len(e.rxPCM)
+					return
+				}
+				if len(e.rxPCM) < e.rxPendLen+proto.ChirpHalfSamp {
+					return
+				}
+			}
+			e.rxPendLen = 0
+			if en := chirpEnergy(e.rxPCM, r.Offset); en > 0 {
+				if maxE := maxChirpEnergy(e.rxPCM); maxE > 0 && en < 0.35*maxE {
+					return
+				}
 			}
 			if len(e.rxPCM) > maxRXKeep() {
 				keep := maxRXKeep() - proto.SampleRate/2
@@ -807,6 +871,26 @@ func (e *Engine) consumeRX() {
 			e.rxLockEnergy = chirpEnergy(e.rxPCM, r.Offset)
 			e.rxWaitLen = 0
 			e.rxTriedLen = 0
+			e.rxScanLen = 0
+			e.rxPreambleOK = false
+		}
+
+		if e.rxLock && !e.rxBulk && !e.rxPreambleOK && len(e.rxPCM) >= e.rxLockOff+proto.CtrlChirpSamples {
+			// Refresh timing/CFO once more preamble has arrived. A lock taken
+			// on a partial chirp can sit on leftover audio ahead of the frame.
+			if r := syncx.Detect(e.rxPCM, 0.18); r.Found {
+				e.rxLockOff = r.Offset
+				e.rxLockCFO = r.CFOHz
+				e.rxLockPeak = r.Peak
+				e.rxLockDouble = r.Double
+				e.rxLockEnergy = chirpEnergy(e.rxPCM, r.Offset)
+				e.rxTriedLen = 0
+			}
+			// One refresh is enough once the 320 ms control preamble span is
+			// present. Re-running Detect on every later 30 ms chunk stalls
+			// data transfer.
+			e.rxPreambleOK = true
+			continue
 		}
 
 		ctrlReady := controlWindowReady(aligned, peak, e.ctrlNeed())
@@ -817,12 +901,44 @@ func (e *Engine) consumeRX() {
 		if ctrlReady {
 			// Data bursts that are much longer than one control frame should
 			// not pay a ±20 ms control timing search on every failed header.
-			if cf, _, ok := e.decodeControlSearch(aligned, peak, ctrlSized); ok {
+			// A wide search runs once per lock. Later chunks only retry the
+			// locked offset so a bad-HF CONNECT does not resweep every 30 ms.
+			wide := ctrlSized && !e.rxCtrlRetry
+			if cf, used, ok := e.decodeControlSearch(aligned, peak, wide); ok {
 				e.handleControl(cf)
 				e.setRXLock(false)
 				e.rxCtrlFail = 0
-				e.rxPCM = nil
+				e.dropRXPrefix(used)
 				continue
+			}
+			if wide {
+				e.rxCtrlRetry = true
+			}
+			// A streaming lock can freeze CFO from a partial chirp. Redetect
+			// once per lock after the full control body is present.
+			if !e.rxCtrlRetry && (e.rxLockDouble || e.expectingControl()) {
+				e.rxCtrlRetry = true
+				if r := syncx.Detect(e.rxPCM, 0.18); r.Found {
+					aligned2 := e.rxPCM
+					if absf(r.CFOHz) > 0.5 {
+						aligned2 = syncx.ApplyCFOCorrection(e.rxPCM, r.CFOHz)
+					}
+					if cf, used, ok := e.decodeControlSearch(aligned2, r.Offset, true); ok {
+						e.handleControl(cf)
+						e.setRXLock(false)
+						e.rxCtrlFail = 0
+						e.dropRXPrefix(used)
+						continue
+					}
+					if absInt(r.Offset-peak) > proto.ChirpHalfSamp {
+						// The frozen lock was leftover audio. Keep the buffer and
+						// take the later preamble on the next pass.
+						e.setRXLock(false)
+						e.rxTriedLen = 0
+						e.rxScanLen = 0
+						continue
+					}
+				}
 			}
 			if e.state == StateConnected && ctrlSized && e.expectingControl() {
 				// Failed control decode, and there is not yet a full data
@@ -869,6 +985,8 @@ func (e *Engine) consumeRX() {
 			if !ctrlReady {
 				return
 			}
+			// Control decode already failed above. Drop this double-chirp
+			// window so a later DISC/ACK can still be found.
 			drop := peak + e.ctrlNeed()
 			if drop > len(e.rxPCM) {
 				drop = len(e.rxPCM)
@@ -1010,10 +1128,29 @@ func (e *Engine) consumeRX() {
 			drop = len(e.rxPCM)
 		}
 		e.rxPCM = e.rxPCM[drop:]
+		if e.rxBulk {
+			// A whole-frame PushRX that failed must not leave a false lock
+			// in front of the next burst.
+			e.rxPCM = nil
+			return
+		}
 		if len(e.rxPCM) >= before {
 			return
 		}
 	}
+}
+
+func (e *Engine) dropRXPrefix(used int) {
+	// A successful control decode must keep any samples that already
+	// arrived behind it. Clearing the buffer drops a following DISC.
+	if used > 0 && used < len(e.rxPCM) {
+		e.rxPCM = e.rxPCM[used:]
+	} else {
+		e.rxPCM = nil
+	}
+	e.rxTriedLen = 0
+	e.rxScanLen = 0
+	e.rxPendLen = 0
 }
 
 func (e *Engine) ctrlNeed() int {
@@ -1070,15 +1207,11 @@ func (e *Engine) decodeControlSearch(aligned []float64, peak int, wide bool) (ph
 			return cf, used, true
 		}
 	}
-	for _, d := range controlTimingDeltas() {
-		if d == 0 {
-			continue
-		}
-		if cf, used, ok := tryOff(aligned, d); ok {
-			return cf, used, true
-		}
-		if cf, used, ok := tryOff(e.rxPCM, d); ok {
-			return cf, used, true
+	for d := 16; d <= 360; d += 16 {
+		for _, delta := range []int{-d, d} {
+			if cf, used, ok := tryOff(aligned, delta); ok {
+				return cf, used, true
+			}
 		}
 	}
 	coarse := []int{0, -8, 8, -16, 16, -32, 32, -64, 64}
@@ -1146,20 +1279,16 @@ func timingDeltas() []int {
 }
 
 func controlWindowReady(aligned []float64, peak, need int) bool {
-	for _, d := range controlTimingDeltas() {
-		off := peak + d
-		if off >= 0 && off+need <= len(aligned) {
-			return true
-		}
-	}
-	return false
+	// A negative timing delta can fit before the locked preamble's body is
+	// complete. Wait until the frame at the lock itself is fully present.
+	return peak >= 0 && peak+need <= len(aligned)
 }
 
 func controlTimingDeltas() []int {
 	// ±30 ms (360 samples at 12 kHz) covers HF delay spread and room echo.
 	out := make([]int, 0, 181)
 	out = append(out, 0)
-	for d := 4; d <= 360; d += 4 {
+	for d := 16; d <= 360; d += 16 {
 		out = append(out, -d, d)
 	}
 	return out
@@ -1531,6 +1660,20 @@ func (e *Engine) minDecodeSamples() int {
 		}
 	}
 	return need
+}
+
+func maxChirpEnergy(samples []float64) float64 {
+	win := proto.ChirpSamples
+	if len(samples) < win {
+		return chirpEnergy(samples, 0)
+	}
+	best := 0.0
+	for off := 0; off+win <= len(samples); off += win / 4 {
+		if e := chirpEnergy(samples, off); e > best {
+			best = e
+		}
+	}
+	return best
 }
 
 func chirpEnergy(samples []float64, off int) float64 {

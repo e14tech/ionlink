@@ -19,6 +19,12 @@ Wire-breaking weak-signal HF control and PHY.
   `TurnaroundMs = 350`, `ReplyMarginMs = 220`.
 - Gear L demodulation uses a QRN clipper and a median noise floor. CONNECT
   or CONACK SNR below 0 dB starts the session in Gear 0.
+- Gear L 16-FSK body is RMS-normalized to `0.20`, matching the chirp and
+  OFDM gears.
+- Chirp start lock keeps the strongest peak. It steps back to a far earlier
+  peak only when that peak is at least 95% of the maximum, and to an earlier
+  ray within 2 ms only when that ray is at least 70% of the peak.
+- A silent peer mid-transfer disconnects after `MaxRetry` ACK timeouts.
 
 v0.5.0 stations cannot decode v0.6.0 control frames.
 
