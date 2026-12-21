@@ -186,6 +186,6 @@ func mustCmd(t *testing.T, c net.Conn, line string) {
 		if strings.HasPrefix(resp, "ERR") {
 			t.Fatalf("%s -> %q", line, resp)
 		}
-		// Asynchronous PTT/CONNECTED lines may arrive before OK.
+		// Asynchronous PTT/CONNECTED/BUSY lines may arrive before OK.
 	}
 }

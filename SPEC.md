@@ -582,6 +582,8 @@ CONNECTED <call>
 DISCONNECTED
 PTT ON
 PTT OFF
+BUSY ON
+BUSY OFF
 BUFFER <n>
 SNR <dB>
 GEAR <0..8>   (Gear L is reported as 0)

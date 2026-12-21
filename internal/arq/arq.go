@@ -137,6 +137,7 @@ type Engine struct {
 
 	role          role
 	busy          *dsp.BusyDetector
+	lastBusy      bool // last Busy() value announced as BUSY ON/OFF
 	replyTX       bool
 	replyReady    time.Time
 	lastTXOver    bool
@@ -183,6 +184,7 @@ func New(cfg Config) *Engine {
 		rxHARQ:       map[byte]*fec.HARQBuffer{},
 		rxFail:       map[byte]int{},
 		busy:         dsp.NewBusyDetector(),
+		lastBusy:     false,
 		incomingG:    -1,
 		rxExpectGear: -1,
 	}
@@ -616,6 +618,14 @@ func (e *Engine) PushRX(samples []float64) {
 	if e.busy != nil && len(samples) > 0 {
 		e.busy.SetChirpLock(e.rxLock)
 		e.busy.Push(samples)
+		if busy := e.busy.Busy(); busy != e.lastBusy {
+			e.lastBusy = busy
+			if busy {
+				e.emit("BUSY ON")
+			} else {
+				e.emit("BUSY OFF")
+			}
+		}
 	}
 	if len(samples) > 0 {
 		// Loopback and WAV paths hand over a whole burst at once. Live
