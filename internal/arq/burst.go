@@ -1,6 +1,8 @@
 package arq
 
 import (
+	"time"
+
 	"github.com/e14tech/ionlink/internal/compress"
 	"github.com/e14tech/ionlink/internal/fec"
 	"github.com/e14tech/ionlink/internal/phy"
@@ -276,10 +278,11 @@ func (e *Engine) closeRXBurst() {
 	if !all {
 		typ = proto.FrameNAK
 		e.nakRun++
-		if e.harqFails >= 2 || e.nakRun >= 2 {
-			rec = e.stepDown()
-			e.harqFails = 0
-		}
+		// SNR can still look healthy while the current OFDM gear fails.
+		// Pull the recommendation down on the first failed burst so the
+		// sender does not keep retrying a gear the receiver cannot decode.
+		rec = e.stepDown()
+		e.harqFails = 0
 	} else {
 		e.nakRun = 0
 	}
@@ -352,16 +355,23 @@ func (e *Engine) noteRXBurst(dec phy.DecodeResult) {
 	}
 	e.rxBurstG++
 	if e.rxBurstG >= e.rxBurstN && e.rxBurstN > 0 {
-		if e.harqFails >= 2 {
-			e.stepDown()
-			e.harqFails = 0
-		}
+		// closeRXBurst already steps down on a failed burst. A second
+		// step here skipped an extra gear and stranded the retry.
 		e.closeRXBurst()
 	}
 }
 
 func (e *Engine) maybeCloseRXBurst(pushed int) {
 	if !e.rxOpen || e.state != StateConnected {
+		return
+	}
+	// A 150 ms ReplyWait cannot sit through the 300 ms busy hang. Once the
+	// burst is decoded and a short tail has arrived, close it. Longer reply
+	// windows keep the hang so the ACK does not overlap the next burst.
+	if e.cfg.ReplyWait > 0 && e.cfg.ReplyWait <= 300*time.Millisecond &&
+		e.rxBurstN > 0 && e.rxBurstG >= e.rxBurstN && !e.rxLock &&
+		e.rxIdle >= proto.SampleRate*80/1000 {
+		e.closeRXBurst()
 		return
 	}
 	if e.rxLockHolding() || (e.busy != nil && e.busy.Busy() && e.live()) {
@@ -399,7 +409,6 @@ func (e *Engine) maybeCloseRXBurst(pushed int) {
 }
 
 func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
-	e.retries++
 	e.ackRun = 0
 	e.noteBurstResult(false)
 	if int(cf.Gear) < e.gear && cf.Gear <= proto.MaxGear {
@@ -416,6 +425,7 @@ func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
 		if fits {
 			e.gear = next
 			e.txGear = next
+			e.gearHold = 4
 			for i := range e.burst {
 				e.burst[i].rv = 0
 			}
@@ -424,6 +434,7 @@ func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
 			// Rebuild the unacked user bytes at that gear so both stations
 			// can step down together instead of stranding the receiver.
 			e.resegmentBurst(next)
+			e.gearHold = 4
 		}
 	} else if proto.Rate34(e.txGear) {
 		for i := range e.burst {

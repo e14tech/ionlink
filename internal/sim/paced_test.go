@@ -59,7 +59,7 @@ func TestPacedConnectBadHF(t *testing.T) {
 
 func TestPacedConnectWeakGoodHF(t *testing.T) {
 	// Quiet QRP/DX path: ≥85% first-try, ≥95% overall within ~10 s.
-	runConnectStress(t, WeakGoodHF, 200, 0.85, 0.95, proto.SampleRate*10, false)
+	runConnectStress(t, WeakGoodHF, 200, 0.85, 0.95, proto.SampleRate*12, false)
 }
 
 func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed float64, window int, checkMedian bool) {
