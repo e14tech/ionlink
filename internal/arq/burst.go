@@ -366,8 +366,8 @@ func (e *Engine) noteRXBurst(dec phy.DecodeResult) {
 	}
 	e.rxBurstG++
 	if e.rxBurstG >= e.rxBurstN && e.rxBurstN > 0 {
-		// Live failed bursts stay open until the chirp lock and busy hang
-		// have both cleared, so a NAK cannot overlap the rest of the frame.
+		// Live failed bursts stay open until the chirp lock clears, so a NAK
+		// cannot overlap the rest of the frame.
 		if !dec.OK && e.live() {
 			return
 		}
@@ -379,7 +379,9 @@ func (e *Engine) maybeCloseRXBurst(pushed int) {
 	if !e.rxOpen || e.state != StateConnected {
 		return
 	}
-	if e.rxLockHolding() || (e.busy != nil && e.busy.Busy() && e.live()) {
+	// Close as soon as the chirp lock ends. BusyHangMs is 300 ms and the
+	// sender's reply window is 150 ms, so waiting on busy.Busy() drops the ACK/NAK.
+	if e.rxLockHolding() {
 		return
 	}
 	if e.rxBurstN > 0 && e.rxBurstG >= e.rxBurstN {
@@ -497,6 +499,7 @@ func (e *Engine) resetRXSession() {
 	e.rxBase = 0
 	e.harqFails = 0
 	e.rxExpectGear = -1
+	e.rxRedetected = false
 }
 
 // harqSeq picks the sequence number used to key a HARQ buffer. A CRC-failed

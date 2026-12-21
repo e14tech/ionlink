@@ -133,6 +133,7 @@ type Engine struct {
 	rxPendOff    int
 	rxPendLen    int
 	rxCtrlRetry  bool
+	rxRedetected bool // full-frame redetect already used on the current buffer
 
 	role          role
 	busy          *dsp.BusyDetector
@@ -293,7 +294,8 @@ func (e *Engine) Disconnect() {
 		return
 	}
 	e.state = StateDisconnecting
-	e.rxPCM = nil
+	e.clearRXPCM()
+	e.rxExpectGear = -1
 	e.setRXLock(false)
 	e.queueControl(phy.ControlFrame{Type: proto.FrameDISC, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear), Extra: proto.ProtoVersion})
 }
@@ -314,6 +316,8 @@ func (e *Engine) dropSilentSession() {
 	e.awaitOver = false
 	e.overSent = false
 	e.waitSince = time.Time{}
+	e.rxExpectGear = -1
+	e.rxRedetected = false
 	e.setRXLock(false)
 	e.emit("DISCONNECTED")
 }
@@ -336,6 +340,8 @@ func (e *Engine) Abort() {
 	e.replyTX = false
 	e.awaitOver = false
 	e.overSent = false
+	e.rxExpectGear = -1
+	e.rxRedetected = false
 	e.setRXLock(false)
 	e.waitSince = time.Time{}
 	e.emit("PTT OFF")
@@ -527,6 +533,7 @@ func (e *Engine) PullTX() []float64 {
 				// ACK/NAK was lost: retransmit the pending frame.
 				e.awaitAck = false
 				e.ackWait = 0
+				e.rxExpectGear = -1
 				e.retries++
 				if e.retries > e.cfg.MaxRetry {
 					e.dropSilentSession()
@@ -724,7 +731,7 @@ func (e *Engine) consumeRX() {
 			peak    int
 		)
 		if e.expectingControl() && !e.rxLock && len(e.rxPCM) > e.ctrlNeed()*2 {
-			e.rxPCM = e.rxPCM[len(e.rxPCM)-e.ctrlNeed()*2:]
+			e.discardRX(len(e.rxPCM) - e.ctrlNeed()*2)
 		}
 		if e.rxLock {
 			// Stay on the locked chirp while the body streams in. Re-running
@@ -811,7 +818,7 @@ func (e *Engine) consumeRX() {
 				e.rxPendLen = 0
 				// Keep a tail so a chirp split across calls can still be found.
 				if len(e.rxPCM) > proto.SampleRate {
-					e.rxPCM = e.rxPCM[len(e.rxPCM)-proto.CtrlChirpSamples*2:]
+					e.discardRX(len(e.rxPCM) - proto.CtrlChirpSamples*2)
 				}
 				return
 			}
@@ -829,18 +836,13 @@ func (e *Engine) consumeRX() {
 				}
 			}
 			e.rxPendLen = 0
-			if en := chirpEnergy(e.rxPCM, r.Offset); en > 0 {
-				if maxE := maxChirpEnergy(e.rxPCM); maxE > 0 && en < 0.35*maxE {
-					return
-				}
-			}
 			if len(e.rxPCM) > maxRXKeep() {
 				keep := maxRXKeep() - proto.SampleRate/2
 				if keep < proto.ChirpSamples*2 {
 					keep = proto.ChirpSamples * 2
 				}
 				if len(e.rxPCM) > keep {
-					e.rxPCM = e.rxPCM[len(e.rxPCM)-keep:]
+					e.discardRX(len(e.rxPCM) - keep)
 					continue
 				}
 			}
@@ -852,6 +854,8 @@ func (e *Engine) consumeRX() {
 			if start < 0 {
 				start = 0
 			}
+			// Realign this observation. discardRX would clear rxRedetected and
+			// let the same frame scan again on every later chunk.
 			e.rxPCM = e.rxPCM[start:]
 			e.snr = r.SNRDb
 			e.emit("SNR " + ftoa(e.snr))
@@ -886,6 +890,7 @@ func (e *Engine) consumeRX() {
 			if r := syncx.Detect(e.rxPCM, 0.18); r.Found {
 				off := r.Offset
 				if r.Offset > proto.SampleRate/10 {
+					// Same observation, shifted to the refreshed preamble.
 					e.rxPCM = e.rxPCM[r.Offset-proto.SampleRate/10:]
 					off = proto.SampleRate / 10
 				}
@@ -959,7 +964,7 @@ func (e *Engine) consumeRX() {
 				if drop > len(e.rxPCM) {
 					drop = len(e.rxPCM)
 				}
-				e.rxPCM = e.rxPCM[drop:]
+				e.discardRX(drop)
 				e.setRXLock(false)
 				continue
 			}
@@ -987,7 +992,7 @@ func (e *Engine) consumeRX() {
 			if drop > len(e.rxPCM) {
 				drop = len(e.rxPCM)
 			}
-			e.rxPCM = e.rxPCM[drop:]
+			e.discardRX(drop)
 			e.setRXLock(false)
 			continue
 		}
@@ -1004,7 +1009,7 @@ func (e *Engine) consumeRX() {
 				if drop > len(e.rxPCM) {
 					drop = len(e.rxPCM)
 				}
-				e.rxPCM = e.rxPCM[drop:]
+				e.discardRX(drop)
 				e.setRXLock(false)
 				e.rxTriedLen = 0
 				continue
@@ -1022,7 +1027,7 @@ func (e *Engine) consumeRX() {
 			if drop > len(e.rxPCM) {
 				drop = len(e.rxPCM)
 			}
-			e.rxPCM = e.rxPCM[drop:]
+			e.discardRX(drop)
 			e.setRXLock(false)
 			continue
 		}
@@ -1043,9 +1048,17 @@ func (e *Engine) consumeRX() {
 				}
 			}
 		}
-		if ready && !dec.OK && !e.rxBulk && len(e.rxPCM) >= e.rxLockOff+phy.FrameSamples(e.gear) {
+		redetectGear := e.gear
+		if e.rxExpectGear >= 0 && e.gearInBand(e.rxExpectGear) {
+			redetectGear = e.rxExpectGear
+		} else if !e.gearInBand(redetectGear) {
+			redetectGear = e.firstInBandGear()
+		}
+		if ready && !dec.OK && !e.rxBulk && !e.rxRedetected && len(e.rxPCM) >= e.rxLockOff+phy.FrameSamples(redetectGear) {
 			// A streaming lock taken on a partial chirp can freeze a wrong CFO.
-			// Drop it once the current-gear frame is fully present and redetect.
+			// Redetect once. Repeating this on every later chunk re-runs the
+			// full gear search for the rest of the burst.
+			e.rxRedetected = true
 			e.setRXLock(false)
 			e.rxTriedLen = 0
 			continue
@@ -1053,12 +1066,12 @@ func (e *Engine) consumeRX() {
 		if ready && dec.OK && dec.Header.Type == proto.FrameDATA {
 			if e.state != StateConnected || dec.Header.Session != e.session {
 				e.setRXLock(false)
-				e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
+				e.discardRX(need)
 				continue
 			}
 			e.acceptData(dec)
 			e.setRXLock(false)
-			e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
+			e.discardRX(need)
 			continue
 		}
 		if !ctrlReady || !ready {
@@ -1067,7 +1080,7 @@ func (e *Engine) consumeRX() {
 				if drop > len(e.rxPCM) {
 					drop = len(e.rxPCM)
 				}
-				e.rxPCM = e.rxPCM[drop:]
+				e.discardRX(drop)
 				e.setRXLock(false)
 				e.rxTriedLen = 0
 				continue
@@ -1078,7 +1091,7 @@ func (e *Engine) consumeRX() {
 				if drop < 1 {
 					drop = proto.ChirpSamples / 2
 				}
-				e.rxPCM = e.rxPCM[min(len(e.rxPCM), drop):]
+				e.discardRX(drop)
 				e.setRXLock(false)
 				e.rxWaitLen = 0
 				continue
@@ -1132,12 +1145,12 @@ func (e *Engine) consumeRX() {
 		if dec.OK && dec.Header.Type == proto.FrameDATA {
 			if e.state != StateConnected || dec.Header.Session != e.session {
 				e.setRXLock(false)
-				e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
+				e.discardRX(need)
 				continue
 			}
 			e.acceptData(dec)
 			e.setRXLock(false)
-			e.rxPCM = e.rxPCM[min(len(e.rxPCM), need):]
+			e.discardRX(need)
 			continue
 		}
 		e.setRXLock(false)
@@ -1158,11 +1171,11 @@ func (e *Engine) consumeRX() {
 		if drop > len(e.rxPCM) {
 			drop = len(e.rxPCM)
 		}
-		e.rxPCM = e.rxPCM[drop:]
+		e.discardRX(drop)
 		if e.rxBulk {
 			// A whole-frame PushRX that failed must not leave a false lock
 			// in front of the next burst.
-			e.rxPCM = nil
+			e.clearRXPCM()
 			return
 		}
 		if len(e.rxPCM) >= before {
@@ -1175,13 +1188,36 @@ func (e *Engine) dropRXPrefix(used int) {
 	// A successful control decode must keep any samples that already
 	// arrived behind it. Clearing the buffer drops a following DISC.
 	if used > 0 && used < len(e.rxPCM) {
-		e.rxPCM = e.rxPCM[used:]
+		e.discardRX(used)
 	} else {
-		e.rxPCM = nil
+		e.clearRXPCM()
 	}
 	e.rxTriedLen = 0
 	e.rxScanLen = 0
 	e.rxPendLen = 0
+}
+
+// discardRX drops n leading receive samples. Consuming audio clears the
+// one-shot full-frame redetect so the next observation may redetect once.
+// Alignment trims that keep the same chirp do not call this.
+func (e *Engine) discardRX(n int) {
+	if n < 0 {
+		n = 0
+	}
+	if n > len(e.rxPCM) {
+		n = len(e.rxPCM)
+	}
+	if n == 0 {
+		return
+	}
+	e.rxPCM = e.rxPCM[n:]
+	e.rxRedetected = false
+}
+
+// clearRXPCM drops the receive buffer and its one-shot redetect.
+func (e *Engine) clearRXPCM() {
+	e.rxPCM = nil
+	e.rxRedetected = false
 }
 
 func (e *Engine) ctrlNeed() int {
@@ -1190,7 +1226,7 @@ func (e *Engine) ctrlNeed() int {
 
 func (e *Engine) decodeControlSearch(aligned []float64, peak int, wide bool) (phy.ControlFrame, int, bool) {
 	need := e.ctrlNeed()
-	tryOff := func(buf []float64, d int) (phy.ControlFrame, int, bool) {
+	tryOff := func(buf []float64, d int, allowChase bool) (phy.ControlFrame, int, bool) {
 		off := peak + d
 		if off < 0 || off+need > len(buf) {
 			return phy.ControlFrame{}, 0, false
@@ -1202,7 +1238,7 @@ func (e *Engine) decodeControlSearch(aligned []float64, peak int, wide bool) (ph
 				e.clearCtrlChase()
 				return cf, off + need, true
 			}
-			if d == 0 && e.rxLockDouble && e.rxLockPeak >= 18 {
+			if allowChase && d == 0 && e.rxLockDouble && e.rxLockPeak >= 18 {
 				if cf, ok := e.chaseCtrl(llr); ok {
 					e.clearCtrlChase()
 					return cf, off + need, true
@@ -1221,26 +1257,26 @@ func (e *Engine) decodeControlSearch(aligned []float64, peak int, wide bool) (ph
 		}
 		return phy.ControlFrame{}, 0, false
 	}
-	if cf, used, ok := tryOff(aligned, 0); ok {
+	if cf, used, ok := tryOff(aligned, 0, true); ok {
 		return cf, used, true
 	}
-	if cf, used, ok := tryOff(e.rxPCM, 0); ok {
+	if cf, used, ok := tryOff(e.rxPCM, 0, false); ok {
 		return cf, used, true
 	}
 	if !wide {
 		return phy.ControlFrame{}, 0, false
 	}
 	for _, d := range []int{-8, 8, -16, 16, -32, 32, -48, 48, -64, 64, -96, 96, -128, 128, -192, 192, -256, 256, -360, 360} {
-		if cf, used, ok := tryOff(aligned, d); ok {
+		if cf, used, ok := tryOff(aligned, d, false); ok {
 			return cf, used, true
 		}
-		if cf, used, ok := tryOff(e.rxPCM, d); ok {
+		if cf, used, ok := tryOff(e.rxPCM, d, false); ok {
 			return cf, used, true
 		}
 	}
 	for d := 16; d <= 360; d += 16 {
 		for _, delta := range []int{-d, d} {
-			if cf, used, ok := tryOff(aligned, delta); ok {
+			if cf, used, ok := tryOff(aligned, delta, false); ok {
 				return cf, used, true
 			}
 		}
@@ -1249,7 +1285,7 @@ func (e *Engine) decodeControlSearch(aligned []float64, peak int, wide bool) (ph
 	for _, cfo := range []float64{-8, 8, -16, 16} {
 		corr := syncx.ApplyCFOCorrection(aligned, cfo)
 		for _, d := range coarse {
-			if cf, used, ok := tryOff(corr, d); ok {
+			if cf, used, ok := tryOff(corr, d, false); ok {
 				return cf, used, true
 			}
 		}
@@ -1641,6 +1677,7 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 			e.gear = g
 			e.txGear = g
 		}
+		e.rxExpectGear = -1
 		if e.role == roleIRS {
 			e.role = roleISS
 			e.awaitOver = false
@@ -1776,20 +1813,6 @@ func (e *Engine) minDecodeSamples() int {
 		}
 	}
 	return need
-}
-
-func maxChirpEnergy(samples []float64) float64 {
-	win := proto.ChirpSamples
-	if len(samples) < win {
-		return chirpEnergy(samples, 0)
-	}
-	best := 0.0
-	for off := 0; off+win <= len(samples); off += win / 4 {
-		if e := chirpEnergy(samples, off); e > best {
-			best = e
-		}
-	}
-	return best
 }
 
 func chirpEnergy(samples []float64, off int) float64 {

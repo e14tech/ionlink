@@ -25,10 +25,10 @@ const (
 	refPos4     = 1561
 	slopeS2     = 28.0 // long buffers see noise-median CFAR, so the floor rises fast
 	slopeS4     = 32.0
-	cfarS2copy2 = 15.0 // each copy of a double chirp
-	halfGate    = 4.0  // per-half floor for a single-chirp S2 pair
-	s4HalfGate  = 2.0  // per-half floor inside S4, so one faded half cannot veto it
-	copyLagTol  = 6    // ±3 Hz: both copies of one preamble share the CFO lag
+	cfarS2copy2 = 6.0 // each copy of a double chirp
+	halfGate    = 4.0 // per-half floor for a single-chirp S2 pair
+	s4HalfGate  = 2.0 // per-half floor inside S4, so one faded half cannot veto it
+	copyLagTol  = 6   // ±3 Hz: both copies of one preamble share the CFO lag
 	lagNarrow   = 60
 	lagWide     = 800 // ±200 Hz on the 500 Hz chirp (d ≈ 3.84 samples/Hz)
 )
@@ -472,7 +472,7 @@ func resultFromScore(samples []float64, sc chirpScore, control bool, th threshol
 		peak = sc.s4
 		thr = th.s4
 		found = sc.s4 >= th.s4
-		dbl = found && sc.s2copy2 >= cfarS2copy2 && sc.s2copy2 >= 0.70*sc.s2
+		dbl = found && sc.s2copy2 >= cfarS2copy2 && sc.s2copy2 >= 0.35*sc.s2
 	}
 	snr := estimateSNR(samples, start, cfo, peak, sc.bw, span)
 	return Result{
@@ -592,7 +592,7 @@ func detectBW(samples []float64, minPeak float64, bw, maxLag int) Result {
 
 	// A false S4 peak inside Gear L FSK must not override a much stronger
 	// single-chirp lock at the true data preamble.
-	if best4.s4 >= th.s4 && best4.s2copy2 >= cfarS2copy2 && best4.s2copy2 >= 0.70*best4.s2 && best4.s2 >= 0.60*best2.s2 {
+	if best4.s4 >= th.s4 && best4.s2copy2 >= cfarS2copy2 && best4.s2copy2 >= 0.35*best4.s2 && best4.s2 >= 0.60*best2.s2 {
 		cand := earliestS4(sUp, sDn, best4, maxLag, th.s4)
 		// S4 detection can bias the shared lag; recover timing/CFO from the
 		// stronger 2-half lock of copy #1 or copy #2.
@@ -619,7 +619,7 @@ func detectBW(samples []float64, minPeak float64, bw, maxLag int) Result {
 				prev4 := scoreAtCopy(sUp, sDn, bw, scoreI, best2.d, copyLagTol)
 				// Copy #1 may be far weaker than copy #2 after AGC settle.
 				// Same-lag is the check that a data-preamble sidelobe is not a first copy.
-				if prev4.s2 >= cfarS2copy2 && (r.Found || prev4.s2+best2.s2 >= th.s4) {
+				if prev4.s2 >= 15.0 && prev4.s2+best2.s2 >= th.s4 {
 					r.Copy = 1
 					r.Double = true
 					r.Offset = scoreI + prev4.d/2
@@ -635,7 +635,7 @@ func detectBW(samples []float64, minPeak float64, bw, maxLag int) Result {
 			next := scoreAtCopy(sUp, sDn, bw, best2.i+proto.ChirpSamples, best2.d, copyLagTol)
 			// A second copy must look like another chirp, not Gear L FSK or
 			// OFDM that happens to correlate with the LFM template.
-			if r.Found && next.s2 >= cfarS2copy2 && next.s2 >= 0.45*best2.s2 && best2.s2+next.s2 >= th.s4 {
+			if r.Found && next.s2 >= cfarS2copy2 && next.s2 >= 0.35*best2.s2 && best2.s2+next.s2 >= th.s4 {
 				r.Double = true
 				r.Peak = best2.s2 + next.s2
 			}
@@ -699,30 +699,14 @@ func earliestS2(sUp, sDn []float64, best chirpScore, maxLag int, thresh float64)
 		return best
 	}
 	half := proto.ChirpHalfSamp
-	// The coarse search ignores a half below halfGate. A loud OFDM body
-	// can lift the CFAR median until the true preamble falls under that
-	// gate, while a later sidelobe still wins. An earlier peak may replace
-	// the winner only when it is at least 0.95 as strong, so a weak
-	// precursor cannot steal a real lock. The lag window stays wide: the
-	// hidden preamble and the sidelobe do not share a CFO lag.
-	far := 0.95 * best.s2
-	if far < thresh {
-		far = thresh
-	}
+	// Step back only across the local 24-sample neighborhood. A whole-buffer
+	// 0.95 scan can steal a real lock onto an earlier noise precursor.
 	n := best.i
 	if n > len(sUp) {
 		n = len(sUp)
 	}
 	if n <= 0 {
 		return best
-	}
-	farMax, farArg := windowMax(sDn, n, half, maxLag)
-	for i := 0; i < n; i++ {
-		if j := farArg[i]; j >= 0 && !math.IsInf(farMax[i], -1) {
-			if s := sUp[i] + sDn[j]; s >= far {
-				return chirpScore{i: i, d: j - i - half, s2: s, bw: best.bw}
-			}
-		}
 	}
 	need := 0.70 * best.s2
 	if need < thresh {
@@ -755,12 +739,7 @@ func earliestS4(sUp, sDn []float64, best chirpScore, maxLag int, thresh float64)
 		return best
 	}
 	half := proto.ChirpHalfSamp
-	// Same rule as S2: an earlier double-chirp may replace the winner only
-	// when it is at least 0.95 as strong, searched across the full CFO lag.
-	far := 0.95 * best.s4
-	if far < thresh {
-		far = thresh
-	}
+	// Same rule as S2: step back only across the local 24-sample neighborhood.
 	n := best.i
 	if n > len(sUp) {
 		n = len(sUp)
@@ -780,17 +759,11 @@ func earliestS4(sUp, sDn []float64, best chirpScore, maxLag int, thresh float64)
 		s2b := sUp[i2] + sDn[j2]
 		return chirpScore{i: i, d: j - i - half, s2: s2, s4: s2 + s2b, s2copy2: s2b, bw: best.bw}
 	}
-	farMax, farArg := windowMax(pairs, n, half, maxLag)
-	for i := 0; i < n; i++ {
-		if l := local(i, farMax, farArg); l.s4 >= far {
-			return l
-		}
-	}
 	need := 0.70 * best.s4
 	if need < thresh {
 		need = thresh
 	}
-	nearMax, nearArg := farMax, farArg
+	nearMax, nearArg := windowMax(pairs, n, half, maxLag)
 	start := best.i - 24
 	if start < 0 {
 		start = 0
