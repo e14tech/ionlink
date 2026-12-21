@@ -140,6 +140,16 @@ func (e *Engine) encodeBurst() []float64 {
 
 func (e *Engine) applySACK(cf phy.ControlFrame) {
 	base := cf.Seq
+	if cf.Type == proto.FrameACK || cf.Type == proto.FrameNAK || cf.Type == proto.FrameBREAK {
+		// v0.6.0 ACK/NAK/BREAK carry SACK in Arg; the ISS already knows the
+		// outstanding burst base sequence.
+		for _, cw := range e.burst {
+			if !cw.ack {
+				base = cw.seq
+				break
+			}
+		}
+	}
 	sack := cf.SACK
 	if sack == 0 && cf.Type == proto.FrameACK {
 		sack = 0x01
@@ -266,12 +276,25 @@ func (e *Engine) closeRXBurst() {
 	if !all {
 		typ = proto.FrameNAK
 		e.nakRun++
+		e.rxExpectGear = -1
 		if e.harqFails >= 2 || e.nakRun >= 2 {
 			rec = e.stepDown()
 			e.harqFails = 0
 		}
 	} else {
 		e.nakRun = 0
+		if rec > e.gear {
+			next := e.gear + 1
+			if rec < next {
+				next = rec
+			}
+			if e.cfg.Bandwidth == 500 && next > 2 {
+				next = 2
+			}
+			e.rxExpectGear = next
+		} else {
+			e.rxExpectGear = -1
+		}
 	}
 	n := e.rxBurstN
 	if n < 1 {
@@ -315,6 +338,7 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	}
 	delete(e.rxFail, seq)
 	e.harqFails = 0
+	e.rxExpectGear = -1
 	if !alreadyDelivered(e.rxSeq, seq) {
 		if _, held := e.rxHold[seq]; !held {
 			e.rxHold[seq] = append([]byte(nil), dec.Payload...)
@@ -342,9 +366,10 @@ func (e *Engine) noteRXBurst(dec phy.DecodeResult) {
 	}
 	e.rxBurstG++
 	if e.rxBurstG >= e.rxBurstN && e.rxBurstN > 0 {
-		if e.harqFails >= 2 {
-			e.stepDown()
-			e.harqFails = 0
+		// Live failed bursts stay open until the chirp lock clears, so a NAK
+		// cannot overlap the rest of the frame.
+		if !dec.OK && e.live() {
+			return
 		}
 		e.closeRXBurst()
 	}
@@ -354,7 +379,9 @@ func (e *Engine) maybeCloseRXBurst(pushed int) {
 	if !e.rxOpen || e.state != StateConnected {
 		return
 	}
-	if e.rxLockHolding() || (e.busy != nil && e.busy.Busy() && e.live()) {
+	// Close as soon as the chirp lock ends. BusyHangMs is 300 ms and the
+	// sender's reply window is 150 ms, so waiting on busy.Busy() drops the ACK/NAK.
+	if e.rxLockHolding() {
 		return
 	}
 	if e.rxBurstN > 0 && e.rxBurstG >= e.rxBurstN {
@@ -391,6 +418,7 @@ func (e *Engine) maybeCloseRXBurst(pushed int) {
 func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
 	e.retries++
 	e.ackRun = 0
+	e.rxExpectGear = -1
 	e.noteBurstResult(false)
 	if int(cf.Gear) < e.gear && cf.Gear <= proto.MaxGear {
 		next := int(cf.Gear)
@@ -470,6 +498,8 @@ func (e *Engine) resetRXSession() {
 	e.rxOpen = false
 	e.rxBase = 0
 	e.harqFails = 0
+	e.rxExpectGear = -1
+	e.rxRedetected = false
 }
 
 // harqSeq picks the sequence number used to key a HARQ buffer. A CRC-failed

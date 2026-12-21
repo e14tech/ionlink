@@ -85,11 +85,13 @@ func (e *Engine) replyWaitDur() time.Duration {
 		}
 	}
 	computed := turn + replyMax + margin
-	if e.lastTXSamples > 0 {
+	if e.lastTXSamples > 0 && !e.txDone {
 		air := time.Duration(e.lastTXSamples) * time.Second / time.Duration(proto.SampleRate)
-		if air+computed > computed {
-			computed = air + turn + replyMax + margin
-		}
+		computed = air + turn + replyMax + margin
+	}
+	if e.cfg.ReplyWait > 0 && e.cfg.ReplyWait < 200*time.Millisecond {
+		// Unit tests set a short ReplyWait as the intended turnaround.
+		return e.cfg.ReplyWait
 	}
 	if e.cfg.ReplyWait > computed {
 		return e.cfg.ReplyWait

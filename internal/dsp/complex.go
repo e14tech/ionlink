@@ -1,6 +1,9 @@
 package dsp
 
-import "math"
+import (
+	"math"
+	"sort"
+)
 
 // Mag returns |z|.
 func Mag(z complex128) float64 {
@@ -108,10 +111,31 @@ func Hilbert(x []float64) []complex128 {
 func MixDown(x []float64, fs, fc float64) []complex128 {
 	out := make([]complex128, len(x))
 	w := -2 * math.Pi * fc / fs
+	if p := mixPeriod(fs, fc); p > 0 {
+		lo := make([]complex128, p)
+		for n := range lo {
+			lo[n] = Expj(w * float64(n))
+		}
+		for n, v := range x {
+			out[n] = complex(v, 0) * lo[n%p]
+		}
+		return out
+	}
 	for n, v := range x {
 		out[n] = complex(v, 0) * Expj(w*float64(n))
 	}
 	return out
+}
+
+// mixPeriod returns the smallest p <= 64 with fc*p/fs integral, or 0.
+func mixPeriod(fs, fc float64) int {
+	for p := 1; p <= 64; p++ {
+		v := fc * float64(p) / fs
+		if v == math.Trunc(v) {
+			return p
+		}
+	}
+	return 0
 }
 
 // ApplyCFO rotates a complex baseband sequence by -cfoHz.
@@ -196,4 +220,103 @@ func Mean(x []float64) float64 {
 		s += v
 	}
 	return s / float64(len(x))
+}
+
+// Median returns the median of x. The input is not modified.
+func Median(x []float64) float64 {
+	n := len(x)
+	if n == 0 {
+		return 0
+	}
+	cp := make([]float64, n)
+	copy(cp, x)
+	if n < 64 {
+		sort.Float64s(cp)
+		if n%2 == 1 {
+			return cp[n/2]
+		}
+		return 0.5 * (cp[n/2-1] + cp[n/2])
+	}
+	hi := selectKth(cp, n/2)
+	if n%2 == 1 {
+		return hi
+	}
+	// selectKth leaves every element left of n/2 no larger than hi.
+	lo := cp[0]
+	for _, v := range cp[1 : n/2] {
+		if v > lo {
+			lo = v
+		}
+	}
+	return 0.5 * (lo + hi)
+}
+
+// selectKth reorders x so x[k] holds the k-th smallest value, everything
+// left of k is <= x[k] and everything right of k is >= x[k].
+func selectKth(x []float64, k int) float64 {
+	lo, hi := 0, len(x)-1
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		a, b, c := x[lo], x[mid], x[hi]
+		pivot := c
+		if (a <= b) == (b <= c) {
+			pivot = b
+		} else if (b <= a) == (a <= c) {
+			pivot = a
+		}
+		// Three-way partition keeps long runs of equal values (silence) linear.
+		lt, i, gt := lo, lo, hi
+		for i <= gt {
+			switch v := x[i]; {
+			case v < pivot:
+				x[lt], x[i] = x[i], x[lt]
+				lt++
+				i++
+			case v > pivot:
+				x[i], x[gt] = x[gt], x[i]
+				gt--
+			default:
+				i++
+			}
+		}
+		switch {
+		case k < lt:
+			hi = lt - 1
+		case k > gt:
+			lo = gt + 1
+		default:
+			return x[k]
+		}
+	}
+	return x[k]
+}
+
+// SoftClipQRN clamps |x[n]| > 3.5 * 1.4826 * median(|x|) while preserving sign.
+func SoftClipQRN(x []float64) []float64 {
+	out := make([]float64, len(x))
+	copy(out, x)
+	if len(x) == 0 {
+		return out
+	}
+	abs := make([]float64, len(x))
+	for i, v := range x {
+		if v < 0 {
+			abs[i] = -v
+		} else {
+			abs[i] = v
+		}
+	}
+	sigma := 1.4826 * Median(abs)
+	if sigma < 1e-12 {
+		return out
+	}
+	lim := 3.5 * sigma
+	for i, v := range out {
+		if v > lim {
+			out[i] = lim
+		} else if v < -lim {
+			out[i] = -lim
+		}
+	}
+	return out
 }

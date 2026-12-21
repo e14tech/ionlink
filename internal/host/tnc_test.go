@@ -39,7 +39,7 @@ func TestTNCCommandAndDataPorts(t *testing.T) {
 		}
 		return strings.TrimSpace(resp)
 	}
-	if got := send("VERSION"); !strings.Contains(got, "0.5.0") {
+	if got := send("VERSION"); !strings.Contains(got, "0.6.0") {
 		t.Fatalf("VERSION %q", got)
 	}
 	if got := send("COMP OFF"); got != "OK" {
@@ -186,6 +186,6 @@ func mustCmd(t *testing.T, c net.Conn, line string) {
 		if strings.HasPrefix(resp, "ERR") {
 			t.Fatalf("%s -> %q", line, resp)
 		}
-		// Asynchronous PTT/CONNECTED lines may arrive before OK.
+		// Asynchronous PTT/CONNECTED/BUSY lines may arrive before OK.
 	}
 }

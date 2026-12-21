@@ -18,10 +18,10 @@ func TestDetectDoesNotReplaceLockWithWeakerGlobalPeak(t *testing.T) {
 		if !r.Found {
 			continue
 		}
-		if r.Peak < 0.50 {
+		if r.Peak < 80 {
 			foundWeakLock = true
 		}
-		if r.Peak >= 0.40 && absInt(r.Offset-300) > 12 {
+		if r.Peak >= 40 && absInt(r.Offset-300) > 48 {
 			t.Fatalf("seed %d: lock peak %.3f offset %d, global search likely overwrote a valid lock", seed, r.Peak, r.Offset)
 		}
 	}

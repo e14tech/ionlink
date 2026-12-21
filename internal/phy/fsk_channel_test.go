@@ -9,14 +9,12 @@ import (
 	"github.com/e14tech/ionlink/internal/sync"
 )
 
-func TestControlFSKOrthogonalAndLong(t *testing.T) {
-	df := 500.0 / float64(proto.CtrlFSKTones)
-	tsym := float64(proto.CtrlSymSamp) / float64(proto.SampleRate)
-	if math.Abs(df-1/tsym) > 1e-9 {
-		t.Fatalf("control FSK not orthogonal: Δf=%.4f Hz, 1/T=%.4f Hz", df, 1/tsym)
+func TestControlOFDMTimingAndGear0Orthogonal(t *testing.T) {
+	if proto.CtrlCodedBits != 216 {
+		t.Fatalf("control coded bits %d, want 216", proto.CtrlCodedBits)
 	}
-	if proto.CtrlSymSamp < 192 {
-		t.Fatalf("control symbol %d samples, want at least 16 ms", proto.CtrlSymSamp)
+	if ControlSamples() != 16000 {
+		t.Fatalf("control samples %d, want 16000", ControlSamples())
 	}
 	gdf := 500.0 / float64(proto.Gear0FSKTones)
 	gtsym := float64(proto.Gear0SymSamp) / float64(proto.SampleRate)

@@ -1,13 +1,14 @@
-# IonLink v0.5 Wire Protocol
+# IonLink v0.6 Wire Protocol
 
-IonLink is an HF adaptive ARQ modem. This document specifies the v0.5 on-air
+IonLink is an HF adaptive ARQ modem. This document specifies the v0.6 on-air
 format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
 TNC) can encode, decode, and audit frames without reading the Go sources.
-v0.5 keeps the v0.1 TCP TNC ports and command set. Control frames use a
-repeated 80 ms chirp, a shorter rate-1/2 8-FSK body, protocol version 5, and
-`OVER`/`BREAK` ISS/IRS turn-taking. Data gears are unchanged from v0.4.
+v0.6 keeps the v0.1 TCP TNC ports and command set. Control frames use a
+320 ms double chirp, a compact 48-bit control block, rate-1/4 convolutional
+FEC, and coherent pilot-aided OFDM-BPSK. Protocol version is 6. Data gears
+are unchanged from v0.5 except for the longer 160 ms data chirp.
 Operators see the survival gear as Gear L; on the wire and in TNC commands
-it is encoded as integer 0. v0.4 stations cannot decode v0.5 control frames.
+it is encoded as integer 0. v0.5 stations cannot decode v0.6 control frames.
 
 PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
 FEC information blocks are packed MSB-first. Bits inside a byte are also taken
@@ -77,8 +78,8 @@ OFDM data symbols use selected mapping, then iterative clipping and filtering:
   least one subcarrier outside the occupied edges is at or below −50 dBc
   relative to the in-band peak.
 
-Gear L uses constant-envelope 16-FSK and control frames use constant-envelope
-8-FSK, so their PAPR is 0 dB.
+Gear L uses constant-envelope 16-FSK, so its PAPR is 0 dB. Control frames
+use pilot-aided OFDM-BPSK with a deterministic low-PAPR pilot sequence.
 
 ## 2. Bandwidth, carriers, and pilots
 
@@ -232,24 +233,27 @@ Goertzel demodulation is carrier-phase invariant.
 
 Gear L uses 16-FSK (`M = 16`, 31.25 Hz spacing). Symbols are 384 samples
 (32 ms), so `Δf = 1/T = 31.25 Hz` and the tones are strictly orthogonal.
-The 576-bit mother codeword occupies 144 symbols.
+The 576-bit mother codeword occupies 144 symbols. The FSK body is scaled to
+the same RMS as the chirp and OFDM gears (`0.20`); each tone is a sine of
+peak `0.20 * sqrt(2)`.
 
-Control frames use 8-FSK (`M = 8`, 62.5 Hz spacing). Symbols are 192
-samples (16 ms), so `Δf = 1/T = 62.5 Hz`. The 16 ms window is longer than
-typical 2–5 ms HF delay spread and longer than the 3 ms v0.3 control
-symbol, whose 333 Hz main lobe was far wider than the 31.25 Hz tone
-spacing.
+Control frames use coherent pilot-aided OFDM-BPSK on the existing
+12 kHz / 256-pt / 64-sample CP numerology. See section 7.
 
 ## 4. Preamble, sync, and CFO
 
-Data bursts begin with an 80 ms preamble of 960 samples. Control bursts
-repeat that 80 ms chirp twice (160 ms, 1,920 samples). Copy #1 lets the
-far-end mic AGC and room echo settle; copy #2 is the clean lock. The
-detector may lock on either copy and then uses the known offset to the
-8-FSK body.
+Data bursts begin with a 160 ms preamble of 1,920 samples. Control bursts
+repeat that 160 ms chirp twice (320 ms, 3,840 samples).
 
-- 40 ms linear up-chirp, 480 samples, 1,250 Hz → 1,750 Hz
-- 40 ms linear down-chirp, 480 samples, 1,750 Hz → 1,250 Hz
+2300 Hz mode (default):
+
+- 80 ms linear up-chirp, 960 samples, 1,000 Hz → 2,000 Hz
+- 80 ms linear down-chirp, 960 samples, 2,000 Hz → 1,000 Hz
+
+500 Hz mode keeps the 500 Hz sweep:
+
+- 80 ms linear up-chirp, 960 samples, 1,250 Hz → 1,750 Hz
+- 80 ms linear down-chirp, 960 samples, 1,750 Hz → 1,250 Hz
 
 The instantaneous phase of a chirp of `N` samples from `f0` to `f1` is
 
@@ -261,12 +265,15 @@ phase(n) = 2π * (f0*t + 0.5*k*t^2)
 sample(n) = A * sin(phase(n))
 ```
 
-The two halves are concatenated and the 960-sample preamble is scaled to the
-burst RMS. A receiver cross-correlates both chirps. The average of the two
-peak times is the sample clock. The difference of the peak times estimates
-coarse CFO: a positive receive offset advances the up-chirp peak and retards
-the down-chirp peak. v0.1 is specified to recover timing and CFO over
-±200 Hz, including at low SNR.
+The two halves are concatenated and the 1,920-sample preamble is scaled to
+the burst RMS. The detector soft-clips QRN (`±3.5 × 1.4826 × median(|x|)`),
+CFAR-normalises `|corr|^2` by `median / ln(2)`, and combines chirp halves
+before thresholding. The start lock is the strongest correlation peak.
+An earlier peak replaces it only when the earlier peak is at least 95% of
+that maximum, or when it lies within 24 samples (2 ms) and is at least 70%
+of the maximum. Data frames require `S2 ≥ 15`. Control frames combine
+four half-chirps and require `S4 ≥ 22`. Coarse CFO is
+`d × B / (2 × N_half)` and is refined over `±2.5 Hz` in `0.15 Hz` steps.
 
 OFDM data frames follow the preamble with **two training symbols**. Every
 active carrier of those symbols carries the known Newman value. The receiver
@@ -288,7 +295,8 @@ A positive receive CFO produces a positive angle. The receiver then mixes
 the burst by `−cfo` before the training FFTs.
 
 Gear L has no training symbols. Its 16-FSK body starts immediately after the
-chirp. Control frames likewise start 8-FSK immediately after the chirp.
+chirp. Control frames start the OFDM-BPSK body immediately after the 320 ms
+double chirp.
 
 ## 5. FEC, interleaving, CRC, and HARQ
 
@@ -406,7 +414,7 @@ one mother codeword so LLR combining is valid.
 ## 6. Data frame layout
 
 ```
-[ 80 ms chirp preamble ]
+[ 160 ms chirp preamble ]
 [ OFDM: 2 training symbols ]     Gear L omits training symbols
 [ modulated, interleaved LDPC codeword ]
 ```
@@ -441,45 +449,58 @@ sequence is acknowledged again and is not delivered twice.
 
 ## 7. Control frames
 
-CONNECT, CONACK, ACK, NAK, PING, DISC, OVER, and BREAK are constant-envelope
-500 Hz 8-FSK bursts. Including the double chirp they last:
+CONNECT, CONACK, ACK, NAK, PING, DISC, ID, OVER, and BREAK are coherent
+pilot-aided OFDM-BPSK bursts. Including the 320 ms double chirp a 2300 Hz
+control frame lasts:
 
 ```
-1,920 + 47 × 192 = 10,944 samples = 912 ms
+3,840 + 38 × 320 = 16,000 samples = 1,333 ms
 ```
 
-The 48-bit payload is:
+The 32-bit payload is:
 
 | Bits | Field |
 | --- | --- |
-| 0–7 | Type |
-| 8–15 | Session |
-| 16–23 | Sequence. ACK/NAK carry the base sequence of the burst window. |
-| 24–31 | SACK bitmap. Bit `i` set means base sequence `+ i` was received. |
-| 32–35 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
-| 36–39 | Recommended next gear, 0–15 (v0.4 uses 0–8; Gear L is integer 0) |
-| 40–43 | Burst length, 1–8 |
-| 44–47 | Protocol version, transmitted as 5 for v0.5.0 |
+| 0–3 | Type nibble (see below) |
+| 4–11 | Session |
+| 12–19 | Arg: SACK for ACK/NAK/BREAK/CONACK, Seq for PING, else 0 |
+| 20–23 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
+| 24–27 | Recommended next gear, 0–15 (Gear L is integer 0) |
+| 28–31 | Protocol version, transmitted as 6 for v0.6.0 |
 
-Types:
+Type nibbles:
 
-| Type | Value |
-| --- | --- |
-| CONNECT | `0x10` |
-| CONACK | `0x11` |
-| ACK | `0x12` |
-| NAK | `0x13` |
-| PING | `0x14` |
-| DISC | `0x15` |
-| OVER | `0x17` |
-| BREAK | `0x18` |
+| Type | Nibble | Host value |
+| --- | --- | --- |
+| CONNECT | 0 | `0x10` |
+| CONACK | 1 | `0x11` |
+| ACK | 2 | `0x12` |
+| NAK | 3 | `0x13` |
+| PING | 4 | `0x14` |
+| DISC | 5 | `0x15` |
+| ID | 6 | `0x16` |
+| OVER | 7 | `0x17` |
+| BREAK | 8 | `0x18` |
+| DATA | 9 | `0x01` |
 
-The 48 bits are followed by CRC-16. The 64-bit block is encoded with a
-constraint-length-7 rate-1/2 convolutional code, generators octal
-`171, 133`, plus 6 tail bits, producing 140 coded bits. One zero pad bit
-fills the last 8-FSK symbol (141 bits, 47 symbols). Including the double
-chirp, a control frame is 10,944 samples (912 ms). The receiver uses soft
-Viterbi decoding on the first 140 LLRs. Positive LLR means bit 0.
+The 32 bits are followed by CRC-16 (`fec.CRC16Bits(payload[0:32])`). The
+48-bit block is encoded with the constraint-length-7 rate-1/4 convolutional
+code, generators octal `171, 165, 153, 133`, plus 6 tail bits, producing
+216 coded bits. Those bits are interleaved with 18 columns
+(`fec.Interleave(coded, 18)`).
+
+2300 Hz control OFDM uses 18 active bins with stride 2: `[16, 18, …, 50]`
+(750–2,343.75 Hz). The body is 38 OFDM symbols: 30 data + 8 pilots at
+indices `0, 5, 10, 15, 20, 25, 30, 35`. The 30 × 18 = 540 BPSK symbols are
+a 2.5× repetition of the 216 interleaved bits with a +6 bin cyclic shift
+per pass. 500 Hz mode uses bins 28..36 and twice as many symbols.
+
+The receiver soft-clips QRN, estimates a delay-domain denoised channel from
+pilots (`|τ| > 3.5 ms` taps zeroed), removes residual CFO from the
+pilot-to-pilot phase slope, interpolates `H` between pilots, MRC-combines
+soft bits, clips LLRs to `±12`, deinterleaves, and Viterbi-decodes.
+Positive LLR means bit 0. Failed frames whose preamble `S4 ≥ 18` may be
+Chase-combined with up to four observations from the last 10 s.
 
 Callsigns are not packed into the 48-bit control word. A listener that accepts
 CONNECT answers with CONACK using the session id from the caller. Host
@@ -544,7 +565,7 @@ Commands:
 | `DISCONNECT` | Orderly teardown |
 | `PING` | Send PING |
 | `ABORT` | Drop the session immediately |
-| `VERSION` | Report `VERSION 0.5.0` |
+| `VERSION` | Report `VERSION 0.6.0` |
 | `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports integer 0–8; Gear L is `GEAR 0`. |
 | `COMP ON\|OFF` | Enable or disable per-frame compression |
 | `PTT ON\|OFF` | Key or unkey the configured PTT controller |
@@ -561,6 +582,8 @@ CONNECTED <call>
 DISCONNECTED
 PTT ON
 PTT OFF
+BUSY ON
+BUSY OFF
 BUFFER <n>
 SNR <dB>
 GEAR <0..8>   (Gear L is reported as 0)

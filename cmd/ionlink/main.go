@@ -189,10 +189,8 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 		if err == nil && n > 0 {
 			eng.PushRX(rx[:n])
 		}
-		if !keyed && eng.Busy() {
-			time.Sleep(5 * time.Millisecond)
-			continue
-		}
+		// PullTX enforces listen-before-talk, including the replyTX exemption
+		// for CONACK/ACK/NAK and the StateDisconnecting exemption.
 		if tx := eng.PullTX(); len(tx) > 0 {
 			if !keyed {
 				_ = ctrl.SetPTT(true)

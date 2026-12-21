@@ -3,6 +3,7 @@ package phy
 import (
 	"math"
 
+	"github.com/e14tech/ionlink/internal/dsp"
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
@@ -21,7 +22,7 @@ func bitsPerTone(tones int) int {
 
 func fskFreq(tone, tones int) float64 {
 	spacing := 500.0 / float64(tones)
-	return proto.ChirpHzLo + (float64(tone)+0.5)*spacing
+	return proto.ChirpHzLo500 + (float64(tone)+0.5)*spacing
 }
 
 // gray maps a bitsPerTone-wide value onto a tone index.
@@ -44,7 +45,9 @@ func padFSKBits(bits []byte, bps int) []byte {
 
 // ModulateFSK generates constant-envelope M-FSK samples. tones must be 4, 8, or 16.
 // bits are packed MSB-first into Gray-coded symbols; a short tail is zero-padded.
-func ModulateFSK(bits []byte, tones, symSamp int, amp float64) []float64 {
+// rms is the target RMS, matching the chirp and OFDM gears. A sine of RMS rms
+// has peak rms*sqrt(2).
+func ModulateFSK(bits []byte, tones, symSamp int, rms float64) []float64 {
 	bps := bitsPerTone(tones)
 	if bps == 0 || symSamp <= 0 {
 		return nil
@@ -54,6 +57,7 @@ func ModulateFSK(bits []byte, tones, symSamp int, amp float64) []float64 {
 	out := make([]float64, nsym*symSamp)
 	phase := 0.0
 	mask := (1 << bps) - 1
+	peak := rms * math.Sqrt2
 	for s := 0; s < nsym; s++ {
 		v := 0
 		for b := 0; b < bps; b++ {
@@ -63,7 +67,7 @@ func ModulateFSK(bits []byte, tones, symSamp int, amp float64) []float64 {
 		f := fskFreq(tone, tones)
 		w := 2 * math.Pi * f / float64(proto.SampleRate)
 		for n := 0; n < symSamp; n++ {
-			out[s*symSamp+n] = amp * math.Sin(phase)
+			out[s*symSamp+n] = peak * math.Sin(phase)
 			phase += w
 		}
 	}
@@ -96,21 +100,33 @@ func DemodFSK(samples []float64, tones, symSamp int) []float64 {
 	energy := make([]float64, tones)
 	metric := make([]float64, tones)
 	nVals := 1 << bps
+	clipped := dsp.SoftClipQRN(samples)
+	allE := make([]float64, 0, nsym*tones)
+	frameE := make([][]float64, nsym)
 	for s := 0; s < nsym; s++ {
-		seg := samples[s*symSamp : (s+1)*symSamp]
-		var noise float64
+		seg := clipped[s*symSamp : (s+1)*symSamp]
+		row := make([]float64, tones)
 		for t := 0; t < tones; t++ {
-			energy[t] = goertzel(seg, fskFreq(t, tones))
-			noise += energy[t]
+			row[t] = goertzel(seg, fskFreq(t, tones))
+			allE = append(allE, row[t])
 		}
-		noise /= float64(tones)
-		if noise < 1e-18 {
-			noise = 1e-18
-		}
+		frameE[s] = row
+	}
+	n0 := dsp.Median(allE) / math.Ln2
+	if n0 < 1e-18 {
+		n0 = 1e-18
+	}
+	for s := 0; s < nsym; s++ {
+		copy(energy, frameE[s])
 		for t := 0; t < tones; t++ {
-			// Normalize by the mean tone energy so low-SNR LLRs stay scaled
-			// for the Viterbi decoder instead of collapsing toward zero.
-			metric[t] = energy[t] / noise
+			m := energy[t] / n0
+			// Cap impulse metrics. The ceiling is 40 so a full-RMS Gear L
+			// body (peak 0.20*sqrt(2)) keeps the runner-up tone below the
+			// clip; 20 tied that runner-up with the winner after WAV rounding.
+			if m > 40 {
+				m = 40
+			}
+			metric[t] = m
 		}
 		for b := 0; b < bps; b++ {
 			max0 := -1e30
@@ -127,7 +143,7 @@ func DemodFSK(samples []float64, tones, symSamp int) []float64 {
 					max1 = m
 				}
 			}
-			out[s*bps+b] = max0 - max1
+			out[s*bps+b] = 0.5 * (max0 - max1)
 		}
 	}
 	return out

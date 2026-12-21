@@ -1,6 +1,44 @@
 package dsp
 
-import "math"
+import (
+	"math"
+	"sync"
+)
+
+type fftPlan struct {
+	rev []int32
+	tw  []complex128 // tw[k] = exp(-2πjk/n), k < n/2
+}
+
+var fftPlans sync.Map // int -> *fftPlan
+
+func planFor(n int) *fftPlan {
+	if p, ok := fftPlans.Load(n); ok {
+		return p.(*fftPlan)
+	}
+	p := &fftPlan{rev: make([]int32, n), tw: make([]complex128, n/2)}
+	bits := 0
+	for 1<<bits < n {
+		bits++
+	}
+	for i := 0; i < n; i++ {
+		r := 0
+		for b := 0; b < bits; b++ {
+			if i&(1<<b) != 0 {
+				r |= 1 << (bits - 1 - b)
+			}
+		}
+		p.rev[i] = int32(r)
+	}
+	for k := range p.tw {
+		ang := -2 * math.Pi * float64(k) / float64(n)
+		p.tw[k] = complex(math.Cos(ang), math.Sin(ang))
+	}
+	if n <= 1<<20 {
+		fftPlans.Store(n, p)
+	}
+	return p
+}
 
 // FFT computes an in-place radix-2 Cooley–Tukey FFT. len(x) must be a power of two.
 func FFT(x []complex128) {
@@ -11,31 +49,24 @@ func FFT(x []complex128) {
 	if n&(n-1) != 0 {
 		panic("dsp.FFT: length must be a power of two")
 	}
-	// Bit-reversal permutation.
-	j := 0
-	for i := 1; i < n; i++ {
-		bit := n >> 1
-		for j&bit != 0 {
-			j ^= bit
-			bit >>= 1
-		}
-		j ^= bit
-		if i < j {
+	p := planFor(n)
+	for i, r := range p.rev {
+		if j := int(r); i < j {
 			x[i], x[j] = x[j], x[i]
 		}
 	}
+	tw := p.tw
 	for length := 2; length <= n; length <<= 1 {
 		half := length >> 1
-		ang := -2 * math.Pi / float64(length)
-		wlen := complex(math.Cos(ang), math.Sin(ang))
+		step := n / length
 		for i := 0; i < n; i += length {
-			w := complex(1, 0)
-			for k := 0; k < half; k++ {
-				u := x[i+k]
-				v := x[i+k+half] * w
-				x[i+k] = u + v
-				x[i+k+half] = u - v
-				w *= wlen
+			a := x[i : i+half]
+			b := x[i+half : i+length]
+			for k := range a {
+				u := a[k]
+				v := b[k] * tw[k*step]
+				a[k] = u + v
+				b[k] = u - v
 			}
 		}
 	}
@@ -74,4 +105,40 @@ func NextPow2(n int) int {
 		p <<= 1
 	}
 	return p
+}
+
+// CZT evaluates X[k] = sum_n x[n]*exp(-j*(w0+k*dw)*n) for k in [0, m)
+// with Bluestein's chirp-z algorithm.
+func CZT(x []complex128, m int, w0, dw float64) []complex128 {
+	n := len(x)
+	if n == 0 || m <= 0 {
+		return make([]complex128, max(m, 0))
+	}
+	l := NextPow2(n + m - 1)
+	a := make([]complex128, l)
+	for i, v := range x {
+		fi := float64(i)
+		a[i] = v * Expj(-(w0*fi + 0.5*dw*fi*fi))
+	}
+	b := make([]complex128, l)
+	for t := 0; t < m; t++ {
+		ft := float64(t)
+		b[t] = Expj(0.5 * dw * ft * ft)
+	}
+	for t := 1; t < n; t++ {
+		ft := float64(t)
+		b[l-t] = Expj(0.5 * dw * ft * ft)
+	}
+	FFT(a)
+	FFT(b)
+	for i := range a {
+		a[i] *= b[i]
+	}
+	IFFT(a)
+	out := make([]complex128, m)
+	for k := 0; k < m; k++ {
+		fk := float64(k)
+		out[k] = a[k] * Expj(-0.5*dw*fk*fk)
+	}
+	return out
 }

@@ -1,11 +1,36 @@
-// Package sync generates and detects the IonLink 80 ms up/down chirp preamble.
+// Package sync generates and detects the IonLink LFM chirp preambles.
 package sync
 
 import (
+	"fmt"
 	"math"
+	"sync"
 
 	"github.com/e14tech/ionlink/internal/dsp"
 	"github.com/e14tech/ionlink/internal/proto"
+)
+
+// CFAR scores are matched-filter powers normalised by the buffer median.
+// The template is the transmitted real chirp mixed to baseband, so the
+// delay-Doppler peak that CFO recovery uses stays intact. Noise S2 maxima
+// on a short buffer sit near 40–55, and a −14 dB chirp is often only a
+// little above that, so the lock floor stays at the original 15/22 and
+// longer buffers raise the floor with the log of the search length.
+const (
+	cfarS2      = 15.0
+	cfarS4      = 22.0
+	lowS2       = 15.0
+	lowS4       = 22.0
+	refPos2     = 1561 // S2 offsets in the −14 dB timing buffer
+	refPos4     = 1561
+	slopeS2     = 28.0 // long buffers see noise-median CFAR, so the floor rises fast
+	slopeS4     = 32.0
+	cfarS2copy2 = 6.0 // each copy of a double chirp
+	halfGate    = 4.0 // per-half floor for a single-chirp S2 pair
+	s4HalfGate  = 2.0 // per-half floor inside S4, so one faded half cannot veto it
+	copyLagTol  = 6   // ±3 Hz: both copies of one preamble share the CFO lag
+	lagNarrow   = 60
+	lagWide     = 800 // ±200 Hz on the 500 Hz chirp (d ≈ 3.84 samples/Hz)
 )
 
 // Result is a successful preamble detection.
@@ -13,14 +38,15 @@ type Result struct {
 	Offset int     // sample index of chirp start (first copy for a double chirp)
 	CFOHz  float64 // coarse carrier-frequency offset
 	SNRDb  float64 // estimated SNR in dB (2.5 kHz reference, approximate)
-	Peak   float64 // normalized correlation peak
+	Peak   float64 // CFAR combined score (S4 for control, S2 for data)
 	Found  bool
 	Copy   int // 0 = first/only chirp, 1 = second copy of a control double-chirp
 	Double bool
+	BW     int // 500 or 2300 chirp band that locked
+	thr    float64
 }
 
 func chirpPhase(n, nSamp int, f0, f1 float64) float64 {
-	// Linear chirp phase: integral of 2*pi*f(t).
 	t := float64(n) / float64(proto.SampleRate)
 	T := float64(nSamp) / float64(proto.SampleRate)
 	k := (f1 - f0) / T
@@ -35,20 +61,37 @@ func genChirp(nSamp int, f0, f1, amp float64) []float64 {
 	return out
 }
 
-// UpChirp returns the 40 ms 1250→1750 Hz chirp.
+// UpChirp returns the 80 ms 1000→2000 Hz chirp.
 func UpChirp(amp float64) []float64 {
-	return genChirp(proto.ChirpHalfSamp, proto.ChirpHzLo, proto.ChirpHzHi, amp)
+	return UpChirpBW(amp, 2300)
 }
 
-// DownChirp returns the 40 ms 1750→1250 Hz chirp.
+// DownChirp returns the 80 ms 2000→1000 Hz chirp.
 func DownChirp(amp float64) []float64 {
-	return genChirp(proto.ChirpHalfSamp, proto.ChirpHzHi, proto.ChirpHzLo, amp)
+	return DownChirpBW(amp, 2300)
 }
 
-// Preamble returns the concatenated 80 ms up+down chirp, RMS-normalized to amp.
+// UpChirpBW returns the 80 ms up-chirp for bandwidth 500 or 2300.
+func UpChirpBW(amp float64, bw int) []float64 {
+	lo, hi := proto.ChirpBand(bw)
+	return genChirp(proto.ChirpHalfSamp, lo, hi, amp)
+}
+
+// DownChirpBW returns the 80 ms down-chirp for bandwidth 500 or 2300.
+func DownChirpBW(amp float64, bw int) []float64 {
+	lo, hi := proto.ChirpBand(bw)
+	return genChirp(proto.ChirpHalfSamp, hi, lo, amp)
+}
+
+// Preamble returns the 160 ms up+down chirp, RMS-normalized to amp.
 func Preamble(amp float64) []float64 {
-	up := UpChirp(1)
-	dn := DownChirp(1)
+	return PreambleBW(amp, 2300)
+}
+
+// PreambleBW returns the 160 ms data-frame preamble for bw 500 or 2300.
+func PreambleBW(amp float64, bw int) []float64 {
+	up := UpChirpBW(1, bw)
+	dn := DownChirpBW(1, bw)
 	out := make([]float64, 0, proto.ChirpSamples)
 	out = append(out, up...)
 	out = append(out, dn...)
@@ -56,54 +99,78 @@ func Preamble(amp float64) []float64 {
 	return out
 }
 
-// DoublePreamble returns two back-to-back 80 ms chirps (160 ms) for control frames.
+// DoublePreamble returns two back-to-back 160 ms chirps (320 ms) for control frames.
 func DoublePreamble(amp float64) []float64 {
-	one := Preamble(amp)
+	return DoublePreambleBW(amp, 2300)
+}
+
+// DoublePreambleBW returns the 320 ms control preamble for bw 500 or 2300.
+func DoublePreambleBW(amp float64, bw int) []float64 {
+	one := PreambleBW(amp, bw)
 	out := make([]float64, 0, proto.CtrlChirpSamples)
 	out = append(out, one...)
 	out = append(out, one...)
 	return out
 }
 
+var (
+	tmplMu    sync.Mutex
+	tmplCache = map[string][]complex128{}
+)
+
 func basebandChirp(nSamp int, f0, f1 float64) []complex128 {
+	key := fmt.Sprintf("%d:%.1f:%.1f", nSamp, f0, f1)
+	tmplMu.Lock()
+	if t, ok := tmplCache[key]; ok {
+		tmplMu.Unlock()
+		return t
+	}
+	tmplMu.Unlock()
 	out := make([]complex128, nSamp)
 	for n := 0; n < nSamp; n++ {
-		// Passband chirp is sin(); mix-down by 1500 Hz yields a complex tone.
-		ph := chirpPhase(n, nSamp, f0, f1) - 2*math.Pi*proto.CenterHz*float64(n)/float64(proto.SampleRate)
+		// Real passband chirp mixed to baseband, matching the transmitted
+		// preamble. The analytic form rejects the correlation image and
+		// loses the delay-Doppler peak that CFO recovery depends on.
 		out[n] = complex(math.Sin(chirpPhase(n, nSamp, f0, f1)), 0) * dsp.Expj(-2*math.Pi*proto.CenterHz*float64(n)/float64(proto.SampleRate))
-		_ = ph
 	}
+	tmplMu.Lock()
+	tmplCache[key] = out
+	tmplMu.Unlock()
 	return out
 }
 
-func magCorr(c []complex128) []float64 {
+func powerCorr(c []complex128) []float64 {
 	out := make([]float64, len(c))
 	for i, v := range c {
-		out[i] = dsp.Mag(v)
+		out[i] = dsp.Mag2(v)
 	}
 	return out
 }
 
-func localEnergyC(x []complex128, off, n int) float64 {
-	if off < 0 || off+n > len(x) {
-		return 1
+func cfarNorm(p []float64) []float64 {
+	out := make([]float64, len(p))
+	if len(p) == 0 {
+		return out
 	}
-	var s float64
-	for i := 0; i < n; i++ {
-		s += dsp.Mag2(x[off+i])
+	n0 := dsp.Median(p) / math.Ln2
+	// A buffer that is mostly silence has a near-zero median. Dividing by
+	// that floor turns sidelobes into huge false chirp scores.
+	maxP := 0.0
+	for _, v := range p {
+		if v > maxP {
+			maxP = v
+		}
 	}
-	if s == 0 {
-		return 1
+	if floor := maxP * 1e-3; n0 < floor {
+		n0 = floor
 	}
-	return s
-}
-
-func tmplEnergyC(t []complex128) float64 {
-	var s float64
-	for _, v := range t {
-		s += dsp.Mag2(v)
+	if n0 < 1e-18 {
+		n0 = 1e-18
 	}
-	return s
+	for i, v := range p {
+		out[i] = v / n0
+	}
+	return out
 }
 
 // downChirpWindow returns the inclusive corrDn index range searched for the
@@ -128,435 +195,630 @@ func downChirpWindow(i, corrLen, maxShift int) (lo, hi int, ok bool) {
 	return lo, hi, true
 }
 
-func peakIndex(corr []float64, lo, hi int) (int, float64) {
-	if len(corr) == 0 {
-		return 0, 0
-	}
-	if lo < 0 {
-		lo = 0
-	}
-	if hi >= len(corr) {
-		hi = len(corr) - 1
-	}
-	if lo > hi {
-		return 0, 0
-	}
-	idx := lo
-	val := corr[lo]
-	for j := lo + 1; j <= hi; j++ {
-		if corr[j] > val {
-			val = corr[j]
-			idx = j
-		}
-	}
-	return idx, val
+type chirpScore struct {
+	i, d    int
+	s2, s4  float64
+	s2copy2 float64
+	bw      int
 }
 
-// Detect slides complex baseband matched filters for the up and down chirps.
-// Peak difference yields coarse CFO; peak average yields sample timing.
-func Detect(samples []float64, minPeak float64) Result {
-	need := proto.ChirpSamples
-	if len(samples) < need {
-		return Result{}
+// chirpSpectrum returns the conjugate FFT of a baseband chirp template
+// zero-padded to nfft, cached per template and size.
+func chirpSpectrum(nSamp int, f0, f1 float64, nfft int) []complex128 {
+	key := fmt.Sprintf("spec:%d:%.1f:%.1f:%d", nSamp, f0, f1, nfft)
+	specMu.Lock()
+	s, ok := specCache[key]
+	specMu.Unlock()
+	if ok {
+		return s
 	}
-	bb := dsp.MixDown(samples, float64(proto.SampleRate), proto.CenterHz)
-	up := basebandChirp(proto.ChirpHalfSamp, proto.ChirpHzLo, proto.ChirpHzHi)
-	dn := basebandChirp(proto.ChirpHalfSamp, proto.ChirpHzHi, proto.ChirpHzLo)
-	corrUp := magCorr(dsp.CorrelateComplex(bb, up))
-	corrDn := magCorr(dsp.CorrelateComplex(bb, dn))
-	if len(corrUp) == 0 || len(corrDn) == 0 {
-		return Result{}
+	t := basebandChirp(nSamp, f0, f1)
+	s = make([]complex128, nfft)
+	copy(s, t)
+	dsp.FFT(s)
+	for i, v := range s {
+		s[i] = dsp.Conj(v)
 	}
-	upE := math.Sqrt(tmplEnergyC(up))
-	dnE := math.Sqrt(tmplEnergyC(dn))
-
-	const maxShift = 280
-	bestScore := 0.0
-	bestUp, bestDn := 0, 0
-	bestNorm := 0.0
-
-	// Coarse stride search, then local refine. CFO of ±250 Hz shifts each
-	// chirp peak by up to ~240 samples, so the down-chirp window is wide.
-	stride := 4
-	scoreAt := func(i int) (score, norm float64, dnI int, ok bool) {
-		lo, hi, windowOK := downChirpWindow(i, len(corrDn), maxShift)
-		if !windowOK {
-			return 0, 0, 0, false
-		}
-		dnI, dnA := peakIndex(corrDn, lo, hi)
-		upN := 0.0
-		dnN := 0.0
-		if i+len(up) <= len(bb) {
-			upN = corrUp[i] / (upE*math.Sqrt(localEnergyC(bb, i, len(up))) + 1e-12)
-		}
-		if dnI+len(dn) <= len(bb) {
-			dnN = dnA / (dnE*math.Sqrt(localEnergyC(bb, dnI, len(dn))) + 1e-12)
-		}
-		return upN + dnN, 0.5 * (upN + dnN), dnI, true
-	}
-	for i := 0; i < len(corrUp); i += stride {
-		score, norm, dnI, ok := scoreAt(i)
-		if !ok {
-			continue
-		}
-		if score > bestScore {
-			bestScore = score
-			bestUp = i
-			bestDn = dnI
-			bestNorm = norm
-		}
-	}
-	// Local refine around the coarse up index. The same down-chirp window
-	// clamp used above is required: near the tail, lo can exceed len(corrDn)-1.
-	for i := bestUp - stride; i <= bestUp+stride; i++ {
-		if i < 0 || i >= len(corrUp) {
-			continue
-		}
-		score, norm, dnI, ok := scoreAt(i)
-		if !ok {
-			continue
-		}
-		if score > bestScore {
-			bestScore = score
-			bestUp = i
-			bestDn = dnI
-			bestNorm = norm
-		}
-	}
-
-	peak := bestNorm
-	// Boost a weak control preamble by non-coherently summing the other
-	// 80 ms copy before the lock threshold. Search itself stays single-chirp
-	// so a later unrelated preamble cannot steal an earlier lock.
-	if startGuess := (bestUp + bestDn - proto.ChirpHalfSamp) / 2; startGuess >= 0 {
-		peak = boostFromScores(scoreAt, bestUp, peak)
-	}
-	if peak < minPeak {
-		return Result{Peak: peak}
-	}
-	// A sharp chirp can sit between stride-4 samples. If the coarse lock
-	// is only moderate, rescan every sample before accepting it.
-	if bestNorm < 0.75 {
-		for i := 0; i < len(corrUp); i++ {
-			score, norm, dnI, ok := scoreAt(i)
-			if !ok {
-				continue
-			}
-			if score > bestScore {
-				bestScore = score
-				bestUp = i
-				bestDn = dnI
-				bestNorm = norm
-			}
-		}
-		peak = bestNorm
-		if startGuess := (bestUp + bestDn - proto.ChirpHalfSamp) / 2; startGuess >= 0 {
-			peak = boostFromScores(scoreAt, bestUp, peak)
-		}
-	}
-
-	start := (bestUp + bestDn - proto.ChirpHalfSamp) / 2
-	if start < 0 {
-		start = 0
-	}
-	if start >= len(samples) {
-		start = len(samples) - 1
-	}
-
-	// n_up = start + 0.96*cfo, n_dn = start + 480 - 0.96*cfo
-	// n_dn - n_up = 480 - 1.92*cfo  => cfo = (delta - 480) / -1.92
-	// Empirical check: positive receive CFO advances the up-chirp peak.
-	delta := float64(bestDn - bestUp)
-	cfo := (delta - float64(proto.ChirpHalfSamp)) / 1.92
-	cfo = refineCFO(samples, start, cfo)
-
-	// Large CFO (±150–250 Hz) weakens the uncompensated matched filter.
-	// Re-search timing and CFO on a local grid around the coarse lock.
-	if peak < 0.80 || math.Abs(cfo) > 120 {
-		start, cfo, peak = searchTimingCFO(samples, start, cfo, peak)
-	}
-
-	// A weak lock on a long buffer is often a false peak inside FSK
-	// payload. Re-scan the whole buffer for the true chirp pair. On
-	// control-length captures a usable lock (peak ≥ 0.50) is kept so live
-	// streaming does not pay a multi-second global search.
-	if peak < 0.55 {
-		long := len(samples) > 4*proto.ChirpSamples
-		if !long || peak < 0.50 {
-			if gs, gcfo, _, ok := globalSearch(samples); ok {
-				// Compare both locks with the same analytic peak metric.
-				// Replacing whenever peak < 0.50 let a 0.08 candidate
-				// overwrite a valid 0.45 lock and then drop below minPeak.
-				local := candidatePeak(samples, start, cfo)
-				glob := candidatePeak(samples, gs, gcfo)
-				replace := glob > local
-				// A weak lock with an impossible CFO may yield to a global
-				// candidate that is above threshold and inside the ±200 Hz
-				// search window. Never replace a lock with a weaker peak
-				// that would then fall below minPeak.
-				if !replace && peak < 0.50 && glob >= 0.10 && math.Abs(cfo) > 180 && math.Abs(gcfo) <= 180 {
-					replace = true
-				}
-				if replace && glob >= 0.10 {
-					start, cfo, peak = gs, gcfo, glob
-				}
-			}
-		}
-	}
-
-	if start < 0 {
-		start = 0
-	}
-	if start >= len(samples) {
-		start = len(samples) - 1
-	}
-
-	snr := estimateSNR(samples, start, cfo, peak)
-
-	res := Result{
-		Offset: start,
-		CFOHz:  cfo,
-		SNRDb:  snr,
-		Peak:   peak,
-		Found:  peak >= minPeak,
-	}
-	if res.Found {
-		res = resolveDoubleChirp(samples, res)
-	}
-	return res
+	specMu.Lock()
+	specCache[key] = s
+	specMu.Unlock()
+	return s
 }
 
-// DetectCandidates returns up to maxN local chirp peaks from a rolling
-// correlation over the newest audio, using a local correlation-floor threshold.
-func DetectCandidates(samples []float64, minPeak float64, maxN int) []Result {
-	if maxN <= 0 {
-		maxN = 4
+var (
+	specMu    sync.Mutex
+	specCache = map[string][]complex128{}
+)
+
+// matchedPower returns |sum_k bb[i+k]*conj(tmpl[k])|^2 for every full
+// overlap i, for the up and down chirp templates, from one forward FFT.
+func matchedPower(bb []complex128, bw int) (pUp, pDn []float64) {
+	half := proto.ChirpHalfSamp
+	n := len(bb) - half + 1
+	if n <= 0 {
+		return nil, nil
 	}
-	need := proto.ChirpSamples
-	if len(samples) < need {
-		return nil
-	}
-	// Roll over the newest ~2 s so 30 ms streaming chunks stay cheap.
-	// Whole-frame bulk RX uses Detect on the full buffer instead.
-	win := samples
-	base := 0
-	maxWin := proto.SampleRate/2 + proto.CtrlChirpSamples
-	if len(win) > maxWin {
-		base = len(win) - maxWin
-		win = win[base:]
-	}
-	bb := dsp.MixDown(win, float64(proto.SampleRate), proto.CenterHz)
-	up := basebandChirp(proto.ChirpHalfSamp, proto.ChirpHzLo, proto.ChirpHzHi)
-	dn := basebandChirp(proto.ChirpHalfSamp, proto.ChirpHzHi, proto.ChirpHzLo)
-	corrUp := magCorr(dsp.CorrelateComplex(bb, up))
-	corrDn := magCorr(dsp.CorrelateComplex(bb, dn))
-	if len(corrUp) == 0 || len(corrDn) == 0 {
-		return nil
-	}
-	upE := math.Sqrt(tmplEnergyC(up))
-	dnE := math.Sqrt(tmplEnergyC(dn))
-	const maxShift = 280
-	scoreAt := func(i int) (norm float64, ok bool) {
-		lo, hi, windowOK := downChirpWindow(i, len(corrDn), maxShift)
-		if !windowOK {
-			return 0, false
+	lo, hi := proto.ChirpBand(bw)
+	nfft := dsp.NextPow2(len(bb))
+	sig := make([]complex128, nfft)
+	copy(sig, bb)
+	dsp.FFT(sig)
+	run := func(spec []complex128) []float64 {
+		x := make([]complex128, nfft)
+		for i := range x {
+			x[i] = sig[i] * spec[i]
 		}
-		dnI, dnA := peakIndex(corrDn, lo, hi)
-		upN, dnN := 0.0, 0.0
-		if i+len(up) <= len(bb) {
-			upN = corrUp[i] / (upE*math.Sqrt(localEnergyC(bb, i, len(up))) + 1e-12)
-		}
-		if dnI+len(dn) <= len(bb) {
-			dnN = dnA / (dnE*math.Sqrt(localEnergyC(bb, dnI, len(dn))) + 1e-12)
-		}
-		return 0.5 * (upN + dnN), true
+		dsp.IFFT(x)
+		return powerCorr(x[:n])
 	}
-	type peak struct {
-		i    int
-		norm float64
-	}
-	var peaks []peak
-	stride := 4
-	floor := minPeak
-	// Local correlation floor: median-ish of strided scores, then raise to minPeak.
-	var scores []float64
-	for i := 0; i < len(corrUp); i += stride {
-		n, ok := scoreAt(i)
-		if ok {
-			scores = append(scores, n)
+	pUp = run(chirpSpectrum(half, lo, hi, nfft))
+	pDn = run(chirpSpectrum(half, hi, lo, nfft))
+	return pUp, pDn
+}
+
+// windowMax returns, for each i in [0,n), the maximum of v over
+// j in [i+off-maxLag, i+off+maxLag] clipped to v, and the leftmost j that
+// reaches it. An empty or all -Inf window reports -Inf and j = -1.
+func windowMax(v []float64, n, off, maxLag int) ([]float64, []int) {
+	best := make([]float64, n)
+	arg := make([]int, n)
+	dq := make([]int, 0, 2*maxLag+2)
+	head, next := 0, 0
+	last := len(v) - 1
+	for i := 0; i < n; i++ {
+		lo := i + off - maxLag
+		if lo < 0 {
+			lo = 0
 		}
-	}
-	if len(scores) > 0 {
-		sorted := append([]float64(nil), scores...)
-		for i := 1; i < len(sorted); i++ {
-			j := i
-			for j > 0 && sorted[j] < sorted[j-1] {
-				sorted[j], sorted[j-1] = sorted[j-1], sorted[j]
-				j--
+		hi := i + off + maxLag
+		if hi > last {
+			hi = last
+		}
+		if next < lo {
+			next = lo
+		}
+		for ; next <= hi; next++ {
+			for len(dq) > head && v[dq[len(dq)-1]] < v[next] {
+				dq = dq[:len(dq)-1]
 			}
+			dq = append(dq, next)
 		}
-		med := sorted[len(sorted)/2]
-		if med+0.08 > floor {
-			floor = med + 0.08
+		for head < len(dq) && dq[head] < lo {
+			head++
+		}
+		if head > 4096 {
+			dq = append(dq[:0], dq[head:]...)
+			head = 0
+		}
+		if head < len(dq) && !math.IsInf(v[dq[head]], -1) {
+			best[i], arg[i] = v[dq[head]], dq[head]
+		} else {
+			best[i], arg[i] = math.Inf(-1), -1
 		}
 	}
-	for i := 0; i < len(corrUp); i += stride {
-		n, ok := scoreAt(i)
-		if !ok || n < floor {
+	return best, arg
+}
+
+// pairSum returns sDn[j] + sDn[j+2*half] (copy #2 down-chirp aligned with
+// copy #1), or -Inf where copy #2 falls off the buffer or fails the gate.
+func pairSum(sDn []float64, gate float64) []float64 {
+	off := 2 * proto.ChirpHalfSamp
+	out := make([]float64, len(sDn))
+	for j := range out {
+		j2 := j + off
+		if j2 >= len(sDn) || sDn[j] < gate || sDn[j2] < gate {
+			out[j] = math.Inf(-1)
 			continue
 		}
-		// Local max in ±stride.
-		local := true
-		for _, d := range []int{-stride, stride} {
-			j := i + d
-			if j < 0 || j >= len(corrUp) {
-				continue
-			}
-			m, ok2 := scoreAt(j)
-			if ok2 && m > n {
-				local = false
-				break
-			}
-		}
-		if local {
-			peaks = append(peaks, peak{i: i, norm: n})
-		}
+		out[j] = sDn[j] + sDn[j2]
 	}
-	// Strongest first.
-	for i := 0; i < len(peaks); i++ {
-		for j := i + 1; j < len(peaks); j++ {
-			if peaks[j].norm > peaks[i].norm {
-				peaks[i], peaks[j] = peaks[j], peaks[i]
-			}
-		}
-	}
-	var out []Result
-	used := make([]int, 0, maxN)
-	for _, p := range peaks {
-		if len(out) >= maxN {
-			break
-		}
-		off := p.i
-		// Refine ±stride.
-		bestI, bestN := off, p.norm
-		for i := off - stride; i <= off+stride; i++ {
-			if i < 0 || i >= len(corrUp) {
-				continue
-			}
-			n, ok := scoreAt(i)
-			if ok && n > bestN {
-				bestI, bestN = i, n
-			}
-		}
-		dup := false
-		for _, u := range used {
-			if absIntSync(bestI-u) < proto.ChirpHalfSamp {
-				dup = true
-				break
-			}
-		}
-		boosted := boostFromScoreAt(scoreAt, bestI, bestN)
-		if dup || boosted < minPeak {
-			continue
-		}
-		bestN = boosted
-		used = append(used, bestI)
-		_, _, dnI, _ := func() (float64, float64, int, bool) {
-			lo, hi, windowOK := downChirpWindow(bestI, len(corrDn), maxShift)
-			if !windowOK {
-				return 0, 0, bestI + proto.ChirpHalfSamp, false
-			}
-			dnI, _ := peakIndex(corrDn, lo, hi)
-			return 0, 0, dnI, true
-		}()
-		start := (bestI + dnI - proto.ChirpHalfSamp) / 2
-		if start < 0 {
-			start = 0
-		}
-		delta := float64(dnI - bestI)
-		cfo := (delta - float64(proto.ChirpHalfSamp)) / 1.92
-		r := Result{
-			Offset: start + base,
-			CFOHz:  cfo,
-			Peak:   bestN,
-			Found:  bestN >= minPeak,
-			SNRDb:  estimateSNR(samples, start+base, cfo, bestN),
-		}
-		if r.Found {
-			r = resolveDoubleChirp(samples, r)
-			out = append(out, r)
+	return out
+}
+
+func gated(v []float64, gate float64) []float64 {
+	out := make([]float64, len(v))
+	for i, x := range v {
+		if x < gate {
+			out[i] = math.Inf(-1)
+		} else {
+			out[i] = x
 		}
 	}
 	return out
 }
 
-func boostFromScores(scoreAt func(int) (float64, float64, int, bool), up int, peak float64) float64 {
-	best := 0.0
-	for _, off := range []int{up - proto.ChirpSamples, up + proto.ChirpSamples} {
-		if off < 0 {
+func scoreBuffer(samples []float64, bw, maxLag int) (best4, best2 chirpScore, sUp, sDn []float64) {
+	need := proto.ChirpHalfSamp
+	if len(samples) < 2*need {
+		return chirpScore{}, chirpScore{}, nil, nil
+	}
+	clipped := dsp.SoftClipQRN(samples)
+	bb := dsp.MixDown(clipped, float64(proto.SampleRate), proto.CenterHz)
+	pUp, pDn := matchedPower(bb, bw)
+	if len(pUp) == 0 || len(pDn) == 0 {
+		return chirpScore{}, chirpScore{}, nil, nil
+	}
+	sUp = cfarNorm(pUp)
+	sDn = cfarNorm(pDn)
+	half := proto.ChirpHalfSamp
+	best4.s4 = -1
+	best2.s2 = -1
+	best4.bw, best2.bw = bw, bw
+	last2 := len(sUp) - 1
+	// Full sample resolution: for each up-chirp index the best down-chirp
+	// lag is a sliding-window maximum, so the search is O(N) per buffer.
+	stride := 1
+	dnMax, dnArg := windowMax(gated(sDn, halfGate), len(sUp), half, maxLag)
+	pairMax, pairArg := windowMax(pairSum(sDn, s4HalfGate), len(sUp), half, maxLag)
+	for i := 0; i <= last2; i++ {
+		if sUp[i] >= halfGate {
+			if j := dnArg[i]; j >= 0 && !math.IsInf(dnMax[i], -1) {
+				if s2 := sUp[i] + sDn[j]; s2 > best2.s2 {
+					best2 = chirpScore{i: i, d: j - i - half, s2: s2, bw: bw}
+				}
+			}
+		}
+		i2 := i + 2*half
+		if sUp[i] < s4HalfGate || i2 >= len(sUp) || sUp[i2] < s4HalfGate {
 			continue
 		}
-		_, n, _, ok := scoreAt(off)
-		if ok && n > best {
-			best = n
+		if j := pairArg[i]; j >= 0 && !math.IsInf(pairMax[i], -1) {
+			j2 := j + 2*half
+			s2 := sUp[i] + sDn[j]
+			s2b := sUp[i2] + sDn[j2]
+			if s4 := s2 + s2b; s4 > best4.s4 {
+				best4 = chirpScore{i: i, d: j - i - half, s2: s2, s4: s4, s2copy2: s2b, bw: bw}
+			}
 		}
 	}
-	return combinePair(peak, best)
+	// Local refine around the coarse peaks.
+	refine := func(sc chirpScore, control bool) chirpScore {
+		if sc.s2 < 0 && sc.s4 < 0 {
+			return sc
+		}
+		best := sc
+		for i := sc.i - stride; i <= sc.i+stride; i++ {
+			if i < 0 || i > last2 {
+				continue
+			}
+			for d := sc.d - 2; d <= sc.d+2; d++ {
+				j := i + half + d
+				gate := halfGate
+				if control {
+					gate = s4HalfGate
+				}
+				if j < 0 || j >= len(sDn) || sUp[i] < gate || sDn[j] < gate {
+					continue
+				}
+				s2 := sUp[i] + sDn[j]
+				if !control && s2 > best.s2 {
+					best = chirpScore{i: i, d: d, s2: s2, bw: bw}
+				}
+				if control {
+					i2 := i + 2*half
+					j2 := i2 + half + d
+					if i2 < len(sUp) && j2 >= 0 && j2 < len(sDn) && sUp[i2] >= gate && sDn[j2] >= gate {
+						s2b := sUp[i2] + sDn[j2]
+						s4 := s2 + s2b
+						if s4 > best.s4 {
+							best = chirpScore{i: i, d: d, s2: s2, s4: s4, s2copy2: s2b, bw: bw}
+						}
+					}
+				}
+			}
+		}
+		return best
+	}
+	best2 = refine(best2, false)
+	best4 = refine(best4, true)
+	return best4, best2, sUp, sDn
 }
 
-func boostFromScoreAt(scoreAt func(int) (float64, bool), up int, peak float64) float64 {
-	best := 0.0
-	for _, off := range []int{up - proto.ChirpSamples, up + proto.ChirpSamples} {
-		if off < 0 {
+// thresholds holds the S2/S4 lock thresholds for one correlation buffer.
+type thresholds struct {
+	s2, s4 float64
+}
+
+// searchThresh returns thresholds for a buffer with nPos up-chirp offsets,
+// keeping the noise false-lock probability per call roughly constant.
+// minPeak >= 1 overrides both.
+func searchThresh(minPeak float64, nPos int) thresholds {
+	if minPeak >= 1 {
+		return thresholds{s2: minPeak, s4: minPeak}
+	}
+	scale := func(base float64, n, ref int, slope, cap float64) float64 {
+		if n <= ref {
+			return base
+		}
+		t := base + slope*math.Log(float64(n)/float64(ref))
+		if t > cap {
+			t = cap
+		}
+		return t
+	}
+	return thresholds{
+		s2: scale(cfarS2, nPos, refPos2, slopeS2, 120),
+		s4: scale(cfarS4, nPos, refPos4, slopeS4, 160),
+	}
+}
+
+func resultFromScore(samples []float64, sc chirpScore, control bool, th thresholds) Result {
+	half := proto.ChirpHalfSamp
+	start := sc.i + sc.d/2
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(samples) {
+		start = len(samples) - 1
+	}
+	bwHz := proto.ChirpBandwidthHz(sc.bw)
+	cfo := float64(sc.d) * bwHz / (2 * float64(half))
+	span := proto.ChirpSamples
+	if control {
+		span = proto.CtrlChirpSamples
+	}
+	cfo = refineCFOSpan(samples, start, cfo, span, sc.bw)
+	if !control && sc.s2 < 90 {
+		start, cfo = refineTimingCFO(samples, start, cfo, span, sc.bw)
+	}
+	if start < 0 {
+		start = 0
+	}
+	peak := sc.s2
+	found := sc.s2 >= th.s2
+	dbl := false
+	thr := th.s2
+	if control {
+		peak = sc.s4
+		thr = th.s4
+		found = sc.s4 >= th.s4
+		dbl = found && sc.s2copy2 >= cfarS2copy2 && sc.s2copy2 >= 0.35*sc.s2
+	}
+	snr := estimateSNR(samples, start, cfo, peak, sc.bw, span)
+	return Result{
+		Offset: start,
+		CFOHz:  cfo,
+		SNRDb:  snr,
+		Peak:   peak,
+		Found:  found,
+		Double: dbl,
+		BW:     sc.bw,
+		thr:    thr,
+	}
+}
+
+// Detect slides CFAR-normalised matched filters and combines chirp halves
+// before thresholding. Control frames use the 320 ms double chirp (S4);
+// data frames use the 160 ms single chirp (S2).
+func Detect(samples []float64, minPeak float64) Result {
+	best := detectOnce(samples, minPeak)
+	if best.Found && math.Abs(best.CFOHz) > 250 {
+		best.Found = false
+	}
+	// A chirp at sample 0 with large CFO can push the up-peak off the
+	// front of the buffer, and the uncorrected score then sits below the
+	// lock floor. Retry the trial derotations on that near miss.
+	near := best.thr
+	if near <= 0 {
+		near = cfarS2
+	}
+	// A noise maximum sits well below the long-buffer floor. Retry only a
+	// score that nearly locked, or the gear-CFO case never reaches the floor.
+	if best.Found && best.Offset < proto.ChirpHalfSamp && math.Abs(best.CFOHz) > 40 {
+		best = retryCFO(samples, minPeak, best, false)
+	} else if !best.Found && best.thr > 0 && best.thr < 40 && best.Peak >= 0.5*best.thr {
+		// Short buffers keep the original near-miss retry. Their CFAR scores
+		// are compressed, and −14 dB sometimes locks only after derotation.
+		best = retryCFO(samples, minPeak, best, false)
+	} else if !best.Found && best.thr >= 40 && best.Peak >= 0.40*best.thr {
+		// A frame that starts at sample 0 with large CFO scores below the
+		// long-buffer floor, and the best miss is often a later sidelobe.
+		// Trial derotation of the prefix is enough to recover it. The long
+		// threshold keeps a noise prefix from locking.
+		best = retryCFO(samples, minPeak, best, true)
+	}
+	return best
+}
+
+func retryCFO(samples []float64, minPeak float64, best Result, prefixOnly bool) Result {
+	src := samples
+	pass := minPeak
+	if prefixOnly {
+		if len(src) > 3600 {
+			src = src[:3600]
+		}
+		pass = best.thr
+	}
+	for _, trial := range []float64{-200, -150, -100, -50, 50, 100, 150, 200} {
+		corr := ApplyCFOCorrection(src, trial)
+		r := detectOnce(corr, pass)
+		if !r.Found || math.Abs(r.CFOHz) > 80 {
 			continue
 		}
-		n, ok := scoreAt(off)
-		if ok && n > best {
-			best = n
+		if prefixOnly && r.Offset >= proto.ChirpHalfSamp {
+			continue
+		}
+		r.CFOHz += trial
+		if math.Abs(r.CFOHz) > 250 {
+			continue
+		}
+		if !best.Found || r.Peak > best.Peak {
+			best = r
 		}
 	}
-	return combinePair(peak, best)
+	return best
 }
 
-// combinePair non-coherently sums two control-chirp copy peaks. A data frame
-// has only one chirp, so its peak is unchanged.
-func combinePair(peak, other float64) float64 {
-	if other < 0.12 || peak < 0.08 {
-		return peak
+func detectOnce(samples []float64, minPeak float64) Result {
+	if len(samples) < proto.ChirpSamples {
+		return Result{}
 	}
-	if other < 0.45*peak || peak < 0.45*other {
-		return peak
+	best := Result{}
+	for _, bw := range []int{2300, 500} {
+		// Always use the wide lag window so ±200 Hz CFO still lands on the
+		// true up/down pair. A narrow-only lock can exceed S2 on a sidelobe.
+		r := detectBW(samples, minPeak, bw, lagWide)
+		switch {
+		case r.Found && (!best.Found || r.Peak > best.Peak):
+			best = r
+		case !best.Found && !r.Found && r.Peak > best.Peak:
+			best = r
+		}
 	}
-	return math.Hypot(peak, other)
+	// A 500 Hz chirp (gears 0–2) also correlates with the 2300 Hz template,
+	// often with a large bogus CFO. Keep the stronger band instead of
+	// stopping at the first 2300 Hz lock above the noise floor.
+	if best.Found && best.Peak < 200 && best.Offset >= 1000 {
+		best = preferEarlierLock(samples, best, minPeak)
+	}
+	return best
 }
 
-func resolveDoubleChirp(samples []float64, r Result) Result {
-	if !r.Found {
+func preferEarlierLock(samples []float64, best Result, minPeak float64) Result {
+	prefix := samples[:best.Offset]
+	if len(prefix) < proto.ChirpSamples {
+		return best
+	}
+	r := detectBW(prefix, minPeak, best.BW, lagWide)
+	if r.Found && r.Offset < best.Offset && r.Peak >= best.Peak {
 		return r
 	}
-	start := r.Offset
-	// If a matching chirp sits 80 ms earlier, this lock is copy #2.
-	if start >= proto.ChirpSamples {
-		prev := candidatePeak(samples, start-proto.ChirpSamples, r.CFOHz)
-		if prev >= 0.35 && prev+0.05 >= r.Peak*0.55 {
-			r.Copy = 1
-			r.Double = true
-			r.Offset = start - proto.ChirpSamples
-			if r.Offset < 0 {
-				r.Offset = 0
-			}
+	return best
+}
+
+func detectBW(samples []float64, minPeak float64, bw, maxLag int) Result {
+	best4, best2, sUp, sDn := scoreBuffer(samples, bw, maxLag)
+	th := searchThresh(minPeak, len(sUp))
+
+	// A false S4 peak inside Gear L FSK must not override a much stronger
+	// single-chirp lock at the true data preamble.
+	if best4.s4 >= th.s4 && best4.s2copy2 >= cfarS2copy2 && best4.s2copy2 >= 0.35*best4.s2 && best4.s2 >= 0.60*best2.s2 {
+		cand := earliestS4(sUp, sDn, best4, maxLag, th.s4)
+		// S4 detection can bias the shared lag; recover timing/CFO from the
+		// stronger 2-half lock of copy #1 or copy #2.
+		cand = refineControlFromS2(sUp, sDn, cand, maxLag)
+		if r := resultFromScore(samples, cand, true, th); r.Found && r.Double {
 			return r
 		}
 	}
-	// If a matching chirp sits 80 ms later, this lock is copy #1.
-	if start+proto.CtrlChirpSamples <= len(samples) {
-		next := candidatePeak(samples, start+proto.ChirpSamples, r.CFOHz)
-		if next >= 0.35 && next+0.05 >= r.Peak*0.55 {
-			r.Copy = 0
-			r.Double = true
+	if best2.s2 >= th.s2 {
+		best2 = earliestS2(sUp, sDn, best2, maxLag, th.s2)
+		r := resultFromScore(samples, best2, false, th)
+		// A data-length lock 160 ms into a control preamble is copy #2.
+		// Copy #2 of a control preamble sits one chirp after copy #1.
+		// A short leftover prefix must not be treated as that first copy.
+		if best2.i >= proto.ChirpSamples-80 {
+			prevI := best2.i - proto.ChirpSamples
+			scoreI := prevI
+			if scoreI < 0 {
+				scoreI = 0
+			}
+			if prevI >= -80 {
+				// Copy #1 must sit at the same CFO lag. Cross-chirp
+				// sidelobes of a strong data preamble land at random lags.
+				prev4 := scoreAtCopy(sUp, sDn, bw, scoreI, best2.d, copyLagTol)
+				// Copy #1 may be far weaker than copy #2 after AGC settle.
+				// Same-lag is the check that a data-preamble sidelobe is not a first copy.
+				if prev4.s2 >= 15.0 && prev4.s2+best2.s2 >= th.s4 {
+					r.Copy = 1
+					r.Double = true
+					r.Offset = scoreI + prev4.d/2
+					if r.Offset < 0 {
+						r.Offset = 0
+					}
+					r.Peak = prev4.s2 + best2.s2
+					r.Found = true
+				}
+			}
+		}
+		if !r.Double && best2.i+proto.CtrlChirpSamples <= len(samples) {
+			next := scoreAtCopy(sUp, sDn, bw, best2.i+proto.ChirpSamples, best2.d, copyLagTol)
+			// A second copy must look like another chirp, not Gear L FSK or
+			// OFDM that happens to correlate with the LFM template.
+			if r.Found && next.s2 >= cfarS2copy2 && next.s2 >= 0.35*best2.s2 && best2.s2+next.s2 >= th.s4 {
+				r.Double = true
+				r.Peak = best2.s2 + next.s2
+			}
+		}
+		return r
+	}
+	peak := best2.s2
+	thr := th.s2
+	off := best2.i + best2.d/2
+	if best4.s4 > peak {
+		peak = best4.s4
+		thr = th.s4
+		off = best4.i + best4.d/2
+	}
+	if off < 0 {
+		off = 0
+	}
+	return Result{Offset: off, Peak: peak, BW: bw, thr: thr}
+}
+
+func refineControlFromS2(sUp, sDn []float64, sc chirpScore, maxLag int) chirpScore {
+	if sUp == nil {
+		return sc
+	}
+	half := proto.ChirpHalfSamp
+	best := chirpScore{s2: -1, bw: sc.bw}
+	for _, i0 := range []int{sc.i, sc.i + 2*half} {
+		for di := -4; di <= 4; di++ {
+			i := i0 + di
+			if i < 0 || i >= len(sUp) {
+				continue
+			}
+			for d := -maxLag; d <= maxLag; d++ {
+				j := i + half + d
+				if j < 0 || j >= len(sDn) {
+					continue
+				}
+				s2 := sUp[i] + sDn[j]
+				if s2 > best.s2 {
+					best = chirpScore{i: i, d: d, s2: s2, bw: sc.bw}
+				}
+			}
 		}
 	}
-	return r
+	if best.s2 < 0 {
+		return sc
+	}
+	// Keep copy #1 timing when copy #2 won the S2 refine.
+	if best.i >= sc.i+half {
+		best.i -= 2 * half
+		if best.i < 0 {
+			best.i = 0
+		}
+	}
+	sc.i, sc.d, sc.s2 = best.i, best.d, best.s2
+	return sc
+}
+
+func earliestS2(sUp, sDn []float64, best chirpScore, maxLag int, thresh float64) chirpScore {
+	if sUp == nil {
+		return best
+	}
+	half := proto.ChirpHalfSamp
+	// Step back only across the local 24-sample neighborhood. A whole-buffer
+	// 0.95 scan can steal a real lock onto an earlier noise precursor.
+	n := best.i
+	if n > len(sUp) {
+		n = len(sUp)
+	}
+	if n <= 0 {
+		return best
+	}
+	need := 0.70 * best.s2
+	if need < thresh {
+		need = thresh
+	}
+	start := best.i - 24
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < n; i++ {
+		localD, localS := 0, -1.0
+		for d := -maxLag; d <= maxLag; d++ {
+			j := i + half + d
+			if j < 0 || j >= len(sDn) {
+				continue
+			}
+			if s2 := sUp[i] + sDn[j]; s2 > localS {
+				localS, localD = s2, d
+			}
+		}
+		if localS >= need {
+			return chirpScore{i: i, d: localD, s2: localS, bw: best.bw}
+		}
+	}
+	return best
+}
+
+func earliestS4(sUp, sDn []float64, best chirpScore, maxLag int, thresh float64) chirpScore {
+	if sUp == nil {
+		return best
+	}
+	half := proto.ChirpHalfSamp
+	// Same rule as S2: step back only across the local 24-sample neighborhood.
+	n := best.i
+	if n > len(sUp) {
+		n = len(sUp)
+	}
+	if n <= 0 {
+		return best
+	}
+	pairs := pairSum(sDn, math.Inf(-1))
+	local := func(i int, pm []float64, pa []int) chirpScore {
+		i2 := i + 2*half
+		j := pa[i]
+		if i2 >= len(sUp) || j < 0 || math.IsInf(pm[i], -1) {
+			return chirpScore{i: i, s4: -1, bw: best.bw}
+		}
+		j2 := j + 2*half
+		s2 := sUp[i] + sDn[j]
+		s2b := sUp[i2] + sDn[j2]
+		return chirpScore{i: i, d: j - i - half, s2: s2, s4: s2 + s2b, s2copy2: s2b, bw: best.bw}
+	}
+	need := 0.70 * best.s4
+	if need < thresh {
+		need = thresh
+	}
+	nearMax, nearArg := windowMax(pairs, n, half, maxLag)
+	start := best.i - 24
+	if start < 0 {
+		start = 0
+	}
+	for i := start; i < n; i++ {
+		if l := local(i, nearMax, nearArg); l.s4 >= need {
+			return l
+		}
+	}
+	return best
+}
+
+// scoreAtCopy returns the best S2 pair whose up-chirp sits at index i0 and
+// whose lag is within tol of d0.
+func scoreAtCopy(sUp, sDn []float64, bw, i0, d0, tol int) chirpScore {
+	half := proto.ChirpHalfSamp
+	local := chirpScore{i: i0, bw: bw, s2: -1}
+	if i0 < 0 || i0 >= len(sUp) {
+		return local
+	}
+	for d := d0 - tol; d <= d0+tol; d++ {
+		j := i0 + half + d
+		if j < 0 || j >= len(sDn) {
+			continue
+		}
+		s2 := sUp[i0] + sDn[j]
+		if s2 > local.s2 {
+			local = chirpScore{i: i0, d: d, s2: s2, bw: bw}
+		}
+	}
+	return local
+}
+
+// DetectCandidates returns up to maxN local chirp peaks from a rolling
+// CFAR correlation over the newest audio.
+func DetectCandidates(samples []float64, minPeak float64, maxN int) []Result {
+	if maxN <= 0 {
+		maxN = 4
+	}
+	if len(samples) < proto.ChirpSamples {
+		return nil
+	}
+	win := samples
+	base := 0
+	maxWin := proto.SampleRate * 2
+	if len(win) > maxWin {
+		base = len(win) - maxWin
+		win = win[base:]
+	}
+	r := Detect(win, minPeak)
+	if r.Found {
+		r.Offset += base
+		return []Result{r}
+	}
+	return nil
 }
 
 func absIntSync(x int) int {
@@ -566,160 +828,54 @@ func absIntSync(x int) int {
 	return x
 }
 
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
+func analyticPreambleBW(bw int) []complex128 {
+	return dsp.Hilbert(PreambleBW(1, bw))
 }
 
-func candidatePeak(samples []float64, start int, cfo float64) float64 {
-	if start < 0 || start+proto.ChirpSamples > len(samples) {
-		return 0
+var analyticCache sync.Map // [2]int{bw, double} -> []complex128
+
+func analyticSpan(bw, span int) []complex128 {
+	dbl := 0
+	if span >= proto.CtrlChirpSamples {
+		dbl = 1
 	}
-	tmpl := analyticPreamble()
-	analytic := dsp.Hilbert(samples)
-	e, te := 0.0, 0.0
-	for i := 0; i < proto.ChirpSamples; i++ {
-		e += dsp.Mag2(analytic[start+i])
-		te += dsp.Mag2(tmpl[i])
+	key := [2]int{bw, dbl}
+	if t, ok := analyticCache.Load(key); ok {
+		return t.([]complex128)
 	}
-	if e <= 0 || te <= 0 {
-		return 0
+	var t []complex128
+	if dbl == 1 {
+		t = dsp.Hilbert(DoublePreambleBW(1, bw))
+	} else {
+		t = analyticPreambleBW(bw)
 	}
-	return math.Sqrt(analyticMetric(analytic[start:start+proto.ChirpSamples], tmpl, cfo)) / math.Sqrt(e*te)
+	analyticCache.Store(key, t)
+	return t
 }
 
-func pairMetric(analytic, tmpl []complex128, st int, cfo float64) float64 {
-	half := proto.ChirpHalfSamp
-	up := analyticMetric(analytic[st:st+half], tmpl[:half], cfo)
-	dn := analyticMetric(analytic[st+half:st+2*half], tmpl[half:], cfo)
-	// A true preamble lights up both chirps. Noise spikes usually hit only one.
-	if up < dn {
-		return up
+// cfoGrid returns the start and point count of the sweep
+// for df := lo; df <= hi+1e-9; df += step.
+func cfoGrid(lo, hi, step float64) (float64, int) {
+	n := 0
+	for df := lo; df <= hi+1e-9; df += step {
+		n++
 	}
-	return dn
+	return lo, n
 }
 
-func globalSearch(samples []float64) (int, float64, float64, bool) {
-	if len(samples) < proto.ChirpSamples {
-		return 0, 0, 0, false
-	}
-	tmpl := analyticPreamble()
-	analytic := dsp.Hilbert(samples)
-	bestStart := 0
-	bestCFO := 0.0
-	bestMet := -1.0
-	last := len(analytic) - proto.ChirpSamples
-	step := 8
-	dfStep := 10.0
-	if len(samples) > proto.SampleRate {
-		step = 16
-		dfStep = 20
-	}
-	for st := 0; st <= last; st += step {
-		for df := -250.0; df <= 250.0; df += dfStep {
-			m := pairMetric(analytic, tmpl, st, df)
-			if m > bestMet {
-				bestMet = m
-				bestStart = st
-				bestCFO = df
-			}
+// sweepCFO returns the first grid frequency that maximises
+// analyticMetric(seg, tmpl, f) over f = lo + k*step, k < n.
+func sweepCFO(prod []complex128, lo, step float64, n int) (float64, float64) {
+	fs := float64(proto.SampleRate)
+	vals := dsp.CZT(prod, n, 2*math.Pi*lo/fs, 2*math.Pi*step/fs)
+	best, bestMet := lo, -1.0
+	for k, v := range vals {
+		if met := dsp.Mag2(v); met > bestMet {
+			bestMet = met
+			best = lo + float64(k)*step
 		}
 	}
-	for st := bestStart - 16; st <= bestStart+16; st++ {
-		if st < 0 || st+proto.ChirpSamples > len(analytic) {
-			continue
-		}
-		for df := bestCFO - 25; df <= bestCFO+25; df += 1 {
-			m := pairMetric(analytic, tmpl, st, df)
-			if m > bestMet {
-				bestMet = m
-				bestStart = st
-				bestCFO = df
-			}
-		}
-	}
-	e, te := 0.0, 0.0
-	for i := 0; i < proto.ChirpSamples; i++ {
-		e += dsp.Mag2(analytic[bestStart+i])
-		te += dsp.Mag2(tmpl[i])
-	}
-	peak := 0.0
-	if e > 0 && te > 0 {
-		peak = math.Sqrt(analyticMetric(analytic[bestStart:bestStart+proto.ChirpSamples], tmpl, bestCFO)) / math.Sqrt(e*te)
-	}
-	if peak < 0.08 {
-		return 0, 0, peak, false
-	}
-	return bestStart, refineCFO(samples, bestStart, bestCFO), peak, true
-}
-
-func searchTimingCFO(samples []float64, startGuess int, cfoGuess, peakGuess float64) (int, float64, float64) {
-	tmpl := analyticPreamble()
-	analytic := dsp.Hilbert(samples)
-	bestStart := startGuess
-	bestCFO := cfoGuess
-	bestMet := -1.0
-	lo := startGuess - 400
-	hi := startGuess + 400
-	if lo < 0 {
-		lo = 0
-	}
-	if hi > len(samples)-proto.ChirpSamples {
-		hi = len(samples) - proto.ChirpSamples
-	}
-	if hi < lo {
-		return startGuess, cfoGuess, peakGuess
-	}
-	for st := lo; st <= hi; st += 4 {
-		if st+proto.ChirpSamples > len(analytic) {
-			break
-		}
-		seg := analytic[st : st+proto.ChirpSamples]
-		for df := -250.0; df <= 250.0; df += 10 {
-			m := analyticMetric(seg, tmpl, df)
-			if m > bestMet {
-				bestMet = m
-				bestStart = st
-				bestCFO = df
-			}
-		}
-	}
-	for st := bestStart - 4; st <= bestStart+4; st++ {
-		if st < 0 || st+proto.ChirpSamples > len(analytic) {
-			continue
-		}
-		seg := analytic[st : st+proto.ChirpSamples]
-		for df := bestCFO - 10; df <= bestCFO+10; df += 0.5 {
-			m := analyticMetric(seg, tmpl, df)
-			if m > bestMet {
-				bestMet = m
-				bestStart = st
-				bestCFO = df
-			}
-		}
-	}
-	e := 0.0
-	te := 0.0
-	if bestStart+proto.ChirpSamples <= len(analytic) {
-		for i := 0; i < proto.ChirpSamples; i++ {
-			e += dsp.Mag2(analytic[bestStart+i])
-			te += dsp.Mag2(tmpl[i])
-		}
-	}
-	peak := peakGuess
-	if e > 0 && te > 0 {
-		peak = math.Sqrt(bestMet) / math.Sqrt(e*te)
-	}
-	if peak < peakGuess && peakGuess > 0.8 {
-		return startGuess, cfoGuess, peakGuess
-	}
-	return bestStart, bestCFO, peak
-}
-
-func analyticPreamble() []complex128 {
-	return dsp.Hilbert(Preamble(1))
+	return best, bestMet
 }
 
 func analyticMetric(seg, tmpl []complex128, cfo float64) float64 {
@@ -729,59 +885,121 @@ func analyticMetric(seg, tmpl []complex128, cfo float64) float64 {
 	}
 	var acc complex128
 	w := -2 * math.Pi * cfo / float64(proto.SampleRate)
+	step := dsp.Expj(w)
+	ph := complex(1, 0)
 	for i := 0; i < n; i++ {
-		acc += seg[i] * dsp.Expj(w*float64(i)) * dsp.Conj(tmpl[i])
+		acc += seg[i] * ph * dsp.Conj(tmpl[i])
+		ph *= step
+		if i&31 == 31 {
+			// Keep the rotating phasor on the unit circle.
+			mag := math.Hypot(real(ph), imag(ph))
+			if mag > 0 {
+				ph /= complex(mag, 0)
+			}
+		}
 	}
 	return dsp.Mag2(acc)
 }
 
-func refineCFO(samples []float64, start int, coarse float64) float64 {
-	if start < 0 || start+proto.ChirpSamples > len(samples) {
-		return coarse
-	}
-	seg := dsp.Hilbert(samples[start : start+proto.ChirpSamples])
-	tmpl := analyticPreamble()
-	best := coarse
-	bestMet := -1.0
-	for df := coarse - 4; df <= coarse+4; df += 0.25 {
-		met := analyticMetric(seg, tmpl, df)
+func refineTimingCFO(samples []float64, start int, coarse float64, span, bw int) (int, float64) {
+	bestStart := start
+	bestCFO := refineCFOSpan(samples, start, coarse, span, bw)
+	bestMet := analyticAt(samples, bestStart, bestCFO, span, bw)
+	for d := -24; d <= 24; d += 4 {
+		st := start + d
+		if st < 0 || st+span > len(samples) {
+			continue
+		}
+		cfo := refineCFOSpan(samples, st, coarse, span, bw)
+		met := analyticAt(samples, st, cfo, span, bw)
 		if met > bestMet {
 			bestMet = met
-			best = df
+			bestStart = st
+			bestCFO = cfo
 		}
 	}
+	return bestStart, bestCFO
+}
+
+func analyticAt(samples []float64, start int, cfo float64, span, bw int) float64 {
+	if start < 0 || start+span > len(samples) {
+		if start >= 0 && start+proto.ChirpSamples <= len(samples) {
+			span = proto.ChirpSamples
+		} else {
+			return 0
+		}
+	}
+	seg := dsp.Hilbert(samples[start : start+span])
+	tmpl := analyticSpan(bw, span)
+	return analyticMetric(seg, tmpl, cfo)
+}
+
+func refineCFOSpan(samples []float64, start int, coarse float64, span, bw int) float64 {
+	if start < 0 || start+span > len(samples) {
+		if start >= 0 && start+proto.ChirpSamples <= len(samples) {
+			span = proto.ChirpSamples
+		} else {
+			return coarse
+		}
+	}
+	seg := dsp.Hilbert(samples[start : start+span])
+	tmpl := analyticSpan(bw, span)
+	n := len(seg)
+	if len(tmpl) < n {
+		n = len(tmpl)
+	}
+	prod := make([]complex128, n)
+	for i := range prod {
+		prod[i] = seg[i] * dsp.Conj(tmpl[i])
+	}
+	// Echo and bandpass can bias the lag CFO by more than 2.5 Hz. Sweep a
+	// wider window first, then apply the spec 0.15 Hz fine grid. Each sweep
+	// evaluates analyticMetric on its whole grid with one chirp-z transform.
+	lo, cnt := cfoGrid(coarse-60, coarse+60, 0.5)
+	coarse, _ = sweepCFO(prod, lo, 0.5, cnt)
+	lo, cnt = cfoGrid(coarse-2.5, coarse+2.5, 0.15)
+	best, _ := sweepCFO(prod, lo, 0.15, cnt)
 	return best
 }
 
-func estimateSNR(samples []float64, start int, cfo, peak float64) float64 {
-	// Fit the known preamble, treat the residual as noise, and quote SNR
-	// in the 2.5 kHz reference bandwidth used by the gear table.
-	if start >= 0 && start+proto.ChirpSamples <= len(samples) {
-		seg := samples[start : start+proto.ChirpSamples]
+func estimateSNR(samples []float64, start int, cfo, peak float64, bw, span int) float64 {
+	if span <= 0 {
+		span = proto.ChirpSamples
+	}
+	if start >= 0 && start+span <= len(samples) {
+		seg := samples[start : start+span]
 		if math.Abs(cfo) > 0.05 {
 			seg = ApplyCFOCorrection(seg, cfo)
 		}
-		tmpl := Preamble(1)
+		var tmpl []float64
+		if span >= proto.CtrlChirpSamples {
+			tmpl = DoublePreambleBW(1, bw)
+		} else {
+			tmpl = PreambleBW(1, bw)
+		}
+		n := span
+		if len(tmpl) < n {
+			n = len(tmpl)
+		}
 		var dot, tt float64
-		for i := 0; i < proto.ChirpSamples; i++ {
+		for i := 0; i < n; i++ {
 			dot += seg[i] * tmpl[i]
 			tt += tmpl[i] * tmpl[i]
 		}
 		if tt > 0 {
 			gain := dot / tt
 			var sig, noise float64
-			for i := 0; i < proto.ChirpSamples; i++ {
+			for i := 0; i < n; i++ {
 				s := gain * tmpl[i]
 				d := seg[i] - s
 				sig += s * s
 				noise += d * d
 			}
-			sig /= float64(proto.ChirpSamples)
-			noise /= float64(proto.ChirpSamples)
+			sig /= float64(n)
+			noise /= float64(n)
 			if noise < 1e-12 {
 				noise = 1e-12
 			}
-			// Residual noise is measured across Fs/2 = 6 kHz. Scale to 2.5 kHz.
 			noise2500 := noise * (2500.0 / 6000.0)
 			db := 10 * math.Log10(sig/noise2500+1e-12)
 			if db > 40 {
@@ -790,17 +1008,24 @@ func estimateSNR(samples []float64, start int, cfo, peak float64) float64 {
 			if db < -30 {
 				db = -30
 			}
+			// Multipath/echo inflates the sample residual. Keep the CFAR
+			// peak as a floor so a strong lock is not reported as 0 dB.
+			if peak > 0 {
+				cfar := 10*math.Log10(peak/cfarS2+1e-12) - 4
+				if cfar > db {
+					db = cfar
+				}
+				if db > 40 {
+					db = 40
+				}
+			}
 			return db
 		}
 	}
 	if peak <= 0 {
 		return -30
 	}
-	if peak >= 0.999 {
-		peak = 0.999
-	}
-	snrLin := peak * peak / (1 - peak*peak + 1e-9)
-	db := 10 * math.Log10(snrLin+1e-12)
+	db := 10 * math.Log10(peak/cfarS2+1e-12)
 	if db > 40 {
 		db = 40
 	}
