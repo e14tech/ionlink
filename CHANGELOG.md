@@ -28,6 +28,12 @@ RX false-chirp-lock fix. Wire protocol is unchanged (protocol version 6).
 - A control frame whose start is clipped by up to 160 ms still decodes:
   a single-chirp lock is retried as copy #2, with missing copy-#1 audio
   filled by silence.
+- OFDM data frames estimate leftover frequency error from the two identical
+  training symbols instead of the short guard interval. Echoes and noise
+  were throwing the old estimate off by 11–13 Hz rms on the 500 Hz gears.
+  In 160 simulated transfers started at gear 3 with a 40 s limit, 127
+  delivered, against 107 for v0.6.0 on the same seeds (quiet room 93
+  against 86 of 100, HF-like 34 against 21 of 60).
 - Capture audio is bandpassed to ~300–2800 Hz before the busy detector and
   `sync.Detect`, stripping room rumble and the IC-7410 18–300 Hz USB-D skirt.
 - Dead-silence chirp search is gated at −80 dBFS (`0.0001` RMS) after the RX
@@ -51,6 +57,22 @@ Known limits:
 - On HF multipath, a data burst can still occasionally be reported as
   `Double=true`. In a test of 1,440 bursts, 9 were: 4 through the first-copy
   check and 5 with `Copy=0` through another path.
+- Transfers started at gear 3 still failed in all 8 bad-HF and noisy-room
+  simulator runs we tried. v0.5.0 and v0.6.0 fail the same 8, so this
+  isn't new. Work on it is planned for v0.7.0.
+- The receiver can send its NAK while the sender is still transmitting,
+  when the first codeword of a longer burst fails. v0.6.0 does this too.
+- After a reply timeout the sender repeats the burst at the same gear and
+  does not step down.
+- One failed control-frame search can hold up a 30 ms audio chunk for about
+  8–9 s. That was measured on a busy 8-core Linux machine and hasn't been
+  timed elsewhere. v0.6.0 does this too.
+- A sample slip that lands exactly between the two training symbols is
+  handled worse than before at most gears. Slips inside the first training
+  symbol are handled better.
+- `trainCFO` can't correct a leftover offset of 18.75 Hz or more after
+  chirp correction. In 3,980 simulated chirps the largest leftover error
+  was 14.6 Hz, on the worst fading channel tested.
 
 ## v0.6.0 — 2026-12-20
 

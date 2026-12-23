@@ -294,16 +294,17 @@ refresh the estimate from pilots and interpolate linearly in frequency
 between neighbouring pilots, with a 0.85/0.15 blend against the previous
 estimate.
 
-After coarse CFO correction, residual CFO may be refined from the cyclic
-prefix of the first training symbol. The analytic Schmidl-Cox correlation
-`sum conj(CP[n]) * symbol[n+256]` gives
+After coarse CFO correction, residual CFO is refined from the phase between
+the two identical training symbols, using only in-band carriers:
 
 ```
-cfo = angle * 12000 / (2π * 256)
+cfo = angle * 12000 / (2π * 320)
 ```
 
-A positive receive CFO produces a positive angle. The receiver then mixes
-the burst by `−cfo` before the training FFTs.
+A positive receive CFO produces a positive angle. The estimate wraps at
+±18.75 Hz. The receiver then mixes the burst by `−cfo` before the training
+FFTs. Short buffers that do not yet hold both training symbols still use
+the cyclic-prefix estimate.
 
 Gear L has no training symbols. Its 16-FSK body starts immediately after the
 chirp. Control frames start the OFDM-BPSK body immediately after the 320 ms

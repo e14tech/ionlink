@@ -76,7 +76,8 @@ Shipped together in this release:
   every 10 minutes and at the end of a communication. IonLink control
   frames do not carry callsigns; host software must send ID.
 - Sample-clock ppm: live sound cards can drift tens of ppm. v0.4.0
-  corrects carrier CFO from the chirp and OFDM CP, but it does not yet
+  corrects carrier CFO from the chirp and, on OFDM data frames, from the
+  two training symbols, but it does not yet
   track a continuous sample-rate error across a long session. Watch
   decode failures that grow with burst length on mismatched clocks.
 - Room-echo OFDM: gears 1–8 still rely on the 5.33 ms cyclic prefix.

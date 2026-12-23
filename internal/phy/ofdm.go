@@ -447,8 +447,8 @@ func DemodOFDM(samples []float64, gear int) []float64 {
 		return nil
 	}
 
-	// Fine CFO from CP correlation on the first training symbol.
-	cfo := fineCFO(samples)
+	// Residual CFO from the phase between the two identical training symbols.
+	cfo := trainCFO(samples, mode)
 	corr := make([]float64, len(samples))
 	copy(corr, samples)
 	if math.Abs(cfo) > 0.05 {
@@ -622,6 +622,26 @@ func fineCFO(samples []float64) float64 {
 	ang := math.Atan2(imag(acc), real(acc))
 	// phase = 2*pi*cfo*N/fs => cfo = ang * fs / (2*pi*N)
 	return ang * float64(proto.SampleRate) / (2 * math.Pi * float64(proto.FFTSize))
+}
+
+// trainCFO measures residual carrier offset from the phase rotation between
+// the two identical OFDM training symbols, using only in-band carriers.
+// The 320-sample baseline is longer than the 64-sample cyclic prefix, and
+// the comparison ignores out-of-band echo and noise, so it stays closer to
+// the true leftover error than the guard-interval estimate on 500 Hz gears.
+// The angle wraps at half the symbol rate: ±18.75 Hz at 12 kHz with
+// 320-sample symbols. Short inputs fall back to fineCFO.
+func trainCFO(samples []float64, mode Mode) float64 {
+	if len(samples) < 2*proto.SymbolLen {
+		return fineCFO(samples)
+	}
+	a := fftSymbol(samples[:proto.SymbolLen])
+	b := fftSymbol(samples[proto.SymbolLen : 2*proto.SymbolLen])
+	var acc complex128
+	for k := mode.BinLo; k <= mode.BinHi; k++ {
+		acc += dsp.Conj(a[k]) * b[k]
+	}
+	return math.Atan2(imag(acc), real(acc)) * float64(proto.SampleRate) / (2 * math.Pi * float64(proto.SymbolLen))
 }
 
 func syncCorrect(samples []float64, cfo float64) []float64 {
