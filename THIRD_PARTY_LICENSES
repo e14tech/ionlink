@@ -57,9 +57,11 @@ IonLink zstd dictionary described in SPEC.md.
 ==============================================================================
 
 Name:     Go runtime and standard library
-Version:  Go 1.22 (license files copied from the Go 1.22.2 distribution)
+Version:  runtime
 URL:      https://go.dev/
 License:  BSD-3-Clause
+Notes:    License texts copied from the Go 1.22.2 distribution. The printed
+          version is the Go release that built the binary.
 Source:   LICENSE and PATENTS from the Go 1.22.2 distribution
           https://github.com/golang/go/blob/go1.22.2/LICENSE
           https://github.com/golang/go/blob/go1.22.2/PATENTS
@@ -125,11 +127,13 @@ shall terminate as of the date such litigation is filed.
 2. Go standard library: Sun Microsystems math code (1993 notice)
 ==============================================================================
 
-Name:     fdlibm / msun routines used by package math
-Version:  as shipped in Go 1.22.2
+Name:     Sun math (1993)
+Version:  with Go
 URL:      https://go.dev/
-License:  Sun permissive notice (use, copy, modify, and distribute freely
-          provided that this notice is preserved)
+License:  Sun notice
+Notes:    fdlibm / msun routines used by package math. License texts copied
+          from the Go 1.22.2 distribution. Use, copy, modify, and distribute
+          freely provided that this notice is preserved.
 Source:   src/math/sqrt.go in Go 1.22.2. The same 1993 notice appears in
           other compiled math files, including acosh.go, asinh.go, atanh.go,
           cbrt.go, erf.go, expm1.go, j0.go, j1.go, jn.go, lgamma.go, log.go,
@@ -150,11 +154,13 @@ The notice as it appears in src/math/sqrt.go:
 3. Go standard library: Sun Microsystems math code (2004 notice)
 ==============================================================================
 
-Name:     fdlibm / msun exp routine used by package math
-Version:  as shipped in Go 1.22.2
+Name:     Sun math (2004)
+Version:  with Go
 URL:      https://go.dev/
-License:  Sun permissive notice (use, copy, modify, and distribute freely
-          provided that this notice is preserved)
+License:  Sun notice
+Notes:    fdlibm / msun exp routine used by package math. License texts
+          copied from the Go 1.22.2 distribution. Use, copy, modify, and
+          distribute freely provided that this notice is preserved.
 Source:   src/math/exp.go in Go 1.22.2
 
 The notice as it appears in src/math/exp.go:
@@ -171,11 +177,13 @@ The notice as it appears in src/math/exp.go:
 4. Go standard library: Cephes / Stephen L. Moshier math code
 ==============================================================================
 
-Name:     Cephes Math Library routines used by package math
-Version:  Cephes Math Library Release 2.8, as shipped in Go 1.22.2
+Name:     Cephes math
+Version:  Cephes 2.8
 URL:      https://go.dev/
-License:  Cephes notice ("may be used freely but it comes with no support
-          or guarantee")
+License:  Cephes notice
+Notes:    Cephes Math Library routines used by package math, as shipped in
+          Go 1.22.2. The notice says the code may be used freely but comes
+          with no support or guarantee.
 Source:   src/math/gamma.go in Go 1.22.2. The same notice appears in
           compiled files atan.go, sin.go, tan.go, and tanh.go.
 
@@ -203,10 +211,12 @@ The notice as it appears in src/math/gamma.go:
 5. Go runtime: Lucent / Vita Nuova memmove and related routines
 ==============================================================================
 
-Name:     Inferno libkern memmove, memclr, and related runtime routines
-Version:  as shipped in Go 1.22.2
+Name:     Lucent memmove
+Version:  with Go
 URL:      https://go.dev/
 License:  MIT
+Notes:    Inferno libkern memmove, memclr, and related runtime routines.
+          License texts copied from the Go 1.22.2 distribution.
 Source:   src/runtime/memmove_amd64.s in Go 1.22.2. The same copyright
           notice and permission text appear in other architecture-specific
           runtime files, including memmove_386.s, memmove_arm.s,
@@ -243,10 +253,12 @@ The notice as it appears in src/runtime/memmove_amd64.s:
 6. Go standard library: fiat-crypto
 ==============================================================================
 
-Name:     fiat-crypto generated field arithmetic
-Version:  fiat-crypto v0.0.9 (23d2dbc), as shipped in Go 1.22.2
+Name:     fiat-crypto
+Version:  v0.0.9
 URL:      https://github.com/mit-plv/fiat-crypto
-License:  BSD-style license reproduced in the source comment
+License:  BSD-style
+Notes:    Generated field arithmetic, commit 23d2dbc, as shipped in Go 1.22.2.
+          The BSD-style license is reproduced in the source comment.
 Source:   src/crypto/internal/edwards25519/scalar.go in Go 1.22.2
           Package crypto/internal/edwards25519 is linked into ./cmd/ionlink.
 
@@ -279,10 +291,12 @@ The notice as it appears in src/crypto/internal/edwards25519/scalar.go:
 7. Go standard library: MD5 assembly
 ==============================================================================
 
-Name:     MD5 block routines
-Version:  as shipped in Go 1.22.2
+Name:     MD5 assembly
+Version:  with Go
 URL:      https://go.dev/
-License:  public domain dedication by Marc Bevand
+License:  public domain
+Notes:    MD5 block routines. License texts copied from the Go 1.22.2
+          distribution. Public domain dedication by Marc Bevand.
 Source:   src/crypto/md5/md5block_amd64.s in Go 1.22.2. Package crypto/md5
           is linked into ./cmd/ionlink. Architecture-specific copies of the
           same dedication appear in md5block_386.s and md5block_ppc64x.s.
@@ -306,12 +320,15 @@ The notice as it appears in src/crypto/md5/md5block_amd64.s:
 8. Go standard library: CRC32 ppc64le assembly
 ==============================================================================
 
-Name:     CRC32 VPMSUM routines for ppc64le
-Version:  as shipped in Go 1.22.2
+Name:     CRC32 ppc64le
+Version:  with Go
 URL:      https://github.com/antonblanchard/crc32-vpmsum
-License:  BSD-3-Clause (Go). The source comment states that the original
-          work was dual licensed under GPL and Apache 2, and that IBM
-          contributed this Go port under the Go license.
+License:  BSD-3-Clause
+Notes:    CRC32 VPMSUM routines for ppc64le. License texts copied from the
+          Go 1.22.2 distribution.
+          The source comment states that the original work was dual
+          licensed under GPL and Apache 2, and that IBM contributed this
+          Go port under the Go license.
 Source:   src/hash/crc32/crc32_ppc64le.s in Go 1.22.2. This file is
           compiled only for GOARCH ppc64le. Package hash/crc32 is linked
           into ./cmd/ionlink on every GOOS checked.
@@ -335,9 +352,10 @@ The notice as it appears in src/hash/crc32/crc32_ppc64le.s:
 Name:     github.com/klauspost/compress
 Version:  v1.18.0
 URL:      https://github.com/klauspost/compress
-License:  BSD-3-Clause for the files compiled into ionlink, with additional
-          licenses for other directories that are present in the module
-          LICENSE file. The LICENSE file is included whole, as shipped.
+License:  BSD-3-Clause
+Notes:    BSD-3-Clause covers the files compiled into ionlink. The module
+          LICENSE file also holds licenses for other directories and is
+          included whole, as shipped.
 Source:   LICENSE in github.com/klauspost/compress@v1.18.0
 
 The packages compiled into ./cmd/ionlink are covered by the opening
@@ -659,10 +677,11 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 10. github.com/klauspost/compress/internal/snapref
 ==============================================================================
 
-Name:     snapref (Snappy-Go), vendored inside klauspost/compress
-Version:  as shipped in github.com/klauspost/compress v1.18.0
+Name:     snapref
+Version:  v1.18.0
 URL:      https://github.com/klauspost/compress
 License:  BSD-3-Clause
+Notes:    Snappy-Go, vendored inside klauspost/compress v1.18.0.
 Source:   internal/snapref/LICENSE in github.com/klauspost/compress@v1.18.0
           This package is imported by klauspost/compress/zstd and is
           compiled into ./cmd/ionlink. The same notice also appears in the
@@ -702,10 +721,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 11. github.com/klauspost/compress/zstd/internal/xxhash
 ==============================================================================
 
-Name:     xxhash (vendored from github.com/cespare/xxhash)
-Version:  as shipped in github.com/klauspost/compress v1.18.0
+Name:     xxhash
+Version:  v1.18.0
 URL:      https://github.com/cespare/xxhash
 License:  MIT
+Notes:    Vendored from github.com/cespare/xxhash inside
+          klauspost/compress v1.18.0.
 Source:   zstd/internal/xxhash/LICENSE.txt in
           github.com/klauspost/compress@v1.18.0
           This package is imported by klauspost/compress/zstd and is
@@ -744,7 +765,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Name:     github.com/gen2brain/malgo
 Version:  v0.11.24
 URL:      https://github.com/gen2brain/malgo
-License:  Unlicense (public domain dedication)
+License:  Unlicense
+Notes:    Public domain dedication.
 Source:   LICENSE in github.com/gen2brain/malgo@v0.11.24
           Compiled into ./cmd/ionlink only when CGO is enabled.
 
@@ -780,10 +802,12 @@ For more information, please refer to [http://unlicense.org]
 ==============================================================================
 
 Name:     miniaudio
-Version:  v0.11.23 (from the header in malgo v0.11.24)
+Version:  v0.11.23
 URL:      https://github.com/mackron/miniaudio
-License:  dual license: Unlicense (public domain) or MIT No Attribution.
-          The header says to choose whichever you prefer.
+License:  Unlicense or MIT-0
+Notes:    Version from the header in malgo v0.11.24. Dual license:
+          Unlicense (public domain) or MIT No Attribution. The header
+          says to choose whichever you prefer.
 Source:   license statements at the end of miniaudio.h in
           github.com/gen2brain/malgo@v0.11.24
           Compiled into ./cmd/ionlink only when CGO is enabled.

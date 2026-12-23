@@ -35,6 +35,7 @@ The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 go test ./...
 CGO_ENABLED=0 go test ./...
 go run ./cmd/ionlink --version
+go run ./cmd/ionlink --licenses
 go run ./cmd/ionlink --sim
 go run ./cmd/ionlink --sim --sim-channel moderate
 go run ./cmd/ionlink --call KE0CPH --bw 2300 --port 8300
@@ -120,4 +121,4 @@ Payload bytes use port 8301. v0.1 commands remain valid.
 
 BSD-3-Clause. Copyright Josh Ernzen (KE0CPH) / e14tech.
 
-See THIRD_PARTY_LICENSES for the licenses of components compiled into the ionlink binary, and include that file together with LICENSE when sharing a built binary.
+See THIRD_PARTY_LICENSES for the licenses of components compiled into the ionlink binary, and include that file together with LICENSE when sharing a built binary. `ionlink --version` prints the license summary, and `ionlink --licenses` prints the summary and the full texts.
