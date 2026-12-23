@@ -173,14 +173,19 @@ func cfarNormLocal(p, localEnergy []float64, tmplEnergy float64, nSamp int) []fl
 		n0 = 1e-18
 	}
 	useLocal := len(localEnergy) == len(p) && tmplEnergy > 0 && nSamp > 0
-	// After the ~300–2800 Hz RX bandpass, noise power sits in 2500 Hz of the
-	// 6000 Hz Nyquist band. Scale localN by fs/(2·BW) so it stays commensurate
-	// with the CFAR median n0; otherwise clicks score ~2.4× hot.
-	bwScale := float64(proto.SampleRate) / (2 * (dsp.RXBandHiHz - dsp.RXBandLoHz))
+	// Empirical calibration on stationary bandpassed AWGN: MixDown plus the
+	// raised-cosine skirts make unscaled localN ≈ 0.623·n0, so 1.60 brings
+	// localN onto n0. Subtract the matched real-chirp energy so a true
+	// preamble is not self-cancelled by its own local power.
+	const bwScale = 1.60
 	for i, v := range p {
 		n := n0
 		if useLocal {
-			localN := (localEnergy[i] * tmplEnergy / float64(nSamp)) * bwScale
+			eNoise := localEnergy[i] - 2.0*v/tmplEnergy
+			if eNoise < 0 {
+				eNoise = 0
+			}
+			localN := (eNoise * tmplEnergy / float64(nSamp)) * bwScale
 			if localN > n {
 				n = localN
 			}
@@ -684,7 +689,7 @@ func detectBW(samples []float64, minPeak float64, bw, maxLag int) Result {
 				prev4 := scoreAtCopy(sUp, sDn, bw, scoreI, best2.d, copyLagTol)
 				// Copy #1 may be far weaker than copy #2 after AGC settle.
 				// Same-lag is the check that a data-preamble sidelobe is not a first copy.
-				if prev4.s2 >= 15.0 && prev4.s2+best2.s2 >= th.s4 {
+				if prev4.s2 >= 15.0 && prev4.s2 >= 0.15*best2.s2 && prev4.s2+best2.s2 >= th.s4 {
 					r.Copy = 1
 					r.Double = true
 					r.Offset = scoreI + prev4.d/2

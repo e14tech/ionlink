@@ -8,10 +8,16 @@ All notable IonLink releases are recorded here. Wire-format details live in
 RX false-chirp-lock fix. Wire protocol is unchanged (protocol version 6).
 
 - Chirp CFAR normalises each 80 ms window against `max(globalMedian, localEnergy)`,
-  with local energy scaled by the 300–2800 Hz bandpass concentration factor
-  `fs / (2 · 2500 Hz)`. Clock ticks, taps, and QRN bursts in a quiet room no
-  longer inflate S2/S4. Stationary AWGN and WeakGoodHF keep the same lock
-  floor down to −60 dBFS.
+  with matched-chirp energy subtracted and local noise scaled by `1.60` so
+  stationary bandpassed AWGN stays at the original CFAR floor. Clock ticks,
+  taps, and QRN bursts in a quiet room no longer inflate S2/S4. Stationary
+  AWGN and WeakGoodHF keep the same lock floor down to −60 dBFS.
+- A data-burst single chirp is promoted to `Double` only when the earlier
+  copy scores at least `0.15` of the later peak, so OFDM sidelobes cannot
+  flip a multi-codeword burst into a false control lock.
+- After the double-chirp window, idle/calling/ACK-wait still accept a strong
+  surviving single-copy control chirp (`Peak ≥ 120`). Weak single-chirp
+  locks remain rejected.
 - Capture audio is bandpassed to ~300–2800 Hz before the busy detector and
   `sync.Detect`, stripping room rumble and the IC-7410 18–300 Hz USB-D skirt.
 - Dead-silence chirp search is gated at −80 dBFS (`0.0001` RMS) after the RX

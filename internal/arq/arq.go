@@ -763,7 +763,7 @@ func (e *Engine) consumeRX() {
 				if e.rxScanLen == 0 || len(e.rxPCM) >= e.rxScanLen+proto.ChirpHalfSamp {
 					e.rxScanLen = len(e.rxPCM)
 					r := syncx.Detect(e.rxPCM, 0.18)
-					if r.Found && (!e.expectingControl() || r.Double) && chirpEnergy(e.rxPCM, r.Offset) > e.rxLockEnergy*4 && r.Offset > e.rxLockOff+proto.ChirpHalfSamp {
+					if r.Found && e.acceptControlChirp(r) && chirpEnergy(e.rxPCM, r.Offset) > e.rxLockEnergy*4 && r.Offset > e.rxLockOff+proto.ChirpHalfSamp {
 						e.setRXLock(false)
 						e.rxTriedLen = 0
 						e.rxWaitLen = 0
@@ -771,7 +771,7 @@ func (e *Engine) consumeRX() {
 					}
 				}
 			} else if e.rxLockPeak > 0 && e.rxLockPeak < 40 {
-				if r := syncx.DetectCandidates(e.rxPCM, 0.18, 3); len(r) > 0 && r[0].Found && (!e.expectingControl() || r[0].Double) && r[0].Peak >= 20 && r[0].Peak > e.rxLockPeak+4 {
+				if r := syncx.DetectCandidates(e.rxPCM, 0.18, 3); len(r) > 0 && r[0].Found && e.acceptControlChirp(r[0]) && r[0].Peak >= 20 && r[0].Peak > e.rxLockPeak+4 {
 					e.setRXLock(false)
 					e.rxTriedLen = 0
 					e.rxWaitLen = 0
@@ -828,7 +828,7 @@ func (e *Engine) consumeRX() {
 			if e.rxBulk {
 				// Prefer the earliest lock so a later, louder codeword does
 				// not hide the first frame of a multi-second burst.
-				if d := syncx.Detect(e.rxPCM, 0.18); d.Found && (!e.expectingControl() || d.Double) && (!r.Found || d.Offset <= r.Offset+proto.ChirpHalfSamp) {
+				if d := syncx.Detect(e.rxPCM, 0.18); d.Found && e.acceptControlChirp(d) && (!r.Found || d.Offset <= r.Offset+proto.ChirpHalfSamp) {
 					r = d
 				}
 			}
@@ -840,10 +840,12 @@ func (e *Engine) consumeRX() {
 				}
 				return
 			}
-			// Control frames are always a 320 ms double chirp. A single-chirp
-			// lock in idle/calling/ACK-wait must not take rxLock, emit SNR, or
-			// hold BUSY ON: that false lock starves outgoing CONNECT/CONREQ.
-			if e.expectingControl() && !r.Double {
+			// Control frames are a 320 ms double chirp. While copy #2 can
+			// still arrive, a single-chirp lock must not take rxLock. After
+			// that window, only weak single-chirp locks are rejected: room
+			// noise and IC-7410 false S2 sit well below 60, while a surviving
+			// clipped/truncated control copy scores 450–640.
+			if e.expectingControl() && !r.Double && !e.acceptControlChirp(r) {
 				e.rxPendLen = 0
 				// Same idle retention as a miss: keep two control chirps so
 				// copy #1 of a real double chirp is still present when copy #2
@@ -918,7 +920,7 @@ func (e *Engine) consumeRX() {
 		if e.rxLock && !e.rxBulk && !e.rxPreambleOK && len(e.rxPCM) >= e.rxLockOff+proto.CtrlChirpSamples {
 			// Refresh timing/CFO once more preamble has arrived. A lock taken
 			// on a partial chirp can sit on leftover audio ahead of the frame.
-			if r := syncx.Detect(e.rxPCM, 0.18); r.Found && (!e.expectingControl() || r.Double) {
+			if r := syncx.Detect(e.rxPCM, 0.18); r.Found && e.acceptControlChirp(r) {
 				off := r.Offset
 				if r.Offset > proto.SampleRate/10 {
 					// Same observation, shifted to the refreshed preamble.
@@ -962,7 +964,7 @@ func (e *Engine) consumeRX() {
 			// once per lock after the full control body is present.
 			if !e.rxCtrlRetry && (e.rxLockDouble || e.expectingControl()) {
 				e.rxCtrlRetry = true
-				if r := syncx.Detect(e.rxPCM, 0.18); r.Found && (!e.expectingControl() || r.Double) {
+				if r := syncx.Detect(e.rxPCM, 0.18); r.Found && e.acceptControlChirp(r) {
 					aligned2 := e.rxPCM
 					if absf(r.CFOHz) > 0.5 {
 						aligned2 = syncx.ApplyCFOCorrection(e.rxPCM, r.CFOHz)
@@ -1870,6 +1872,24 @@ func (e *Engine) expectingControl() bool {
 	// operator traces). A connected receiver that is not awaiting an
 	// acknowledgement is in data-RX mode.
 	return e.state != StateConnected || e.awaitAck
+}
+
+// acceptControlChirp reports whether a detect may take or refresh rxLock
+// while the engine is looking for a control frame. Double-chirp locks always
+// qualify. A single-chirp lock qualifies only after the 320 ms copy-#2 window
+// plus 30 ms of slack, and only when the peak is strong enough to be a real
+// surviving control copy rather than room noise or HF false S2.
+func (e *Engine) acceptControlChirp(r syncx.Result) bool {
+	if !r.Found {
+		return false
+	}
+	if !e.expectingControl() || r.Double {
+		return true
+	}
+	if r.Offset < 0 || len(e.rxPCM)-r.Offset < proto.CtrlChirpSamples+360 {
+		return false
+	}
+	return r.Peak >= 120
 }
 
 // dataBurstEnded reports whether a failed data frame can be closed now.
