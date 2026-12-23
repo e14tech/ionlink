@@ -266,9 +266,12 @@ sample(n) = A * sin(phase(n))
 ```
 
 The two halves are concatenated and the 1,920-sample preamble is scaled to
-the burst RMS. The detector soft-clips QRN (`±3.5 × 1.4826 × median(|x|)`),
-CFAR-normalises `|corr|^2` by `median / ln(2)`, and combines chirp halves
-before thresholding. The start lock is the strongest correlation peak.
+the burst RMS. Receive audio is bandpassed to approximately 300–2800 Hz
+before chirp search. Buffers quieter than −80 dBFS (`0.0001` RMS) are
+ignored. The detector soft-clips QRN (`±3.5 × 1.4826 × median(|x|)`),
+CFAR-normalises `|corr|^2` by the larger of `median / ln(2)` and the local
+80 ms window noise estimate, and combines chirp halves before thresholding.
+The start lock is the strongest correlation peak.
 An earlier peak replaces it only when the earlier peak is at least 95% of
 that maximum, or when it lies within 24 samples (2 ms) and is at least 70%
 of the maximum. Data frames require `S2 ≥ 15`. Control frames combine
@@ -565,7 +568,7 @@ Commands:
 | `DISCONNECT` | Orderly teardown |
 | `PING` | Send PING |
 | `ABORT` | Drop the session immediately |
-| `VERSION` | Report `VERSION 0.6.0` |
+| `VERSION` | Report `VERSION 0.6.1` |
 | `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports integer 0–8; Gear L is `GEAR 0`. |
 | `COMP ON\|OFF` | Enable or disable per-frame compression |
 | `PTT ON\|OFF` | Key or unkey the configured PTT controller |

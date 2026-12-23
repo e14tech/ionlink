@@ -4,7 +4,7 @@ package proto
 import "strconv"
 
 const (
-	Version = "0.6.0"
+	Version = "0.6.1"
 
 	// ProtoVersion is the 4-bit wire version carried in control frames.
 	ProtoVersion = 6

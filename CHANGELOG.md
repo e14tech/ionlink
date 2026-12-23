@@ -3,6 +3,21 @@
 All notable IonLink releases are recorded here. Wire-format details live in
 [SPEC.md](SPEC.md).
 
+## v0.6.1 — 2026-12-23
+
+RX false-chirp-lock fix. Wire protocol is unchanged (protocol version 6).
+
+- Chirp CFAR normalises each 80 ms window against `max(globalMedian, localEnergy)`,
+  so clock ticks, taps, and QRN bursts in a quiet room no longer inflate S2/S4.
+  Stationary AWGN and WeakGoodHF keep the same lock floor down to −60 dBFS.
+- Capture audio is bandpassed to ~300–2800 Hz before the busy detector and
+  `sync.Detect`, stripping room rumble and the IC-7410 18–300 Hz USB-D skirt.
+- Dead-silence chirp search is gated at −80 dBFS (`0.0001` RMS). Real −58 dBFS
+  HF audio still detects.
+- In idle, calling, and ACK-wait, a single-chirp (`Double == false`) detect
+  does not take `rxLock`, assert `BUSY ON`, emit idle `SNR`, pause `callWait`,
+  or starve outgoing CONNECT.
+
 ## v0.6.0 — 2026-12-20
 
 Wire-breaking weak-signal HF control and PHY.

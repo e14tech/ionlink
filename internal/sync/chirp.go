@@ -147,7 +147,12 @@ func powerCorr(c []complex128) []float64 {
 	return out
 }
 
-func cfarNorm(p []float64) []float64 {
+// cfarNormLocal divides matched-filter power by max(globalMedianNorm, localNoise).
+// localNoise[i] is the expected noise correlator power from the energy in that
+// 80 ms window. Stationary AWGN keeps localNoise ≈ globalMedianNorm, so weak
+// HF chirps lose no sensitivity. A click or QRN burst raises local energy
+// without matching the chirp, and the score collapses.
+func cfarNormLocal(p, localEnergy []float64, tmplEnergy float64, nSamp int) []float64 {
 	out := make([]float64, len(p))
 	if len(p) == 0 {
 		return out
@@ -167,10 +172,52 @@ func cfarNorm(p []float64) []float64 {
 	if n0 < 1e-18 {
 		n0 = 1e-18
 	}
+	useLocal := len(localEnergy) == len(p) && tmplEnergy > 0 && nSamp > 0
 	for i, v := range p {
-		out[i] = v / n0
+		n := n0
+		if useLocal {
+			localN := localEnergy[i] * tmplEnergy / float64(nSamp)
+			if localN > n {
+				n = localN
+			}
+		}
+		out[i] = v / n
 	}
 	return out
+}
+
+func windowEnergy(x []float64, win, nPos int) []float64 {
+	out := make([]float64, nPos)
+	if win <= 0 || nPos <= 0 || len(x) < win {
+		return out
+	}
+	var sum float64
+	for i := 0; i < win; i++ {
+		sum += x[i] * x[i]
+	}
+	out[0] = sum
+	last := nPos
+	if max := len(x) - win + 1; last > max {
+		last = max
+	}
+	for i := 1; i < last; i++ {
+		sum += x[i+win-1]*x[i+win-1] - x[i-1]*x[i-1]
+		if sum < 0 {
+			sum = 0
+		}
+		out[i] = sum
+	}
+	return out
+}
+
+func chirpTemplateEnergy(bw int) float64 {
+	lo, hi := proto.ChirpBand(bw)
+	tmpl := basebandChirp(proto.ChirpHalfSamp, lo, hi)
+	var e float64
+	for _, v := range tmpl {
+		e += dsp.Mag2(v)
+	}
+	return e
 }
 
 // downChirpWindow returns the inclusive corrDn index range searched for the
@@ -338,8 +385,11 @@ func scoreBuffer(samples []float64, bw, maxLag int) (best4, best2 chirpScore, sU
 	if len(pUp) == 0 || len(pDn) == 0 {
 		return chirpScore{}, chirpScore{}, nil, nil
 	}
-	sUp = cfarNorm(pUp)
-	sDn = cfarNorm(pDn)
+	halfWin := proto.ChirpHalfSamp
+	localE := windowEnergy(clipped, halfWin, len(pUp))
+	tmplE := chirpTemplateEnergy(bw)
+	sUp = cfarNormLocal(pUp, localE, tmplE, halfWin)
+	sDn = cfarNormLocal(pDn, localE[:len(pDn)], tmplE, halfWin)
 	half := proto.ChirpHalfSamp
 	best4.s4 = -1
 	best2.s2 = -1
@@ -491,6 +541,15 @@ func resultFromScore(samples []float64, sc chirpScore, control bool, th threshol
 // before thresholding. Control frames use the 320 ms double chirp (S4);
 // data frames use the 160 ms single chirp (S2).
 func Detect(samples []float64, minPeak float64) Result {
+	if len(samples) < proto.ChirpSamples {
+		return Result{}
+	}
+	// Dead silence and near-zero capture must not CFAR-lock. The floor stays
+	// at −80 dBFS so a −58 dBFS IC-7410 USB-D noise floor still detects.
+	if dsp.RMS(samples) < dsp.RXSilenceRMS() {
+		return Result{}
+	}
+	samples = dsp.RXBandpass(samples)
 	best := detectOnce(samples, minPeak)
 	if best.Found && math.Abs(best.CFOHz) > 250 {
 		best.Found = false

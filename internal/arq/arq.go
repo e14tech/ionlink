@@ -137,6 +137,7 @@ type Engine struct {
 
 	role          role
 	busy          *dsp.BusyDetector
+	rxFilt        *dsp.RXFilter
 	lastBusy      bool // last Busy() value announced as BUSY ON/OFF
 	replyTX       bool
 	replyReady    time.Time
@@ -184,6 +185,7 @@ func New(cfg Config) *Engine {
 		rxHARQ:       map[byte]*fec.HARQBuffer{},
 		rxFail:       map[byte]int{},
 		busy:         dsp.NewBusyDetector(),
+		rxFilt:       dsp.NewRXFilter(),
 		lastBusy:     false,
 		incomingG:    -1,
 		rxExpectGear: -1,
@@ -615,9 +617,13 @@ func (e *Engine) PushRX(samples []float64) {
 			e.blankLeft = 0
 		}
 	}
-	if e.busy != nil && len(samples) > 0 {
+	busyPCM := samples
+	if e.rxFilt != nil && len(samples) > 0 {
+		busyPCM = e.rxFilt.Process(samples)
+	}
+	if e.busy != nil && len(busyPCM) > 0 {
 		e.busy.SetChirpLock(e.rxLock)
-		e.busy.Push(samples)
+		e.busy.Push(busyPCM)
 		if busy := e.busy.Busy(); busy != e.lastBusy {
 			e.lastBusy = busy
 			if busy {
@@ -633,6 +639,8 @@ func (e *Engine) PushRX(samples []float64) {
 		// body, which is longer than most OFDM data frames.
 		e.rxBulk = len(samples) >= proto.SampleRate/10
 	}
+	// Keep the capture buffer intact for OFDM/FSK decode. Detect applies the
+	// same ~300–2800 Hz RX bandpass on its search window.
 	e.rxPCM = append(e.rxPCM, samples...)
 	e.rxIdle += len(samples)
 	e.consumeRX()
@@ -755,7 +763,7 @@ func (e *Engine) consumeRX() {
 				if e.rxScanLen == 0 || len(e.rxPCM) >= e.rxScanLen+proto.ChirpHalfSamp {
 					e.rxScanLen = len(e.rxPCM)
 					r := syncx.Detect(e.rxPCM, 0.18)
-					if r.Found && chirpEnergy(e.rxPCM, r.Offset) > e.rxLockEnergy*4 && r.Offset > e.rxLockOff+proto.ChirpHalfSamp {
+					if r.Found && (!e.expectingControl() || r.Double) && chirpEnergy(e.rxPCM, r.Offset) > e.rxLockEnergy*4 && r.Offset > e.rxLockOff+proto.ChirpHalfSamp {
 						e.setRXLock(false)
 						e.rxTriedLen = 0
 						e.rxWaitLen = 0
@@ -763,7 +771,7 @@ func (e *Engine) consumeRX() {
 					}
 				}
 			} else if e.rxLockPeak > 0 && e.rxLockPeak < 40 {
-				if r := syncx.DetectCandidates(e.rxPCM, 0.18, 3); len(r) > 0 && r[0].Found && r[0].Peak >= 20 && r[0].Peak > e.rxLockPeak+4 {
+				if r := syncx.DetectCandidates(e.rxPCM, 0.18, 3); len(r) > 0 && r[0].Found && (!e.expectingControl() || r[0].Double) && r[0].Peak >= 20 && r[0].Peak > e.rxLockPeak+4 {
 					e.setRXLock(false)
 					e.rxTriedLen = 0
 					e.rxWaitLen = 0
@@ -820,7 +828,7 @@ func (e *Engine) consumeRX() {
 			if e.rxBulk {
 				// Prefer the earliest lock so a later, louder codeword does
 				// not hide the first frame of a multi-second burst.
-				if d := syncx.Detect(e.rxPCM, 0.18); d.Found && (!r.Found || d.Offset <= r.Offset+proto.ChirpHalfSamp) {
+				if d := syncx.Detect(e.rxPCM, 0.18); d.Found && (!e.expectingControl() || d.Double) && (!r.Found || d.Offset <= r.Offset+proto.ChirpHalfSamp) {
 					r = d
 				}
 			}
@@ -830,6 +838,13 @@ func (e *Engine) consumeRX() {
 				if len(e.rxPCM) > proto.SampleRate {
 					e.discardRX(len(e.rxPCM) - proto.CtrlChirpSamples*2)
 				}
+				return
+			}
+			// Control frames are always a 320 ms double chirp. A single-chirp
+			// lock in idle/calling/ACK-wait must not take rxLock, emit SNR, or
+			// hold BUSY ON: that false lock starves outgoing CONNECT/CONREQ.
+			if e.expectingControl() && !r.Double {
+				e.rxPendLen = 0
 				return
 			}
 			// Confirm the candidate after more audio arrives. A partial chirp
@@ -897,7 +912,7 @@ func (e *Engine) consumeRX() {
 		if e.rxLock && !e.rxBulk && !e.rxPreambleOK && len(e.rxPCM) >= e.rxLockOff+proto.CtrlChirpSamples {
 			// Refresh timing/CFO once more preamble has arrived. A lock taken
 			// on a partial chirp can sit on leftover audio ahead of the frame.
-			if r := syncx.Detect(e.rxPCM, 0.18); r.Found {
+			if r := syncx.Detect(e.rxPCM, 0.18); r.Found && (!e.expectingControl() || r.Double) {
 				off := r.Offset
 				if r.Offset > proto.SampleRate/10 {
 					// Same observation, shifted to the refreshed preamble.
@@ -941,7 +956,7 @@ func (e *Engine) consumeRX() {
 			// once per lock after the full control body is present.
 			if !e.rxCtrlRetry && (e.rxLockDouble || e.expectingControl()) {
 				e.rxCtrlRetry = true
-				if r := syncx.Detect(e.rxPCM, 0.18); r.Found {
+				if r := syncx.Detect(e.rxPCM, 0.18); r.Found && (!e.expectingControl() || r.Double) {
 					aligned2 := e.rxPCM
 					if absf(r.CFOHz) > 0.5 {
 						aligned2 = syncx.ApplyCFOCorrection(e.rxPCM, r.CFOHz)
@@ -1845,7 +1860,8 @@ func chirpEnergy(samples []float64, off int) float64 {
 
 func (e *Engine) expectingControl() bool {
 	// A caller, a listener, or a station waiting for ACK/NAK is looking
-	// for a control frame. A connected receiver that is not awaiting an
+	// for a control frame. Idle/DISC is the listener state (StateIdle in
+	// operator traces). A connected receiver that is not awaiting an
 	// acknowledgement is in data-RX mode.
 	return e.state != StateConnected || e.awaitAck
 }

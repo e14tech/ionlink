@@ -1,11 +1,13 @@
 # IonLink
 
-IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.6.0 is a wire-breaking
-release: control frames use a 320 ms double chirp and coherent pilot-aided
-OFDM-BPSK with a compact 48-bit control block, aimed at weak-signal HF
-paths. ISS/IRS `OVER`/`BREAK` turn-taking is unchanged. Gear 8 remains
-64-QAM R=3/4 with multi-codeword ARQ bursts. Gear L is the human-facing
-name of integer gear 0.
+IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.6.1 keeps the v0.6.0
+wire format and tightens receive chirp lock: local-energy CFAR, a
+~300–2800 Hz RX bandpass, a −80 dBFS silence floor, and a double-chirp
+guard on idle/calling control search. Control frames use a 320 ms double
+chirp and coherent pilot-aided OFDM-BPSK with a compact 48-bit control
+block, aimed at weak-signal HF paths. ISS/IRS `OVER`/`BREAK` turn-taking
+is unchanged. Gear 8 remains 64-QAM R=3/4 with multi-codeword ARQ bursts.
+Gear L is the human-facing name of integer gear 0.
 
 The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 [CHANGELOG.md](CHANGELOG.md).
@@ -20,7 +22,7 @@ The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 - Adaptive gears L, 1–8 with 1-RTT SNR/gear feedback
 - Multi-codeword ARQ bursts with selective ACK/NAK and QRN fallback
 - QC-LDPC, CRC-32C, block interleaving, Chase combining, and IR-HARQ
-- 160 ms up/down chirp preamble with CFAR detection and CFO recovery
+- 160 ms up/down chirp preamble with local-energy CFAR, ~300–2800 Hz RX bandpass, and CFO recovery
 - Optional per-frame zstd compression with a pinned public dictionary
 - Live sound-card audio via `malgo` (CGO) with a pure-Go stub
 - PTT/CAT: XML-RPC (flrig), serial RTS/DTR, or VOX/none
