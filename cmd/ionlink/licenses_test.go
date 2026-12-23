@@ -35,16 +35,58 @@ func TestLicenseOutput(t *testing.T) {
 	}
 
 	table := summaryTable(summary)
-	if !tableHas(table, "Go") {
-		t.Fatal("summary table does not mention Go")
+	rows := componentRows(ionlink.ThirdPartyLicenses)
+	if got, want := tableDataRows(table), len(rows); got != want {
+		t.Fatalf("full table has %d rows, want every THIRD_PARTY_LICENSES entry (%d)", got, want)
+	}
+	for _, row := range rows {
+		if !tableHas(table, row.name) {
+			t.Fatalf("full table is missing %s", row.name)
+		}
 	}
 	if !tableRowHas(table, "Go runtime and standard library", runtime.Version()) {
-		t.Fatalf("summary table Go row does not show runtime.Version() %s", runtime.Version())
+		t.Fatalf("full table Go row does not show runtime.Version() %s", runtime.Version())
+	}
+	checkGoModModules(t, table)
+}
+
+func TestVersionOutput(t *testing.T) {
+	out := versionOutput()
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	wantFirst := "IonLink " + proto.Version
+	if len(lines) == 0 || lines[0] != wantFirst {
+		t.Fatalf("first line = %q, want %q", lines[0], wantFirst)
+	}
+	if strings.Contains(out, ionlink.LicenseText) {
+		t.Fatal("-version output must not include the full LICENSE text")
+	}
+	if strings.Contains(out, ionlink.ThirdPartyLicenses) {
+		t.Fatal("-version output must not include the full THIRD_PARTY_LICENSES text")
+	}
+	table := summaryTable(out)
+	if table == "" {
+		t.Fatal("-version output does not contain the Built with table")
+	}
+	if got := tableDataRows(table); got != 4 {
+		t.Fatalf("short table has %d rows, want 4", got)
+	}
+	if !tableRowHas(table, "Go", runtime.Version()) {
+		t.Fatalf("short table Go row does not show runtime.Version() %s", runtime.Version())
+	}
+	if tableHas(table, "Go runtime and standard library") {
+		t.Fatal("short table should name the Go row just Go")
 	}
 	if !tableHas(table, "miniaudio") {
-		t.Fatal("summary table does not mention miniaudio")
+		t.Fatal("short table does not mention miniaudio")
 	}
+	checkGoModModules(t, table)
+	if !strings.HasSuffix(out, "Run ionlink -licenses for the full list and license texts.\n") {
+		t.Fatal("-version output is missing the full-list hint")
+	}
+}
 
+func checkGoModModules(t *testing.T, table string) {
+	t.Helper()
 	_, file, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("runtime.Caller failed")
@@ -71,11 +113,8 @@ func TestLicenseOutput(t *testing.T) {
 			if strings.HasPrefix(line, "require ") {
 				fields := strings.Fields(line)
 				if len(fields) >= 3 {
-					if !tableHas(table, fields[1]) {
-						t.Fatalf("summary table does not mention compiled module %s", fields[1])
-					}
 					if !tableRowHas(table, fields[1], fields[2]) {
-						t.Fatalf("summary table row for %s does not show version %s", fields[1], fields[2])
+						t.Fatalf("table row for %s does not show version %s", fields[1], fields[2])
 					}
 				}
 			}
@@ -88,43 +127,12 @@ func TestLicenseOutput(t *testing.T) {
 		if len(fields) < 2 {
 			continue
 		}
-		if !tableHas(table, fields[0]) {
-			t.Fatalf("summary table does not mention compiled module %s", fields[0])
-		}
 		if !tableRowHas(table, fields[0], fields[1]) {
-			t.Fatalf("summary table row for %s does not show version %s", fields[0], fields[1])
+			t.Fatalf("table row for %s does not show version %s", fields[0], fields[1])
 		}
 	}
 	if err := sc.Err(); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestVersionOutput(t *testing.T) {
-	out := versionOutput()
-	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-	wantFirst := "IonLink " + proto.Version
-	if len(lines) == 0 || lines[0] != wantFirst {
-		t.Fatalf("first line = %q, want %q", lines[0], wantFirst)
-	}
-	if strings.Contains(out, ionlink.LicenseText) {
-		t.Fatal("-version output must not include the full LICENSE text")
-	}
-	if strings.Contains(out, ionlink.ThirdPartyLicenses) {
-		t.Fatal("-version output must not include the full THIRD_PARTY_LICENSES text")
-	}
-	table := summaryTable(out)
-	if table == "" {
-		t.Fatal("-version output does not contain the Built with table")
-	}
-	if table != summaryTable(licenseSummary(licenseOutput())) {
-		t.Fatal("-version table differs from -licenses table")
-	}
-	if !tableHas(table, "Go") || !tableHas(table, "miniaudio") {
-		t.Fatal("-version table is missing Go or miniaudio")
-	}
-	if !strings.HasSuffix(out, "Run ionlink -licenses for the full license texts.\n") {
-		t.Fatal("-version output is missing the full-texts hint")
 	}
 }
 
@@ -142,6 +150,17 @@ func summaryTable(summary string) string {
 		lines = append(lines, line)
 	}
 	return strings.Join(lines, "\n")
+}
+
+func tableDataRows(table string) int {
+	n := 0
+	for _, line := range strings.Split(table, "\n") {
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "component") {
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 func tableHas(table, needle string) bool {

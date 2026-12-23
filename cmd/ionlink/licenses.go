@@ -27,7 +27,7 @@ func licenseOutput() string {
 	fmt.Fprintf(&b, "IonLink %s, BSD-3-Clause\n", proto.Version)
 	fmt.Fprintf(&b, "%s\n", ionlinkCopyright())
 	b.WriteByte('\n')
-	b.WriteString(builtWithSummary())
+	b.WriteString(builtWithSummary(false))
 	b.WriteByte('\n')
 	b.WriteString(licenseSummarySep)
 	b.WriteByte('\n')
@@ -50,22 +50,74 @@ func versionOutput() string {
 	fmt.Fprintf(&b, "%s\n", ionlinkCopyright())
 	b.WriteString("License: BSD-3-Clause\n")
 	b.WriteByte('\n')
-	b.WriteString(builtWithSummary())
+	b.WriteString(builtWithSummary(true))
 	b.WriteByte('\n')
-	b.WriteString("Run ionlink -licenses for the full license texts.\n")
+	b.WriteString("Run ionlink -licenses for the full list and license texts.\n")
 	return b.String()
 }
 
-func builtWithSummary() string {
+func builtWithSummary(short bool) string {
 	var b strings.Builder
 	b.WriteString("Built with:\n")
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "component\tversion\tlicense")
-	for _, row := range componentRows(ionlink.ThirdPartyLicenses) {
+	rows := componentRows(ionlink.ThirdPartyLicenses)
+	if short {
+		rows = shortRows(rows)
+	}
+	for _, row := range rows {
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", row.name, row.version, row.license)
 	}
 	_ = tw.Flush()
 	return b.String()
+}
+
+func shortRows(rows []licenseRow) []licenseRow {
+	direct := directModules(ionlink.GoMod)
+	var out []licenseRow
+	for _, row := range rows {
+		switch {
+		case row.name == "Go runtime and standard library":
+			row.name = "Go"
+			out = append(out, row)
+		case direct[row.name] || row.name == "miniaudio":
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
+func directModules(gomod string) map[string]bool {
+	out := make(map[string]bool)
+	inRequire := false
+	sc := bufio.NewScanner(strings.NewReader(gomod))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "require (" {
+			inRequire = true
+			continue
+		}
+		if inRequire && line == ")" {
+			break
+		}
+		if !inRequire {
+			if strings.HasPrefix(line, "require ") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					out[fields[1]] = true
+				}
+			}
+			continue
+		}
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 1 {
+			out[fields[0]] = true
+		}
+	}
+	return out
 }
 
 func ionlinkCopyright() string {
