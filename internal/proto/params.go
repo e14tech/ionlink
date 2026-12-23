@@ -4,10 +4,10 @@ package proto
 import "strconv"
 
 const (
-	Version = "0.6.1"
+	Version = "0.7.0-dev"
 
 	// ProtoVersion is the 4-bit wire version carried in control frames.
-	ProtoVersion = 6
+	ProtoVersion = 7
 
 	SampleRate = 12000
 	FFTSize    = 256

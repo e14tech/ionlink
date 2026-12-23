@@ -5,7 +5,7 @@ format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
 TNC) can encode, decode, and audit frames without reading the Go sources.
 v0.6 keeps the v0.1 TCP TNC ports and command set. Control frames use a
 320 ms double chirp, a compact 48-bit control block, rate-1/4 convolutional
-FEC, and coherent pilot-aided OFDM-BPSK. Protocol version is 6. Data gears
+FEC, and coherent pilot-aided OFDM-BPSK. Protocol version is 7. Data gears
 are unchanged from v0.5 except for the longer 160 ms data chirp.
 Operators see the survival gear as Gear L; on the wire and in TNC commands
 it is encoded as integer 0. v0.5 stations cannot decode v0.6 control frames.
@@ -475,10 +475,10 @@ The 32-bit payload is:
 | --- | --- |
 | 0–3 | Type nibble (see below) |
 | 4–11 | Session |
-| 12–19 | Arg: SACK for ACK/NAK/BREAK/CONACK, Seq for PING, else 0 |
+| 12–19 | Arg: SACK for ACK/NAK/BREAK/CONACK, Seq for PING and DISC, else 0 |
 | 20–23 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
 | 24–27 | Recommended next gear, 0–15 (Gear L is integer 0) |
-| 28–31 | Protocol version, transmitted as 6 for v0.6.0 |
+| 28–31 | Protocol version 7, except ACK, NAK, and BREAK, which carry the next expected sequence number modulo 16 |
 
 Type nibbles:
 
@@ -519,10 +519,11 @@ CONNECT answers with CONACK using the session id from the caller. Host
 software already knows the local and remote callsigns from the TNC command
 port.
 
-ACK and NAK carry measured SNR and the recommended next gear. That is the
-1-RTT rate-control path. A transmitter steps down when the peer recommends a
-lower gear, and steps up only after consecutive successful frames, one gear
-at a time.
+ACK, NAK, and BREAK carry measured SNR, the recommended next gear, and the
+next expected sequence number modulo 16. That sequence is the 1-RTT
+acknowledgement path. A DISC with Seq 1 is an echo of the peer's DISC.
+A transmitter steps down when the peer recommends a lower gear, and steps
+up only after consecutive successful frames, one gear at a time.
 
 ## 8. ARQ behaviour
 
@@ -577,7 +578,7 @@ Commands:
 | `DISCONNECT` | Orderly teardown |
 | `PING` | Send PING |
 | `ABORT` | Drop the session immediately |
-| `VERSION` | Report `VERSION 0.6.1` |
+| `VERSION` | Report `VERSION 0.7.0-dev` |
 | `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports integer 0–8; Gear L is `GEAR 0`. |
 | `COMP ON\|OFF` | Enable or disable per-frame compression |
 | `PTT ON\|OFF` | Key or unkey the configured PTT controller |
@@ -602,8 +603,15 @@ GEAR <0..8>   (Gear L is reported as 0)
 COMP <0|1>
 ```
 
-Bytes written to the data port are queued for transmission once the session
-is `CONNECTED`. Bytes received from the peer are written to the data port.
+The command and data ports are separate sockets, so a host must wait before it
+writes. Bytes are accepted only after `CONNECT` returns `OK`, or after
+`CONNECTED` for an incoming call, and are sent once the session is
+`CONNECTED`. Bytes written at any other time are discarded. The data port
+reports no error for this; the only sign is a `BUFFER 0` line. Bytes received
+from the peer are written to the data port.
+
+`CONNECT` replies `ERR CONNECT session in progress` while another session is
+open or closing.
 
 A host may integrate the TNC by moving PCM itself, or start `ionlink` to open
 the default sound card. Live audio is the default; `--audio=false` selects

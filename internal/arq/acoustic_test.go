@@ -208,6 +208,8 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 	b.PushRX(silence)
 	a.Disconnect()
 	for step := 0; step < 80; step++ {
+		a.PushRX(make([]float64, proto.SampleRate/50))
+		b.PushRX(make([]float64, proto.SampleRate/50))
 		for poll := 0; poll < 6; poll++ {
 			if tx := a.PullTX(); len(tx) > 0 {
 				streamBurst(b, tx)

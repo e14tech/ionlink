@@ -190,7 +190,7 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 			eng.PushRX(rx[:n])
 		}
 		// PullTX enforces listen-before-talk, including the replyTX exemption
-		// for CONACK/ACK/NAK and the StateDisconnecting exemption.
+		// for replies such as CONACK, ACK and NAK.
 		if tx := eng.PullTX(); len(tx) > 0 {
 			if !keyed {
 				_ = ctrl.SetPTT(true)

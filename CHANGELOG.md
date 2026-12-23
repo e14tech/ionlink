@@ -3,9 +3,10 @@
 All notable IonLink releases are recorded here. Wire-format details live in
 [SPEC.md](SPEC.md).
 
-## v0.6.1 — 2026-12-23
+## v0.7.0 — unreleased
 
-RX false-chirp-lock fix. Wire protocol is unchanged (protocol version 6).
+RX false-chirp-lock fix, plus the ARQ changes below. Protocol version is 7.
+v0.7.0 stations cannot talk to v0.6.0 stations.
 
 - Chirp CFAR normalises each 80 ms window against `max(globalMedian, localEnergy)`,
   with matched-chirp energy subtracted and local noise scaled by `1.60` so
@@ -53,13 +54,13 @@ Known limits:
 - In a noisy room with acoustic coupling, the busy detector can stay on most
   of the time and delay outgoing connects. In one 12.1 s room recording it
   was busy for about 10.4 s. v0.6.0 was slightly worse on the same clip, so
-  this is not a regression. A redesign is planned for v0.7.0.
+  this is not a regression. A redesign is still needed.
 - On HF multipath, a data burst can still occasionally be reported as
   `Double=true`. In a test of 1,440 bursts, 9 were: 4 through the first-copy
   check and 5 with `Copy=0` through another path.
 - Transfers started at gear 3 still failed in all 8 bad-HF and noisy-room
   simulator runs we tried. v0.5.0 and v0.6.0 fail the same 8, so this
-  isn't new. Work on it is planned for v0.7.0.
+  isn't new.
 - The receiver can send its NAK while the sender is still transmitting,
   when the first codeword of a longer burst fails. v0.6.0 does this too.
 - After a reply timeout the sender repeats the burst at the same gear and
@@ -73,6 +74,27 @@ Known limits:
 - `trainCFO` can't correct a leftover offset of 18.75 Hz or more after
   chirp correction. In 3,980 simulated chirps the largest leftover error
   was about 15 Hz, on the worst fading channel tested.
+
+ARQ and host changes in this unreleased version:
+
+- Bytes could go missing from the middle of a long message with no error,
+  after a drop to a slower gear. v0.4.1, v0.5.0, and v0.6.0 contain the
+  same code.
+- ACK, NAK, and BREAK now carry the next expected sequence number, modulo 16.
+- Hang-up retries in both roles, and ends within 30 s.
+- A connected session with a silent peer ends after 90 s.
+- CONNECT is accepted only when idle.
+- Data-port bytes are accepted only after CONNECT has been sent or a call
+  has been received.
+- PTT events now cover control frames.
+
+Known limits of the ARQ changes:
+
+- Two stations that call each other within about 0.3 s never connect.
+- A lost OVER leaves the sender waiting.
+- Idle listening uses roughly 3 to 5 times the CPU of v0.6.0, about a
+  third of one core on our 8-core Linux machine.
+- IonLink does not send a station ID, so the operator must identify.
 
 ## v0.6.0 — 2026-12-20
 
