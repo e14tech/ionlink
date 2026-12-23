@@ -3,52 +3,86 @@ package arq
 import (
 	"bytes"
 	"testing"
-	"time"
 
 	"github.com/e14tech/ionlink/internal/phy"
 )
 
 // A later codeword is held, then the gear drops from 63-byte to 27-byte frames.
 func TestStepDownAfterSelectiveACK(t *testing.T) {
-	l := newAudioLink()
-	l.e[0] = New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, NoCompress: true, LiveTiming: true, Session: 9, Now: func() time.Time { return l.now }})
-	l.e[1] = New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, NoCompress: true, LiveTiming: true, Now: func() time.Time { return l.now }})
-	l.connect(t)
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 16, Session: 9, NoCompress: true})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 16, Session: 9, NoCompress: true})
+	a.Connect("KE0AAA", "KE0BBB")
+	for i := 0; i < 16 && (a.State() != StateConnected || b.State() != StateConnected); i++ {
+		if tx := a.PullTX(); len(tx) > 0 {
+			b.PushRX(tx)
+		}
+		if tx := b.PullTX(); len(tx) > 0 {
+			a.PushRX(tx)
+		}
+	}
+	if a.State() != StateConnected || b.State() != StateConnected {
+		t.Fatalf("connect failed: %s / %s", a.State(), b.State())
+	}
 	payload := make([]byte, 400)
 	for i := range payload {
-		payload[i] = byte(i)
+		payload[i] = byte(i + 1)
 	}
-	if n := l.e[0].Write(payload); n != len(payload) {
-		// The caller may already have passed the token. Write from whoever is ISS.
-		if n = l.e[1].Write(payload); n != len(payload) {
-			t.Fatalf("write accepted %d", n)
-		}
+	if n := a.Write(payload); n != len(payload) {
+		t.Fatalf("write accepted %d", n)
 	}
+
 	held := false
 	dropped := false
-	for step := 0; step < 4000; step++ {
-		l.run(0.03)
-		if !held && len(l.sent) > 0 {
-			last := l.sent[len(l.sent)-1]
-			if _, ok := phy.DecodeControl(last); !ok && len(last) > phy.FrameSamples(5) {
-				held = true
+	for turn := 0; turn < 80; turn++ {
+		tx := a.PullTX()
+		if len(tx) == 0 {
+			tx = b.PullTX()
+			if len(tx) > 0 {
+				a.PushRX(tx)
 			}
+			continue
 		}
-		if l.e[0].Gear() <= 2 || l.e[1].Gear() <= 2 {
+		if _, ok := phy.DecodeControl(tx); ok {
+			b.PushRX(tx)
+			if reply := b.PullTX(); len(reply) > 0 {
+				a.PushRX(reply)
+			}
+			continue
+		}
+		one := phy.FrameSamples(a.txGear)
+		if !held && one > 0 && len(tx) > one+one/2 {
+			// Deliver only the later codeword so the receiver holds it.
+			b.PushRX(tx[one:])
+			held = true
+		} else {
+			b.PushRX(tx)
+		}
+		reply := b.PullTX()
+		if len(reply) == 0 {
+			continue
+		}
+		if cf, ok := phy.DecodeControl(reply); ok && cf.Gear <= 2 {
 			dropped = true
 		}
-		got := append(readAll(l.e[0]), readAll(l.e[1])...)
+		a.PushRX(reply)
+		if a.Gear() <= 2 || b.Gear() <= 2 {
+			dropped = true
+		}
+		got := readAll(b)
+		if len(got) > 0 && !bytes.HasPrefix(payload, got) {
+			t.Fatalf("delivered bytes differ: got %d", len(got))
+		}
 		if bytes.Equal(got, payload) {
+			if !held {
+				t.Fatal("later codeword was never held")
+			}
 			if !dropped {
-				t.Fatal("transfer finished without a drop to 27-byte frames")
+				t.Fatal("gear never dropped to 27-byte frames")
 			}
 			return
 		}
-		if len(got) > 0 && !bytes.HasPrefix(payload, got) && !bytes.Equal(got, payload) {
-			t.Fatalf("delivered bytes differ after %d steps", step)
-		}
 	}
-	t.Fatalf("held=%v dropped=%v delivered %d of %d", held, dropped, len(readAll(l.e[0]))+len(readAll(l.e[1])), len(payload))
+	t.Fatalf("held=%v dropped=%v delivered %d of %d gear %d", held, dropped, len(readAll(b)), len(payload), a.Gear())
 }
 
 func readAll(e *Engine) []byte {
