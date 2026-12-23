@@ -1,5 +1,8 @@
 # IonLink
 
+> [!WARNING]
+> **Known data-loss bug in v0.6.0.** A long message can arrive with bytes missing from the middle, with no error reported. It can happen when the link drops to a slower gear partway through a transfer. v0.4.1 and v0.5.0 contain the same code. Don't rely on these versions for anything important. A fix is planned for v0.7.0.
+
 IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.6.0 is a wire-breaking
 release: control frames use a 320 ms double chirp and coherent pilot-aided
 OFDM-BPSK with a compact 48-bit control block, aimed at weak-signal HF
