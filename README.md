@@ -119,3 +119,5 @@ Payload bytes use port 8301. v0.1 commands remain valid.
 ## License
 
 BSD-3-Clause. Copyright Josh Ernzen (KE0CPH) / e14tech.
+
+See THIRD_PARTY_LICENSES for the licenses of components compiled into the ionlink binary, and include that file together with LICENSE when sharing a built binary.
