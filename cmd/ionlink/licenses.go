@@ -5,23 +5,31 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"text/tabwriter"
 
 	"github.com/e14tech/ionlink"
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
+const licenseSummarySep = "--------"
+
 func printLicenses(w io.Writer) {
 	fmt.Fprint(w, licenseOutput())
 }
 
+func printVersion(w io.Writer) {
+	fmt.Fprint(w, versionOutput())
+}
+
 func licenseOutput() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "IonLink %s\n", proto.Version)
+	fmt.Fprintf(&b, "IonLink %s, BSD-3-Clause\n", proto.Version)
 	fmt.Fprintf(&b, "%s\n", ionlinkCopyright())
-	fmt.Fprintf(&b, "BSD-3-Clause\n")
-	for _, line := range componentSummary(ionlink.ThirdPartyLicenses) {
-		fmt.Fprintf(&b, "%s\n", line)
-	}
+	b.WriteByte('\n')
+	b.WriteString(builtWithSummary())
+	b.WriteByte('\n')
+	b.WriteString(licenseSummarySep)
+	b.WriteByte('\n')
 	b.WriteByte('\n')
 	b.WriteString(ionlink.LicenseText)
 	if !strings.HasSuffix(ionlink.LicenseText, "\n") {
@@ -32,6 +40,30 @@ func licenseOutput() string {
 	if !strings.HasSuffix(ionlink.ThirdPartyLicenses, "\n") {
 		b.WriteByte('\n')
 	}
+	return b.String()
+}
+
+func versionOutput() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "IonLink %s\n", proto.Version)
+	fmt.Fprintf(&b, "%s\n", ionlinkCopyright())
+	b.WriteString("License: BSD-3-Clause\n")
+	b.WriteByte('\n')
+	b.WriteString(builtWithSummary())
+	b.WriteByte('\n')
+	b.WriteString("Run ionlink -licenses for the full license texts.\n")
+	return b.String()
+}
+
+func builtWithSummary() string {
+	var b strings.Builder
+	b.WriteString("Built with:\n")
+	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "component\tversion\tlicense")
+	for _, row := range componentRows(ionlink.ThirdPartyLicenses) {
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", row.name, row.version, row.license)
+	}
+	_ = tw.Flush()
 	return b.String()
 }
 
@@ -46,15 +78,19 @@ func ionlinkCopyright() string {
 	return "Copyright Josh Ernzen (KE0CPH) / e14tech"
 }
 
-func componentSummary(text string) []string {
-	var out []string
-	var name, version, license string
+type licenseRow struct {
+	name, version, license string
+}
+
+func componentRows(text string) []licenseRow {
+	var out []licenseRow
+	var row licenseRow
 	flush := func() {
-		if name == "" {
+		if row.name == "" {
 			return
 		}
-		out = append(out, strings.TrimSpace(name+" "+version+" "+license))
-		name, version, license = "", "", ""
+		out = append(out, row)
+		row = licenseRow{}
 	}
 	sc := bufio.NewScanner(strings.NewReader(text))
 	for sc.Scan() {
@@ -62,17 +98,22 @@ func componentSummary(text string) []string {
 		switch {
 		case strings.HasPrefix(line, "Name:"):
 			flush()
-			name = strings.TrimSpace(strings.TrimPrefix(line, "Name:"))
+			row.name = strings.TrimSpace(strings.TrimPrefix(line, "Name:"))
 		case strings.HasPrefix(line, "Version:"):
-			version = strings.TrimSpace(strings.TrimPrefix(line, "Version:"))
+			row.version = strings.TrimSpace(strings.TrimPrefix(line, "Version:"))
 		case strings.HasPrefix(line, "License:"):
-			license = strings.TrimSpace(strings.TrimPrefix(line, "License:"))
-		case license != "" && strings.HasPrefix(line, "          "):
-			license += " " + strings.TrimSpace(line)
-		case strings.HasPrefix(line, "Source:"):
+			row.license = strings.TrimSpace(strings.TrimPrefix(line, "License:"))
+		case strings.HasPrefix(line, "Notes:") || strings.HasPrefix(line, "Source:"):
 			flush()
 		}
 	}
 	flush()
+	return out
+}
+
+func licenseSummary(out string) string {
+	if i := strings.Index(out, "\n"+licenseSummarySep+"\n"); i >= 0 {
+		return out[:i]
+	}
 	return out
 }
