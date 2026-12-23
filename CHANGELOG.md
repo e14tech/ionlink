@@ -12,20 +12,38 @@ RX false-chirp-lock fix. Wire protocol is unchanged (protocol version 6).
   stationary bandpassed AWGN stays at the original CFAR floor. Clock ticks,
   taps, and QRN bursts in a quiet room no longer inflate S2/S4. Stationary
   AWGN and WeakGoodHF keep the same lock floor down to −60 dBFS.
-- A data-burst single chirp is promoted to `Double` only when the earlier
-  copy scores at least `0.15` of the later peak, so OFDM sidelobes cannot
-  flip a multi-codeword burst into a false control lock.
+- A later single-chirp lock is treated as copy #2 of a control preamble only
+  when the earlier copy still looks like a chirp: `prev.s2 ≥ 15`, the pair
+  sum meets `S4`, and `(ratio ≥ 0.15 && rho ≥ 0.05) || rho ≥ 0.20`. `ratio`
+  is the earlier/later S2 ratio. `rho` is the weaker half's local-energy
+  correlation on a 0–2 scale. A faint first copy or a room-echo frame with
+  no lead-in still rewinds to copy #1. OFDM sidelobes on a data burst do not.
 - After the double-chirp window, idle/calling/ACK-wait still accept a strong
-  surviving single-copy control chirp (`Peak ≥ 120`). Weak single-chirp
-  locks remain rejected.
+  surviving single-copy control chirp (`Peak ≥ 120`) when the 160 ms window
+  after the chirp holds at least 10% of the chirp's 300–2800 Hz energy.
+  A lone chirp followed by silence or sub-300 Hz rumble is rejected.
 - Capture audio is bandpassed to ~300–2800 Hz before the busy detector and
   `sync.Detect`, stripping room rumble and the IC-7410 18–300 Hz USB-D skirt.
 - Dead-silence chirp search is gated at −80 dBFS (`0.0001` RMS) after the RX
   bandpass, so DC offset or 60 Hz hum cannot bypass the floor. Real −58 dBFS
   HF audio still detects.
-- In idle, calling, and ACK-wait, a single-chirp (`Double == false`) detect
-  does not take `rxLock`, assert `BUSY ON`, emit idle `SNR`, pause `callWait`,
-  or starve outgoing CONNECT.
+- In idle, calling, and ACK-wait, a weak or unaccompanied single-chirp
+  (`Double == false`) detect does not take `rxLock`, assert `BUSY ON`, emit
+  idle `SNR`, pause `callWait`, or starve outgoing CONNECT.
+
+Known limits:
+
+- If copy #1 survives but copy #2 and the body fade by about 20 dB or more,
+  the single chirp is rejected. In a reviewer's test, 10 dB still connected.
+- A lone chirp followed by in-band noise or another station's data can still
+  take the lock for about 0.9 s.
+- In a noisy room with acoustic coupling, the busy detector can stay on most
+  of the time and delay outgoing connects. In one 12.1 s room recording it
+  was busy for about 10.4 s. v0.6.0 was slightly worse on the same clip, so
+  this is not a regression. A redesign is planned for v0.7.0.
+- On HF multipath, a data burst can still occasionally be reported as
+  `Double=true`. In a test of 1,440 bursts, 9 were: 4 through the first-copy
+  check and 5 with `Copy=0` through another path.
 
 ## v0.6.0 — 2026-12-20
 

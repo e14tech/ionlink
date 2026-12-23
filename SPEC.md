@@ -274,8 +274,14 @@ CFAR-normalises `|corr|^2` by the larger of `median / ln(2)` and the local
 The start lock is the strongest correlation peak.
 An earlier peak replaces it only when it lies within 24 samples (2 ms) and
 is at least 70% of the maximum. Data frames require `S2 ≥ 15`. Control frames combine
-four half-chirps and require `S4 ≥ 22`. Coarse CFO is
-`d × B / (2 × N_half)` and is refined over `±2.5 Hz` in `0.15 Hz` steps.
+four half-chirps and require `S4 ≥ 22`. A later single-chirp lock is rewound
+to copy #1 only when the earlier copy has `S2 ≥ 15`, the pair meets `S4`,
+and `(ratio ≥ 0.15 && rho ≥ 0.05) || rho ≥ 0.20`, where `rho` is the weaker
+half's local-energy correlation. While listening for control, a single-chirp
+lock is accepted only after the 320 ms copy-#2 window, with `Peak ≥ 120` and
+at least 10% of the chirp's 300–2800 Hz energy in the following 160 ms.
+Coarse CFO is `d × B / (2 × N_half)` and is refined over `±2.5 Hz` in
+`0.15 Hz` steps.
 
 OFDM data frames follow the preamble with **two training symbols**. Every
 active carrier of those symbols carries the known Newman value. The receiver

@@ -383,16 +383,31 @@ func gated(v []float64, gate float64) []float64 {
 	return out
 }
 
+type chirpScan struct {
+	best4, best2 chirpScore
+	sUp, sDn     []float64
+	pUp, pDn     []float64
+	energy       []float64
+	tmplE        float64
+}
+
 func scoreBuffer(samples []float64, bw, maxLag int) (best4, best2 chirpScore, sUp, sDn []float64) {
+	sc := scanChirps(samples, bw, maxLag)
+	return sc.best4, sc.best2, sc.sUp, sc.sDn
+}
+
+func scanChirps(samples []float64, bw, maxLag int) chirpScan {
+	var best4, best2 chirpScore
+	var sUp, sDn []float64
 	need := proto.ChirpHalfSamp
 	if len(samples) < 2*need {
-		return chirpScore{}, chirpScore{}, nil, nil
+		return chirpScan{}
 	}
 	clipped := dsp.SoftClipQRN(samples)
 	bb := dsp.MixDown(clipped, float64(proto.SampleRate), proto.CenterHz)
 	pUp, pDn := matchedPower(bb, bw)
 	if len(pUp) == 0 || len(pDn) == 0 {
-		return chirpScore{}, chirpScore{}, nil, nil
+		return chirpScan{}
 	}
 	halfWin := proto.ChirpHalfSamp
 	localE := windowEnergy(clipped, halfWin, len(pUp))
@@ -470,7 +485,42 @@ func scoreBuffer(samples []float64, bw, maxLag int) (best4, best2 chirpScore, sU
 	}
 	best2 = refine(best2, false)
 	best4 = refine(best4, true)
-	return best4, best2, sUp, sDn
+	return chirpScan{best4: best4, best2: best2, sUp: sUp, sDn: sDn, pUp: pUp, pDn: pDn, energy: localE, tmplE: tmplE}
+}
+
+// firstCopyRho is the weaker half's local-energy-normalised correlation at
+// copy #1, on a 0–2 scale. Each half is searched within ±12 samples. If the
+// nominal start lies before the buffer, only the down half is judged.
+func firstCopyRho(sc chirpScan, i0, d int) float64 {
+	if sc.tmplE <= 0 || len(sc.pUp) == 0 || len(sc.energy) == 0 {
+		return 0
+	}
+	half := proto.ChirpHalfSamp
+	up, dn := 0.0, 0.0
+	for k := i0 - 12; k <= i0+12; k++ {
+		if k >= 0 && k < len(sc.pUp) && k < len(sc.energy) && sc.energy[k] > 0 {
+			if v := 2 * sc.pUp[k] / (sc.tmplE * sc.energy[k]); v > up {
+				up = v
+			}
+		}
+		j := k + half + d
+		if j >= 0 && j < len(sc.pDn) && j < len(sc.energy) && sc.energy[j] > 0 {
+			if v := 2 * sc.pDn[j] / (sc.tmplE * sc.energy[j]); v > dn {
+				dn = v
+			}
+		}
+	}
+	if i0 < 0 {
+		return dn
+	}
+	if dn < up {
+		return dn
+	}
+	return up
+}
+
+func firstCopyOK(ratio, rho float64) bool {
+	return (ratio >= 0.15 && rho >= 0.05) || rho >= 0.20
 }
 
 // thresholds holds the S2/S4 lock thresholds for one correlation buffer.
@@ -657,7 +707,8 @@ func preferEarlierLock(samples []float64, best Result, minPeak float64) Result {
 }
 
 func detectBW(samples []float64, minPeak float64, bw, maxLag int) Result {
-	best4, best2, sUp, sDn := scoreBuffer(samples, bw, maxLag)
+	sc := scanChirps(samples, bw, maxLag)
+	best4, best2, sUp, sDn := sc.best4, sc.best2, sc.sUp, sc.sDn
 	th := searchThresh(minPeak, len(sUp))
 
 	// A false S4 peak inside Gear L FSK must not override a much stronger
@@ -688,8 +739,17 @@ func detectBW(samples []float64, minPeak float64, bw, maxLag int) Result {
 				// sidelobes of a strong data preamble land at random lags.
 				prev4 := scoreAtCopy(sUp, sDn, bw, scoreI, best2.d, copyLagTol)
 				// Copy #1 may be far weaker than copy #2 after AGC settle.
-				// Same-lag is the check that a data-preamble sidelobe is not a first copy.
-				if prev4.s2 >= 15.0 && prev4.s2 >= 0.15*best2.s2 && prev4.s2+best2.s2 >= th.s4 {
+				// Same-lag plus local-energy rho reject a data-preamble sidelobe
+				// without dropping a faint or buffer-edge first copy.
+				ratio := 0.0
+				if best2.s2 > 0 {
+					ratio = prev4.s2 / best2.s2
+				}
+				rho := 0.0
+				if prev4.s2 >= 15.0 && prev4.s2+best2.s2 >= th.s4 {
+					rho = firstCopyRho(sc, prevI, best2.d)
+				}
+				if prev4.s2 >= 15.0 && firstCopyOK(ratio, rho) && prev4.s2+best2.s2 >= th.s4 {
 					r.Copy = 1
 					r.Double = true
 					r.Offset = scoreI + prev4.d/2

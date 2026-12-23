@@ -1889,7 +1889,34 @@ func (e *Engine) acceptControlChirp(r syncx.Result) bool {
 	if r.Offset < 0 || len(e.rxPCM)-r.Offset < proto.CtrlChirpSamples+360 {
 		return false
 	}
-	return r.Peak >= 120
+	if r.Peak < 120 {
+		return false
+	}
+	// A surviving control copy is followed by more in-band signal. A lone
+	// chirp, even with rumble after it, is not. Measure both windows on
+	// 300–2800 Hz audio with pad so the FFT edges stay outside the windows.
+	chirpE, nextE := bandpassedChirpPairEnergy(e.rxPCM, r.Offset)
+	return nextE >= 0.10*chirpE
+}
+
+// bandpassedChirpPairEnergy returns mean-square energy of the chirp window
+// and the ChirpSamples window immediately after it, on RX-bandpassed audio.
+func bandpassedChirpPairEnergy(pcm []float64, off int) (chirpE, nextE float64) {
+	const pad = 512
+	if off < 0 || off+2*proto.ChirpSamples > len(pcm) {
+		return 0, 0
+	}
+	start := off - pad
+	if start < 0 {
+		start = 0
+	}
+	end := off + 2*proto.ChirpSamples + pad
+	if end > len(pcm) {
+		end = len(pcm)
+	}
+	bp := dsp.RXBandpass(pcm[start:end])
+	local := off - start
+	return chirpEnergy(bp, local), chirpEnergy(bp, local+proto.ChirpSamples)
 }
 
 // dataBurstEnded reports whether a failed data frame can be closed now.
