@@ -11,3 +11,8 @@ var LicenseText string
 //
 //go:embed THIRD_PARTY_LICENSES
 var ThirdPartyLicenses string
+
+// GoMod is the module file from the repository root.
+//
+//go:embed go.mod
+var GoMod string

@@ -121,4 +121,4 @@ Payload bytes use port 8301. v0.1 commands remain valid.
 
 BSD-3-Clause. Copyright Josh Ernzen (KE0CPH) / e14tech.
 
-See THIRD_PARTY_LICENSES for the licenses of components compiled into the ionlink binary, and include that file together with LICENSE when sharing a built binary. `ionlink --version` prints the license summary, and `ionlink --licenses` prints the summary and the full texts.
+See THIRD_PARTY_LICENSES for the licenses of components compiled into the ionlink binary, and include that file together with LICENSE when sharing a built binary. `ionlink --version` prints a short license summary, and `ionlink --licenses` prints the full list and the license texts.
