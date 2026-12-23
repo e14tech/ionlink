@@ -845,6 +845,12 @@ func (e *Engine) consumeRX() {
 			// hold BUSY ON: that false lock starves outgoing CONNECT/CONREQ.
 			if e.expectingControl() && !r.Double {
 				e.rxPendLen = 0
+				// Same idle retention as a miss: keep two control chirps so
+				// copy #1 of a real double chirp is still present when copy #2
+				// arrives, and drop older audio.
+				if len(e.rxPCM) > proto.SampleRate {
+					e.discardRX(len(e.rxPCM) - proto.CtrlChirpSamples*2)
+				}
 				return
 			}
 			// Confirm the candidate after more audio arrives. A partial chirp

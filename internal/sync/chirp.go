@@ -173,10 +173,14 @@ func cfarNormLocal(p, localEnergy []float64, tmplEnergy float64, nSamp int) []fl
 		n0 = 1e-18
 	}
 	useLocal := len(localEnergy) == len(p) && tmplEnergy > 0 && nSamp > 0
+	// After the ~300–2800 Hz RX bandpass, noise power sits in 2500 Hz of the
+	// 6000 Hz Nyquist band. Scale localN by fs/(2·BW) so it stays commensurate
+	// with the CFAR median n0; otherwise clicks score ~2.4× hot.
+	bwScale := float64(proto.SampleRate) / (2 * (dsp.RXBandHiHz - dsp.RXBandLoHz))
 	for i, v := range p {
 		n := n0
 		if useLocal {
-			localN := localEnergy[i] * tmplEnergy / float64(nSamp)
+			localN := (localEnergy[i] * tmplEnergy / float64(nSamp)) * bwScale
 			if localN > n {
 				n = localN
 			}
@@ -544,12 +548,14 @@ func Detect(samples []float64, minPeak float64) Result {
 	if len(samples) < proto.ChirpSamples {
 		return Result{}
 	}
-	// Dead silence and near-zero capture must not CFAR-lock. The floor stays
-	// at −80 dBFS so a −58 dBFS IC-7410 USB-D noise floor still detects.
+	// Bandpass first so DC offset or 60 Hz hum on a muted mic cannot bypass
+	// the silence floor. The floor stays at −80 dBFS so a −58 dBFS IC-7410
+	// USB-D noise floor still detects. DetectCandidates calls Detect, so it
+	// inherits this RXBandpass + post-bandpass RMS guard.
+	samples = dsp.RXBandpass(samples)
 	if dsp.RMS(samples) < dsp.RXSilenceRMS() {
 		return Result{}
 	}
-	samples = dsp.RXBandpass(samples)
 	best := detectOnce(samples, minPeak)
 	if best.Found && math.Abs(best.CFOHz) > 250 {
 		best.Found = false

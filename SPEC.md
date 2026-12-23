@@ -267,14 +267,13 @@ sample(n) = A * sin(phase(n))
 
 The two halves are concatenated and the 1,920-sample preamble is scaled to
 the burst RMS. Receive audio is bandpassed to approximately 300–2800 Hz
-before chirp search. Buffers quieter than −80 dBFS (`0.0001` RMS) are
-ignored. The detector soft-clips QRN (`±3.5 × 1.4826 × median(|x|)`),
+before chirp search. After that bandpass, buffers quieter than −80 dBFS
+(`0.0001` RMS) are ignored. The detector soft-clips QRN (`±3.5 × 1.4826 × median(|x|)`),
 CFAR-normalises `|corr|^2` by the larger of `median / ln(2)` and the local
 80 ms window noise estimate, and combines chirp halves before thresholding.
 The start lock is the strongest correlation peak.
-An earlier peak replaces it only when the earlier peak is at least 95% of
-that maximum, or when it lies within 24 samples (2 ms) and is at least 70%
-of the maximum. Data frames require `S2 ≥ 15`. Control frames combine
+An earlier peak replaces it only when it lies within 24 samples (2 ms) and
+is at least 70% of the maximum. Data frames require `S2 ≥ 15`. Control frames combine
 four half-chirps and require `S4 ≥ 22`. Coarse CFO is
 `d × B / (2 × N_half)` and is refined over `±2.5 Hz` in `0.15 Hz` steps.
 
