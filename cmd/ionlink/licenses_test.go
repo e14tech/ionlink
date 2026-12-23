@@ -38,6 +38,9 @@ func TestLicenseOutput(t *testing.T) {
 	if !tableHas(table, "Go") {
 		t.Fatal("summary table does not mention Go")
 	}
+	if !tableRowHas(table, "Go runtime and standard library", runtime.Version()) {
+		t.Fatalf("summary table Go row does not show runtime.Version() %s", runtime.Version())
+	}
 	if !tableHas(table, "miniaudio") {
 		t.Fatal("summary table does not mention miniaudio")
 	}
@@ -67,8 +70,13 @@ func TestLicenseOutput(t *testing.T) {
 		if !inRequire {
 			if strings.HasPrefix(line, "require ") {
 				fields := strings.Fields(line)
-				if len(fields) >= 2 && !tableHas(table, fields[1]) {
-					t.Fatalf("summary table does not mention compiled module %s", fields[1])
+				if len(fields) >= 3 {
+					if !tableHas(table, fields[1]) {
+						t.Fatalf("summary table does not mention compiled module %s", fields[1])
+					}
+					if !tableRowHas(table, fields[1], fields[2]) {
+						t.Fatalf("summary table row for %s does not show version %s", fields[1], fields[2])
+					}
 				}
 			}
 			continue
@@ -77,11 +85,14 @@ func TestLicenseOutput(t *testing.T) {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 1 {
+		if len(fields) < 2 {
 			continue
 		}
 		if !tableHas(table, fields[0]) {
 			t.Fatalf("summary table does not mention compiled module %s", fields[0])
+		}
+		if !tableRowHas(table, fields[0], fields[1]) {
+			t.Fatalf("summary table row for %s does not show version %s", fields[0], fields[1])
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -136,6 +147,15 @@ func summaryTable(summary string) string {
 func tableHas(table, needle string) bool {
 	for _, line := range strings.Split(table, "\n") {
 		if strings.Contains(line, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func tableRowHas(table, name, version string) bool {
+	for _, line := range strings.Split(table, "\n") {
+		if strings.Contains(line, name) && strings.Contains(line, version) {
 			return true
 		}
 	}

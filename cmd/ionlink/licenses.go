@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"text/tabwriter"
 
@@ -88,6 +89,9 @@ func componentRows(text string) []licenseRow {
 	flush := func() {
 		if row.name == "" {
 			return
+		}
+		if row.name == "Go runtime and standard library" {
+			row.version = runtime.Version()
 		}
 		out = append(out, row)
 		row = licenseRow{}

@@ -57,10 +57,11 @@ IonLink zstd dictionary described in SPEC.md.
 ==============================================================================
 
 Name:     Go runtime and standard library
-Version:  Go 1.22
+Version:  runtime
 URL:      https://go.dev/
 License:  BSD-3-Clause
-Notes:    License files copied from the Go 1.22.2 distribution.
+Notes:    License texts copied from the Go 1.22.2 distribution. The printed
+          version is the Go release that built the binary.
 Source:   LICENSE and PATENTS from the Go 1.22.2 distribution
           https://github.com/golang/go/blob/go1.22.2/LICENSE
           https://github.com/golang/go/blob/go1.22.2/PATENTS
@@ -127,11 +128,12 @@ shall terminate as of the date such litigation is filed.
 ==============================================================================
 
 Name:     Sun math (1993)
-Version:  Go 1.22
+Version:  with Go
 URL:      https://go.dev/
 License:  Sun notice
-Notes:    fdlibm / msun routines used by package math. Use, copy, modify,
-          and distribute freely provided that this notice is preserved.
+Notes:    fdlibm / msun routines used by package math. License texts copied
+          from the Go 1.22.2 distribution. Use, copy, modify, and distribute
+          freely provided that this notice is preserved.
 Source:   src/math/sqrt.go in Go 1.22.2. The same 1993 notice appears in
           other compiled math files, including acosh.go, asinh.go, atanh.go,
           cbrt.go, erf.go, expm1.go, j0.go, j1.go, jn.go, lgamma.go, log.go,
@@ -153,11 +155,12 @@ The notice as it appears in src/math/sqrt.go:
 ==============================================================================
 
 Name:     Sun math (2004)
-Version:  Go 1.22
+Version:  with Go
 URL:      https://go.dev/
 License:  Sun notice
-Notes:    fdlibm / msun exp routine used by package math. Use, copy, modify,
-          and distribute freely provided that this notice is preserved.
+Notes:    fdlibm / msun exp routine used by package math. License texts
+          copied from the Go 1.22.2 distribution. Use, copy, modify, and
+          distribute freely provided that this notice is preserved.
 Source:   src/math/exp.go in Go 1.22.2
 
 The notice as it appears in src/math/exp.go:
@@ -209,11 +212,11 @@ The notice as it appears in src/math/gamma.go:
 ==============================================================================
 
 Name:     Lucent memmove
-Version:  Go 1.22
+Version:  with Go
 URL:      https://go.dev/
 License:  MIT
-Notes:    Inferno libkern memmove, memclr, and related runtime routines,
-          as shipped in Go 1.22.2.
+Notes:    Inferno libkern memmove, memclr, and related runtime routines.
+          License texts copied from the Go 1.22.2 distribution.
 Source:   src/runtime/memmove_amd64.s in Go 1.22.2. The same copyright
           notice and permission text appear in other architecture-specific
           runtime files, including memmove_386.s, memmove_arm.s,
@@ -289,11 +292,11 @@ The notice as it appears in src/crypto/internal/edwards25519/scalar.go:
 ==============================================================================
 
 Name:     MD5 assembly
-Version:  Go 1.22
+Version:  with Go
 URL:      https://go.dev/
 License:  public domain
-Notes:    MD5 block routines as shipped in Go 1.22.2. Public domain
-          dedication by Marc Bevand.
+Notes:    MD5 block routines. License texts copied from the Go 1.22.2
+          distribution. Public domain dedication by Marc Bevand.
 Source:   src/crypto/md5/md5block_amd64.s in Go 1.22.2. Package crypto/md5
           is linked into ./cmd/ionlink. Architecture-specific copies of the
           same dedication appear in md5block_386.s and md5block_ppc64x.s.
@@ -318,10 +321,11 @@ The notice as it appears in src/crypto/md5/md5block_amd64.s:
 ==============================================================================
 
 Name:     CRC32 ppc64le
-Version:  Go 1.22
+Version:  with Go
 URL:      https://github.com/antonblanchard/crc32-vpmsum
 License:  BSD-3-Clause
-Notes:    CRC32 VPMSUM routines for ppc64le, as shipped in Go 1.22.2.
+Notes:    CRC32 VPMSUM routines for ppc64le. License texts copied from the
+          Go 1.22.2 distribution.
           The source comment states that the original work was dual
           licensed under GPL and Apache 2, and that IBM contributed this
           Go port under the Go license.
