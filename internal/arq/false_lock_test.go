@@ -76,7 +76,7 @@ func TestSurvivingSingleChirpWithControlBodyAccepted(t *testing.T) {
 	surviving := append([]float64{}, frame[proto.ChirpSamples:]...)
 	surviving = append(surviving, make([]float64, proto.SampleRate/5)...)
 	eng.PushRX(surviving)
-	if eng.State() != StateConnected && !eng.rxLock {
+	if eng.State() != StateConnected {
 		t.Fatalf("surviving single control chirp with body was rejected, state=%s lock=%v", eng.State(), eng.rxLock)
 	}
 }
@@ -93,10 +93,26 @@ func TestCallingFalseSingleChirpRecoversAndAcceptsCONACK(t *testing.T) {
 	caller.NoteTXDone()
 
 	pre := sync.Preamble(0.25)
-	falseLock := append(append(make([]float64, 240), pre...), make([]float64, proto.CtrlChirpSamples+proto.SampleRate/5)...)
-	caller.PushRX(falseLock)
-	if caller.rxLock {
-		t.Fatal("calling engine held rxLock on a false single-chirp")
+	burst := phy.EncodeDataFrame(7, phy.DataHeader{Type: proto.FrameDATA, Session: 99, Seq: 1}, []byte("other-station"))
+	falseLock := append(append(make([]float64, 240), pre...), burst...)
+	falseLock = append(falseLock, make([]float64, proto.SampleRate)...)
+	held := false
+	for off := 0; off < len(falseLock); off += 360 {
+		end := off + 360
+		if end > len(falseLock) {
+			end = len(falseLock)
+		}
+		caller.PushRX(falseLock[off:end])
+		if caller.rxLock {
+			held = true
+		}
+	}
+	if !held {
+		t.Fatal("false single-chirp never took rxLock")
+	}
+	// Drain the false observation so the caller can talk again.
+	for i := 0; i < 40 && caller.rxLock; i++ {
+		caller.PushRX(make([]float64, 360))
 	}
 	time.Sleep(40 * time.Millisecond)
 	if tx := caller.PullTX(); len(tx) == 0 {

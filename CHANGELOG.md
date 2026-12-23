@@ -21,7 +21,13 @@ RX false-chirp-lock fix. Wire protocol is unchanged (protocol version 6).
 - After the double-chirp window, idle/calling/ACK-wait still accept a strong
   surviving single-copy control chirp (`Peak ≥ 120`) when the 160 ms window
   after the chirp holds at least 10% of the chirp's 300–2800 Hz energy.
-  A lone chirp followed by silence or sub-300 Hz rumble is rejected.
+  A lone chirp followed by silence is rejected. Rumble well below the
+  passband (tested at 60 and 100 Hz) is also rejected; strong rumble near
+  the band edge can still lock, for example 280+410 Hz at the test level
+  and 150+280 Hz at twice that level.
+- A control frame whose start is clipped by up to 160 ms still decodes:
+  a single-chirp lock is retried as copy #2, with missing copy-#1 audio
+  filled by silence.
 - Capture audio is bandpassed to ~300–2800 Hz before the busy detector and
   `sync.Detect`, stripping room rumble and the IC-7410 18–300 Hz USB-D skirt.
 - Dead-silence chirp search is gated at −80 dBFS (`0.0001` RMS) after the RX
@@ -33,8 +39,9 @@ RX false-chirp-lock fix. Wire protocol is unchanged (protocol version 6).
 
 Known limits:
 
-- If copy #1 survives but copy #2 and the body fade by about 20 dB or more,
-  the single chirp is rejected. In a reviewer's test, 10 dB still connected.
+- If copy #1 survives but copy #2 and the body fade, the single chirp can
+  be rejected. With copy #2 and the body 10 dB down it connected 3/3; at
+  15 dB down it connected 0/3.
 - A lone chirp followed by in-band noise or another station's data can still
   take the lock for about 0.9 s.
 - In a noisy room with acoustic coupling, the busy detector can stay on most

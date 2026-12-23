@@ -1296,6 +1296,14 @@ func (e *Engine) decodeControlSearch(aligned []float64, peak int, wide bool) (ph
 	if cf, used, ok := tryOff(e.rxPCM, 0, false); ok {
 		return cf, used, true
 	}
+	// A single-chirp control lock can be copy #2 of a preamble whose first
+	// copy was clipped by PTT or VOX delay. The body then starts one chirp
+	// earlier than a copy-#1 lock implies.
+	if !e.rxLockDouble && e.expectingControl() {
+		if cf, used, ok := e.decodeAsCopy2(aligned, peak); ok {
+			return cf, used, true
+		}
+	}
 	if !wide {
 		return phy.ControlFrame{}, 0, false
 	}
@@ -1321,6 +1329,34 @@ func (e *Engine) decodeControlSearch(aligned []float64, peak int, wide bool) (ph
 			if cf, used, ok := tryOff(corr, d, false); ok {
 				return cf, used, true
 			}
+		}
+	}
+	return phy.ControlFrame{}, 0, false
+}
+
+// decodeAsCopy2 decodes a control frame whose surviving chirp at peak is
+// copy #2. Missing copy-#1 audio before the buffer is filled with silence.
+func (e *Engine) decodeAsCopy2(aligned []float64, peak int) (phy.ControlFrame, int, bool) {
+	need := e.ctrlNeed()
+	for _, d := range []int{0, -8, 8, -16, 16, -32, 32} {
+		off := peak - proto.ChirpSamples + d
+		end := off + need
+		if end <= 0 || end > len(aligned) {
+			continue
+		}
+		slice := make([]float64, need)
+		if off < 0 {
+			copy(slice[-off:], aligned[:end])
+		} else {
+			copy(slice, aligned[off:end])
+		}
+		if llr, ok := phy.DemodControlLLRBW(slice, e.cfg.Bandwidth); ok {
+			if cf, ok := phy.DecodeControlFromLLR(llr); ok {
+				return cf, end, true
+			}
+		}
+		if cf, ok := phy.DecodeControlFast(slice); ok {
+			return cf, end, true
 		}
 	}
 	return phy.ControlFrame{}, 0, false

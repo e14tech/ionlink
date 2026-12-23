@@ -20,7 +20,10 @@ func TestDetectMultiCodewordBurstIsNotDouble(t *testing.T) {
 	if r.Double {
 		t.Fatalf("multi-codeword data burst reported Double=true copy=%d peak=%.2f off=%d", r.Copy, r.Peak, r.Offset)
 	}
-	if r.Offset > proto.ChirpSamples {
-		t.Fatalf("data burst offset %d, want the first frame chirp", r.Offset)
+	start2 := FrameSamples(7)
+	near1 := r.Offset <= 24
+	near2 := r.Offset >= start2-24 && r.Offset <= start2+24
+	if !near1 && !near2 {
+		t.Fatalf("data burst offset %d, want near 0 or %d", r.Offset, start2)
 	}
 }

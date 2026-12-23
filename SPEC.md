@@ -280,6 +280,9 @@ and `(ratio ≥ 0.15 && rho ≥ 0.05) || rho ≥ 0.20`, where `rho` is the weake
 half's local-energy correlation. While listening for control, a single-chirp
 lock is accepted only after the 320 ms copy-#2 window, with `Peak ≥ 120` and
 at least 10% of the chirp's 300–2800 Hz energy in the following 160 ms.
+If that lock is copy #2 of a preamble whose start was clipped by up to
+160 ms, the decoder retries the body one chirp earlier and fills any
+missing copy-#1 samples with silence.
 Coarse CFO is `d × B / (2 × N_half)` and is refined over `±2.5 Hz` in
 `0.15 Hz` steps.
 
