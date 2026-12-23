@@ -25,6 +25,7 @@ func TestPTTEventsBracketEveryTransmission(t *testing.T) {
 	a := liveEngine(&now, "KE0AAA", 9, &lines)
 	burst := func(what string) {
 		t.Helper()
+		from := len(lines)
 		n := 0
 		for i := 0; i < 700 && n == 0; i++ {
 			n = len(a.PullTX())
@@ -38,6 +39,15 @@ func TestPTTEventsBracketEveryTransmission(t *testing.T) {
 		off := lastPTT(lines)
 		if n == 0 || on != "PTT ON" || mid != "PTT ON" || off != "PTT OFF" {
 			t.Fatalf("%s: samples %d start %q mid %q end %q", what, n, on, mid, off)
+		}
+		var ptt []string
+		for _, s := range lines[from:] {
+			if strings.HasPrefix(s, "PTT ") {
+				ptt = append(ptt, s)
+			}
+		}
+		if len(ptt) != 2 {
+			t.Fatalf("%s: want one ON and one OFF, got %q", what, ptt)
 		}
 	}
 	a.Connect("KE0AAA", "KE0BBB")

@@ -20,7 +20,7 @@ func TestControlTypesSurviveWire(t *testing.T) {
 		if !ok {
 			t.Fatalf("type %d did not decode", ty)
 		}
-		if out.Type != ty || out.Session != 9 || out.Gear != 3 {
+		if out.Type != ty || out.Session != 9 || out.Gear != 3 || out.SNR != 6 {
 			t.Fatalf("type %d header changed: %+v", ty, out)
 		}
 		switch ty {
@@ -35,13 +35,22 @@ func TestControlTypesSurviveWire(t *testing.T) {
 			if out.Seq != 1 {
 				t.Fatalf("DISC echo mark %d", out.Seq)
 			}
+			if out.Extra != proto.ProtoVersion {
+				t.Fatalf("DISC version %d", out.Extra)
+			}
 		case proto.FramePING:
 			if out.Seq != 17 {
 				t.Fatalf("PING Seq %d", out.Seq)
 			}
+			if out.Extra != proto.ProtoVersion {
+				t.Fatalf("PING version %d", out.Extra)
+			}
 		case proto.FrameCONNECT, proto.FrameCONACK, proto.FrameOVER:
 			if out.Extra != proto.ProtoVersion {
 				t.Fatalf("type %d version %d", ty, out.Extra)
+			}
+			if ty == proto.FrameCONACK && out.SACK != 0x05 {
+				t.Fatalf("CONACK arg %d", out.SACK)
 			}
 		}
 	}

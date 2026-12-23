@@ -92,8 +92,7 @@ Known limits of the ARQ changes:
 
 - Two stations that call each other within about 0.3 s never connect.
 - A lost OVER leaves the sender waiting.
-- Idle listening uses roughly 3 to 5 times the CPU of v0.6.0, about a
-  third of one core on our 8-core Linux machine.
+- Idle listening uses more CPU than v0.6.0.
 - IonLink does not send a station ID, so the operator must identify.
 
 ## v0.6.0 — 2026-12-20

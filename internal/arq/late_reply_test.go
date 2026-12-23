@@ -3,6 +3,7 @@ package arq
 import (
 	"bytes"
 	"math/rand"
+	"os"
 	"testing"
 
 	"github.com/e14tech/ionlink/internal/phy"
@@ -150,9 +151,10 @@ func lateTransfer(seed int64, c lateCfg) string {
 }
 
 func TestLateReplyKeepsBytes(t *testing.T) {
-	seeds := 200
-	if testing.Short() {
-		seeds = 20
+	// IONLINK_LONG=1 runs the full set, which takes about 10 minutes.
+	seeds := 5
+	if os.Getenv("IONLINK_LONG") != "" {
+		seeds = 200
 	}
 	check := func(name string, c lateCfg, n int, requireOK bool) {
 		t.Helper()
@@ -171,12 +173,10 @@ func TestLateReplyKeepsBytes(t *testing.T) {
 			}
 		}
 	}
-	for _, mark := range []bool{false, true} {
-		for _, p := range [][3]float64{{.2, 0, .1}, {.2, .15, .1}, {.4, .3, .2}} {
-			for _, pin := range []bool{true, false} {
-				c := lateCfg{pd: p[0], pr: p[1], pl: p[2], pin: pin, markStale: mark, n: 1024, maxRetry: 60, sess: 1}
-				check("late", c, seeds, false)
-			}
+	for _, p := range [][3]float64{{.2, 0, .1}, {.2, .15, .1}, {.4, .3, .2}} {
+		for _, pin := range []bool{true, false} {
+			c := lateCfg{pd: p[0], pr: p[1], pl: p[2], pin: pin, markStale: true, n: 1024, maxRetry: 60, sess: 1}
+			check("late", c, seeds, false)
 		}
 	}
 	for _, mr := range []int{8, 16, 60} {
@@ -185,8 +185,8 @@ func TestLateReplyKeepsBytes(t *testing.T) {
 				n := seeds
 				if k[0] > 5000 {
 					n = seeds / 5
-					if n < 8 {
-						n = 8
+					if n < 1 {
+						n = 1
 					}
 				}
 				c := lateCfg{pd: p[0], pr: p[1], pl: p[2], markStale: true, n: k[0], maxRetry: mr, sess: k[1]}

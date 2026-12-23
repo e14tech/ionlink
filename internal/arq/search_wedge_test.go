@@ -67,6 +67,8 @@ func TestSearchDecodesAfterLongBuffer(t *testing.T) {
 	}
 }
 
+// A clean NAK must decode before the reply wait runs out, even when the last
+// scan length is left over from a longer buffer.
 func TestLateNAKStillDecodes(t *testing.T) {
 	for _, stale := range []int{20000, 32000, 48000} {
 		now := time.Unix(1000, 0)
@@ -80,31 +82,14 @@ func TestLateNAKStillDecodes(t *testing.T) {
 		a.rxScanLen = stale
 		nak := phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 1}, 2300)
 		pushAudio(a, &now, append(make([]float64, 1200), nak...))
-		decoded := false
-		for i := 0; i < 200; i++ {
+		for i := 0; i < 200 && a.gear != 1; i++ {
 			pushAudio(a, &now, make([]float64, 360))
-			if !a.awaitAck || a.gear < 3 {
-				decoded = true
-				break
-			}
-			if len(a.PullTX()) > 0 {
-				break
+			if a.gear != 1 && len(a.PullTX()) > 0 {
+				t.Fatalf("rxScanLen=%d: resent before the NAK decoded", stale)
 			}
 		}
-		if !decoded && a.awaitAck {
-			// A timeout resend is allowed only if the NAK is then decoded.
-			now = now.Add(2 * time.Second)
-			a.NoteTXDone()
-			pushAudio(a, &now, nak)
-			for k := 0; k < 170 && a.awaitAck; k++ {
-				pushAudio(a, &now, make([]float64, 360))
-			}
-		}
-		if a.awaitAck && a.State() == StateConnected && len(a.burst) > 0 && a.retries == 0 {
+		if a.gear != 1 {
 			t.Fatalf("rxScanLen=%d: NAK never decoded", stale)
-		}
-		if a.State() != StateConnected && a.State() != StateDisc {
-			t.Fatalf("rxScanLen=%d: state %s", stale, a.State())
 		}
 	}
 }

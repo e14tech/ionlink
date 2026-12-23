@@ -1,14 +1,15 @@
-# IonLink v0.6 Wire Protocol
+# IonLink v0.7 Wire Protocol
 
-IonLink is an HF adaptive ARQ modem. This document specifies the v0.6 on-air
+IonLink is an HF adaptive ARQ modem. This document specifies the v0.7 on-air
 format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
 TNC) can encode, decode, and audit frames without reading the Go sources.
-v0.6 keeps the v0.1 TCP TNC ports and command set. Control frames use a
+v0.7 keeps the v0.1 TCP TNC ports and command set. Control frames use a
 320 ms double chirp, a compact 48-bit control block, rate-1/4 convolutional
 FEC, and coherent pilot-aided OFDM-BPSK. Protocol version is 7. Data gears
 are unchanged from v0.5 except for the longer 160 ms data chirp.
 Operators see the survival gear as Gear L; on the wire and in TNC commands
-it is encoded as integer 0. v0.5 stations cannot decode v0.6 control frames.
+it is encoded as integer 0. v0.6 and v0.7 stations cannot connect to each
+other.
 
 PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
 FEC information blocks are packed MSB-first. Bits inside a byte are also taken
@@ -522,6 +523,10 @@ port.
 ACK, NAK, and BREAK carry measured SNR, the recommended next gear, and the
 next expected sequence number modulo 16. That sequence is the 1-RTT
 acknowledgement path. A DISC with Seq 1 is an echo of the peer's DISC.
+In ACK, NAK, and BREAK, SACK bit `i` means the frame `i` places after the next
+expected one is held. Bit 0 is always 0 in a reply to data and 1 in the answer
+to a PING, so a PING answer never acknowledges data. The CONACK arg is always
+at least 1.
 A transmitter steps down when the peer recommends a lower gear, and steps
 up only after consecutive successful frames, one gear at a time.
 
@@ -531,7 +536,11 @@ States: `DISC`, `CALLING`, `CONNECTED`, `DISCONNECTING`.
 
 A connected station that receives DISC echoes DISC and enters `DISC`. The
 station that started teardown leaves `DISCONNECTING` when that echo arrives,
-and retransmits DISC if the reply window expires.
+and retransmits DISC if the reply window expires. It sends at most 4 DISC
+frames and gives up after 30 s.
+
+A station accepts CONNECT only in `DISC`. A connected station that hears no
+valid frame for 90 s ends the session.
 
 - A TX burst carries 1–8 data codewords back-to-back. Each codeword is a
   complete data frame with its own chirp, training symbols, sequence number,
@@ -543,6 +552,9 @@ and retransmits DISC if the reply window expires.
   sequence order. Clean codewords are acknowledged in the SACK bitmap;
   only missing or failed codewords are retransmitted, with HARQ combining
   per sequence number.
+- When the receiver recommends a gear with a smaller payload than the one it
+  just received, it drops every frame it holds and reports SACK 0, because
+  the sender may re-cut its unacknowledged bytes to fit.
 - CONNECT is retried by the caller until CONACK arrives or the retry limit
   expires.
 - The CONNECT caller becomes ISS on CONACK. The responder is IRS. Only ISS

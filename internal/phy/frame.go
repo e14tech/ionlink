@@ -237,7 +237,9 @@ func DecodeMother(gear int, mother []float64) DecodeResult {
 }
 
 // ControlFrame is a decoded v0.6.0 control payload.
-// ACK/NAK/BREAK carry a selective bitmap: bit i set means burst slot i decoded.
+// In ACK/NAK/BREAK, Seq is the next expected sequence number modulo 16 and
+// SACK bit i means the frame i places after it is held. Bit 0 is always 0 in
+// a reply to data and 1 in a PING answer.
 type ControlFrame struct {
 	Type     byte
 	Session  byte

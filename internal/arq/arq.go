@@ -892,7 +892,7 @@ func (e *Engine) consumeRX() {
 		} else {
 			// Live audio arrives in ~30 ms chunks. Re-running the wide
 			// CFAR search on every chunk dominates CPU and stalls DISC.
-			if !e.rxBulk && e.rxScanLen > 0 && len(e.rxPCM) < e.rxScanLen+proto.SampleRate/40 {
+			if !e.rxBulk && e.rxScanLen > 0 && len(e.rxPCM) < e.rxScanLen+proto.ChirpHalfSamp {
 				return
 			}
 			e.rxScanLen = len(e.rxPCM)
