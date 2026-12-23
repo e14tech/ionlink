@@ -1,5 +1,8 @@
 # IonLink
 
+> [!WARNING]
+> **Known data-loss bug in v0.6.0.** A long message can arrive with bytes missing from the middle, with no error reported. It can happen when the link drops to a slower gear partway through a transfer. v0.4.1 and v0.5.0 contain the same code. Don't rely on these versions for anything important. A fix is planned for v0.7.0.
+
 IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.6.1 keeps the v0.6.0
 wire format and tightens receive chirp lock: local-energy CFAR, a
 ~300–2800 Hz RX bandpass, a −80 dBFS silence floor, and a double-chirp
