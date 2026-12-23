@@ -72,7 +72,7 @@ Known limits:
   symbol are handled better.
 - `trainCFO` can't correct a leftover offset of 18.75 Hz or more after
   chirp correction. In 3,980 simulated chirps the largest leftover error
-  was 14.6 Hz, on the worst fading channel tested.
+  was about 15 Hz, on the worst fading channel tested.
 
 ## v0.6.0 — 2026-12-20
 

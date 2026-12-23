@@ -110,26 +110,19 @@ func TestCallingFalseSingleChirpReleasesThenAcceptsCONACK(t *testing.T) {
 	if !held {
 		t.Fatal("false single-chirp never took rxLock")
 	}
+	// Drain the false observation so the caller can talk again.
+	for i := 0; i < 40 && caller.rxLock; i++ {
+		caller.PushRX(make([]float64, 360))
+	}
+	time.Sleep(40 * time.Millisecond)
+	if tx := caller.PullTX(); len(tx) == 0 {
+		t.Fatal("calling engine did not recover to send CONREQ")
+	}
+	caller.NoteTXDone()
+
 	conack := phy.EncodeControl(phy.ControlFrame{Type: proto.FrameCONACK, Session: 11, SNR: 8, Gear: 3})
-	if caller.rxLock {
-		// A CONACK that arrives while the false lock is held is offered
-		// here. The current engine stays on the false observation, so this
-		// push is not expected to connect.
-		caller.PushRX(conack)
-	}
-	if caller.State() != StateConnected {
-		// Drain the false observation so the caller can talk again.
-		for i := 0; i < 40 && caller.rxLock; i++ {
-			caller.PushRX(make([]float64, 360))
-		}
-		time.Sleep(40 * time.Millisecond)
-		if tx := caller.PullTX(); len(tx) == 0 {
-			t.Fatal("calling engine did not recover to send CONREQ")
-		}
-		caller.NoteTXDone()
-		caller.PushRX(conack)
-		caller.PushRX(make([]float64, proto.SampleRate/5))
-	}
+	caller.PushRX(conack)
+	caller.PushRX(make([]float64, proto.SampleRate/5))
 	if caller.State() != StateConnected {
 		t.Fatalf("real CONACK not accepted after false chirp, state=%s", caller.State())
 	}

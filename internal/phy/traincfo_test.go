@@ -14,11 +14,11 @@ func TestTrainCFOSignAndRange(t *testing.T) {
 		frame := EncodeDataFrame(gear, DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}, []byte("train-cfo"))
 		body := frame[proto.ChirpSamples:]
 		mode := ModeForGear(gear)
-		for _, cfo := range []float64{-12, -6, 0, 6, 12} {
+		for _, cfo := range []float64{-17, -12, -6, 0, 6, 12, 17} {
 			shifted := channel.Apply(body, channel.Config{CFOHz: cfo, NoAWGN: true, Seed: 1})
 			got := trainCFO(shifted, mode)
 			if math.Abs(got-cfo) > 1.5 {
-				t.Fatalf("gear %d trainCFO(%+.0f Hz) = %+.2f Hz, want same sign and within 18 Hz", gear, cfo, got)
+				t.Fatalf("gear %d trainCFO(%+.0f Hz) = %+.2f Hz, want same sign and within 1.5 Hz", gear, cfo, got)
 			}
 			if cfo != 0 && math.Signbit(got) != math.Signbit(cfo) {
 				t.Fatalf("gear %d trainCFO(%+.0f Hz) sign %+.2f", gear, cfo, got)
