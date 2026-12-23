@@ -22,6 +22,7 @@ import (
 
 func main() {
 	version := flag.Bool("version", false, "print version and exit")
+	licenses := flag.Bool("licenses", false, "print licenses and exit")
 	port := flag.Int("port", proto.DefaultCmdPort, "TCP command port (data port = port+1)")
 	call := flag.String("call", "NOCALL", "station callsign")
 	bw := flag.Int("bw", 2300, "bandwidth 500 or 2300")
@@ -46,6 +47,10 @@ func main() {
 
 	if *version {
 		fmt.Printf("IonLink %s\n", proto.Version)
+		return
+	}
+	if *licenses {
+		printLicenses(os.Stdout)
 		return
 	}
 	if *listAudio {
