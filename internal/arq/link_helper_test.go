@@ -32,6 +32,10 @@ type audioLink struct {
 	n    [2]int
 	// drop, when set, silences the nth transmission from station from.
 	drop func(from, n int) bool
+	// spoil, when set, changes the audio that goes on the air.
+	spoil func(from int, pcm []float64) []float64
+	// hear, when set, impairs audio arriving at station to.
+	hear func(to int, pcm []float64) []float64
 	// sent records each transmission so tests can decode what went on the air.
 	sent [][]float64
 	from []int
@@ -53,6 +57,9 @@ func (l *audioLink) run(sec float64) {
 		for k := range l.e {
 			if l.pcm[k] == nil {
 				if tx := l.e[k].PullTX(); len(tx) > 0 {
+					if l.spoil != nil {
+						tx = l.spoil(k, tx)
+					}
 					l.pcm[k], l.pos[k] = tx, 0
 					l.n[k]++
 					l.mute[k] = l.drop != nil && l.drop(k, l.n[k])
@@ -78,7 +85,11 @@ func (l *audioLink) run(sec float64) {
 		}
 		for k := range l.e {
 			if !on[k] {
-				l.e[k].PushRX(c[1-k])
+				in := c[1-k]
+				if l.hear != nil {
+					in = l.hear(k, in)
+				}
+				l.e[k].PushRX(in)
 			}
 		}
 		l.now = l.now.Add(30 * time.Millisecond)
@@ -107,6 +118,33 @@ func holdSNR(e *Engine, snr float64) {
 	e.holdSNR = snr
 	e.holdSNROn = true
 	e.snr = snr
+}
+
+func gearFromAudio(pcm []float64) int {
+	for g := 0; g <= proto.MaxGear; g++ {
+		n := phy.FrameSamples(g)
+		if len(pcm) < n {
+			continue
+		}
+		if dec := phy.DecodeDataFrame(pcm[:n], g, nil); dec.OK {
+			return g
+		}
+	}
+	return -1
+}
+
+func waitUntil(t *testing.T, l *audioLink, limit float64, ok func() bool) {
+	t.Helper()
+	deadline := l.now.Add(time.Duration(limit * float64(time.Second)))
+	for l.now.Before(deadline) {
+		if ok() {
+			return
+		}
+		runChecked(t, l, 0.03)
+	}
+	if !ok() {
+		t.Fatalf("condition not reached within %.1f s", limit)
+	}
 }
 
 func (l *audioLink) bothIdle(limit float64) bool {
