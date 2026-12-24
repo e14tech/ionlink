@@ -32,7 +32,7 @@ func TestStepDownResendsHeldBytes(t *testing.T) {
 	if a.State() != StateConnected || b.State() != StateConnected {
 		t.Fatalf("connect failed: %s / %s", a.State(), b.State())
 	}
-	a.gear, a.txGear, b.gear, a.burstCap = 3, 3, 3, 0
+	a.gear, a.txGear, b.gear = 3, 3, 3
 	b.snr = -3
 	payload := make([]byte, 600)
 	rand.New(rand.NewSource(1)).Read(payload)
@@ -64,7 +64,7 @@ func TestStepDownResendsHeldBytes(t *testing.T) {
 			if len(w.air) > proto.MaxPayload(a.txGear) {
 				t.Fatalf("codeword of %d bytes at gear %d", len(w.air), a.txGear)
 			}
-			h := phy.DataHeader{Type: proto.FrameDATA, Session: a.session, Seq: w.seq, BurstLen: byte(len(fr)), BurstIdx: byte(i), Gear: byte(a.txGear)}
+			h := phy.DataHeader{Type: proto.FrameDATA, Session: a.session, Seq: w.seq, FramesLeft: byte(len(fr) - 1 - i), BurstIdx: byte(i), Gear: byte(a.txGear)}
 			b.acceptData(phy.DecodeResult{OK: true, Gear: a.txGear, Header: h, Payload: w.air})
 		}
 		a.awaitAck = true
@@ -81,10 +81,21 @@ func TestStepDownResendsHeldBytes(t *testing.T) {
 		t.Fatalf("outstanding %d of %d", a.outstanding(), len(a.burst))
 	}
 	cf := send(true)
-	if proto.MaxPayload(int(cf.Gear)) != 27 || cf.SACK != 0 {
-		t.Fatalf("second reply should drop to 27-byte frames and hold nothing: %+v", cf)
+	if cf.Gear != 3 || cf.SACK == 0 {
+		t.Fatalf("second reply should still name gear 3 and report held frames: %+v", cf)
 	}
-	for turn := 0; turn < 60 && (a.outstanding() > 0 || len(a.txData) > 0); turn++ {
+	if !a.awaitStatus {
+		t.Fatal("sender should send STATUS before a re-cut")
+	}
+	st, ok := phy.DecodeControl(a.txPCM)
+	if !ok || st.Type != proto.FrameSTATUS {
+		t.Fatalf("expected STATUS, got %+v ok=%v", st, ok)
+	}
+	a.txPCM = nil
+	b.handleControl(st)
+	ans := reply(b)
+	a.handleControl(ans)
+	for turn := 0; turn < 60 && (a.outstanding() > 0 || len(a.txData) > 0 || len(a.burst) > 0); turn++ {
 		send(false)
 		if !bytes.HasPrefix(payload, b.rxData) {
 			t.Fatalf("turn %d: delivered bytes differ", turn)

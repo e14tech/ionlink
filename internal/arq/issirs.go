@@ -7,6 +7,9 @@ import (
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
+// role is kept so existing tests can still name ISS and IRS. HOLDER maps
+// to ISS; LISTENER and HANDING_OVER map to IRS.
+
 type role int
 
 const (
@@ -15,62 +18,8 @@ const (
 	roleIRS
 )
 
-func (e *Engine) maybeSendOver() {
-	if e.state != StateConnected || e.role != roleISS {
-		return
-	}
-	if e.awaitAck || e.outstanding() > 0 || len(e.txData) > 0 {
-		return
-	}
-	if e.rxOpen || e.rxLockHolding() {
-		return
-	}
-	if e.overSent || e.awaitOver {
-		return
-	}
-	if len(e.txPCM) > 0 {
-		return
-	}
-	// Hold OVER so the host can Write after CONNECTED. An 80 ms idle is
-	// shorter than the paced harness drain and a real host scheduling gap,
-	// which let ISS pass the token before the first payload was queued.
-	if !e.hostQueued {
-		if e.issAt.IsZero() {
-			e.issAt = e.now()
-			return
-		}
-		hold := 800 * time.Millisecond
-		if e.live() && e.now().Sub(e.issAt) < hold {
-			return
-		}
-		if !e.live() {
-			e.overIdle++
-			if e.overIdle < 4 {
-				return
-			}
-		}
-	} else if e.live() {
-		if e.waitSince.IsZero() {
-			e.waitSince = e.now()
-			return
-		}
-		if e.now().Sub(e.waitSince) < 80*time.Millisecond {
-			return
-		}
-	} else {
-		e.overIdle++
-		if e.overIdle < 2 {
-			return
-		}
-	}
-	e.overIdle = 0
-	e.queueControl(phy.ControlFrame{Type: proto.FrameOVER, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear)})
-	e.overSent = true
-	e.awaitOver = true
-}
-
 func (e *Engine) replyWaitDur() time.Duration {
-	ctrl := time.Duration(phy.ControlSamples()) * time.Second / time.Duration(proto.SampleRate)
+	ctrl := time.Duration(phy.ControlSamplesBW(e.cfg.Bandwidth)) * time.Second / time.Duration(proto.SampleRate)
 	turn := time.Duration(proto.TurnaroundMs) * time.Millisecond
 	margin := time.Duration(proto.ReplyMarginMs) * time.Millisecond
 	replyMax := ctrl
