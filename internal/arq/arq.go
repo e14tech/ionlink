@@ -483,6 +483,14 @@ func (e *Engine) resetSessionFields() {
 	e.discJitterOn = false
 	e.gear = e.cfg.StartGear
 	e.txGear = e.cfg.StartGear
+	if e.cfg.Bandwidth == 500 {
+		if e.gear > 2 {
+			e.gear = 2
+		}
+		if e.txGear > 2 {
+			e.txGear = 2
+		}
+	}
 	e.heardClock = time.Time{}
 	e.lastTXOver = false
 	e.clearCtrlChase()
@@ -950,7 +958,7 @@ func (e *Engine) PushRX(samples []float64) {
 		// Loopback and WAV paths hand over a whole burst at once. Live
 		// audio arrives in ~30 ms chunks and must wait for a full control
 		// body, which is longer than most OFDM data frames.
-		e.rxBulk = len(samples) >= proto.SampleRate/10
+		e.rxBulk = !e.live() && len(samples) >= proto.SampleRate/10
 	}
 	// Keep the capture buffer intact for OFDM/FSK decode. Detect applies the
 	// same ~300–2800 Hz RX bandpass on its search window.

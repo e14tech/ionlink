@@ -214,10 +214,7 @@ func (e *Engine) cancelQueuedReply() {
 		e.replyTX = false
 		e.replyReadySamp = 0
 	}
-	e.rxOpen = false
-	e.rxBurstN = 0
-	e.rxBurstKnown = false
-	e.rxGood = 0
+	e.clearBurstRX()
 }
 
 func (e *Engine) clearAfterReply() {
