@@ -10,35 +10,52 @@ import (
 
 func TestHARQSeqZeroIsValid(t *testing.T) {
 	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Session: 3})
+	e.state, e.session = StateConnected, 3
+	e.setTurn(turnListener)
 	e.rxSeq = 255
-	e.rxBurstN = 1
-	e.rxBurstG = 0
-	seq := e.harqSeq(phy.DecodeResult{Header: phy.DataHeader{Seq: 0}})
-	if seq != 0 {
-		t.Fatalf("seq 0 on wrap mapped to %d", seq)
+	e.startBurstRX()
+	e.rxOpen = true
+	llr := make([]float64, 64)
+	e.rxPendSoft = []softPend{{at: 1000, gear: 3, llr: llr, peak: 80}}
+	e.rxGuessGear = 3
+	e.rxBurstEarliest = 1000
+	e.finishSilentBurst()
+	if _, ok := e.rxHARQ[0]; !ok {
+		t.Fatal("seq 0 on wrap was not filed under 0")
+	}
+	if _, bad := e.rxHARQ[255]; bad {
+		t.Fatal("failed copy was filed under the previous delivered number")
 	}
 }
 
 func TestHARQSeqIgnoresOutOfWindowHeader(t *testing.T) {
 	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Session: 3})
+	e.state, e.session = StateConnected, 3
+	e.setTurn(turnListener)
 	e.rxSeq = 4
-	e.rxBurstN = 1
-	e.rxBurstG = 0
-	seq := e.harqSeq(phy.DecodeResult{Header: phy.DataHeader{Seq: 40}})
-	if seq != 5 {
-		t.Fatalf("out-of-window seq used %d, want expected 5", seq)
+	e.startBurstRX()
+	e.rxOpen = true
+	llr := make([]float64, 64)
+	e.rxPendSoft = []softPend{{at: 2000, gear: 3, llr: llr, peak: 80}}
+	e.rxGuessGear = 3
+	e.rxBurstEarliest = 2000
+	e.finishSilentBurst()
+	if _, ok := e.rxHARQ[5]; !ok {
+		t.Fatal("out-of-window failed copy was not filed under expected 5")
+	}
+	if _, bad := e.rxHARQ[40]; bad {
+		t.Fatal("failed header number 40 was used as the HARQ key")
 	}
 }
 
 func TestConnectResetsHARQMaps(t *testing.T) {
 	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9})
 	e.rxHARQ[7] = &fec.HARQBuffer{Passes: 2}
-	e.rxFail[7] = 3
 	e.rxHold[7] = []byte("stale")
 	cf := phy.ControlFrame{Type: proto.FrameCONNECT, Session: 9, SNR: 4, Gear: 3}
 	e.handleControl(cf)
-	if len(e.rxHARQ) != 0 || len(e.rxFail) != 0 || len(e.rxHold) != 0 {
-		t.Fatalf("HARQ maps not reset: harq=%d fail=%d hold=%d", len(e.rxHARQ), len(e.rxFail), len(e.rxHold))
+	if len(e.rxHARQ) != 0 || len(e.rxHold) != 0 {
+		t.Fatalf("HARQ maps not reset: harq=%d hold=%d", len(e.rxHARQ), len(e.rxHold))
 	}
 }
 

@@ -342,11 +342,19 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	if g < 0 || g > proto.MaxGear {
 		g = dec.Gear
 	}
+	at := e.rxDecodeAbs
+	if at == 0 {
+		at = e.lockChirpAbs()
+	}
+	e.maybeStartNewBurst(at, g, true)
 	e.startBurstRX()
 	e.rxOpen = true
 	e.gotData = true
 	e.decodedPeer = true
 	e.heardValid()
+	if alreadyDelivered(e.rxSeq, seq) {
+		e.dropGuessedHARQ()
+	}
 	fresh := !alreadyDelivered(e.rxSeq, seq)
 	if _, held := e.rxHold[seq]; held {
 		fresh = false
@@ -356,22 +364,28 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	}
 	e.rxBurstKnown = true
 	e.rxBurstDecoded = true
-	e.rxLastLeft = left
-	e.chooseBurstList(seq, left)
-	e.placePendingSoft()
-	e.noteBurstTiming(left, g)
-	e.rxGood++
 	if g >= 0 && g <= proto.MaxGear {
 		e.incomingG = g
 		e.rxBurstGear = g
 		e.lastDecodedG = g
 		e.clearOtherGearHARQ(g)
+		e.dropOtherGearSoft(g)
 	}
+	e.chooseBurstList(seq, left)
+	latest := e.rxLastDecodeAbs == 0 || at >= e.rxLastDecodeAbs
+	if latest {
+		e.rxLastLeft = left
+		e.rxLastDecodeAbs = at
+		e.rxLastDecodeSeq = seq
+		e.noteBurstTiming(left, g)
+	}
+	e.noteBurstSpan(at, g)
+	e.rxGood++
 	if h := e.rxHARQ[seq]; h != nil {
 		h.Reset()
+		delete(e.rxHARQ, seq)
+		delete(e.rxGuessed, seq)
 	}
-	delete(e.rxFail, seq)
-	e.harqFails = 0
 	e.rxExpectGear = -1
 	if !alreadyDelivered(e.rxSeq, seq) && e.inRXWindow(seq) {
 		if _, held := e.rxHold[seq]; !held {
@@ -379,6 +393,11 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 		}
 	}
 	e.deliverInOrder()
+	if e.rxRecovering {
+		return
+	}
+	recs := e.placePendingSoft()
+	e.deliverRecovered(recs)
 }
 
 func (e *Engine) noteBurstTiming(left, gear int) {
@@ -396,11 +415,14 @@ func (e *Engine) noteRXBurst(dec phy.DecodeResult) {
 	if !e.canReceiveData() {
 		return
 	}
+	at := e.lockChirpAbs()
+	g := dec.Gear
+	e.maybeStartNewBurst(at, g, false)
 	e.startBurstRX()
 	e.rxIdle = 0
 	e.rxOpen = true
 	if !dec.OK {
-		e.stashFailedFrame(dec)
+		e.stashFailedFrame(dec, at)
 	}
 }
 
@@ -410,6 +432,13 @@ func (e *Engine) maybeCloseRXBurst(pushed int) {
 	}
 	_ = pushed
 	if !e.rxBurstKnown {
+		if len(e.rxPendSoft) > 0 {
+			if e.rxLock || !e.burstPossibleEndPassed() {
+				return
+			}
+			e.finishSilentBurst()
+			return
+		}
 		if e.rxGood == 0 && !e.rxLock {
 			e.clearBurstRX()
 		}
@@ -480,7 +509,7 @@ func (e *Engine) resegmentBurst(next int) {
 
 func (e *Engine) resetRXSession() {
 	e.rxHARQ = map[byte]*fec.HARQBuffer{}
-	e.rxFail = map[byte]int{}
+	e.rxGuessed = map[byte]bool{}
 	e.rxHold = map[byte][]byte{}
 	e.rxBurstN = 0
 	e.rxBurstKnown = false
@@ -489,27 +518,8 @@ func (e *Engine) resetRXSession() {
 	e.rxBurstG = 0
 	e.rxOpen = false
 	e.clearBurstRX()
-	e.harqFails = 0
 	e.rxExpectGear = -1
 	e.rxRedetected = false
-}
-
-// harqSeq picks the sequence number used to key a HARQ buffer. A CRC-failed
-// header is trusted only when its sequence sits in the current burst window;
-// otherwise the expected next sequence is used so a missed chirp cannot
-// poison another frame's combining buffer. Sequence 0 is valid on wrap.
-func (e *Engine) harqSeq(dec phy.DecodeResult) byte {
-	seq := dec.Header.Seq
-	if e.inBurstList(seq) {
-		return seq
-	}
-	if placed, ok := e.placeByTime(e.samplesNow()); ok {
-		return placed
-	}
-	if len(e.rxBurstList) > 0 {
-		return e.rxBurstList[0]
-	}
-	return e.rxSeq + 1
 }
 
 func (e *Engine) rxHARQFor(seq byte, gear int) *fec.HARQBuffer {
@@ -526,12 +536,22 @@ func (e *Engine) rxHARQFor(seq byte, gear int) *fec.HARQBuffer {
 	return h
 }
 
+const (
+	slotTolSamples  = 120
+	newBurstGapSamp = 24000
+	lateReplySlack  = 9480
+)
+
 type softPend struct {
 	at   int64
 	gear int
 	llr  []float64
-	seq  byte
-	have bool
+	peak float64
+}
+
+type recoveredFrame struct {
+	at  int64
+	dec phy.DecodeResult
 }
 
 func (e *Engine) markFrameEnd(need int) {
@@ -540,6 +560,14 @@ func (e *Engine) markFrameEnd(need int) {
 		remain = 0
 	}
 	e.decodeFrameEnd = e.samplesNow() - int64(remain)
+	e.rxDecodeAbs = e.lockChirpAbs()
+}
+
+func (e *Engine) lockChirpAbs() int64 {
+	if e.rxLockAbs != 0 {
+		return e.rxLockAbs
+	}
+	return e.rxBufStart() + int64(e.rxLockOff)
 }
 
 func (e *Engine) noteHostRX() {
@@ -557,9 +585,14 @@ func (e *Engine) startBurstRX() {
 		e.rxBurstHeld[seq] = true
 	}
 	e.rxBurstList = e.missingList()
-	e.rxFirstLock = e.samplesNow()
+	e.rxFirstLock = e.lockChirpAbs()
+	e.rxBurstEarliest = e.rxFirstLock
 	e.rxBurstDecoded = false
 	e.rxLastLeft = -1
+	e.rxBurstGear = -1
+	e.rxWholeList = false
+	e.rxLastDecodeAbs = 0
+	e.rxGuessGear = -1
 }
 
 func (e *Engine) missingList() []byte {
@@ -574,37 +607,60 @@ func (e *Engine) missingList() []byte {
 	return list
 }
 
+func (e *Engine) burstLimitFor(gear int) int {
+	n := proto.DefaultBurst(gear)
+	if e.cfg.MaxBurst > 0 && e.cfg.MaxBurst < n {
+		n = e.cfg.MaxBurst
+	}
+	if e.cfg.Bandwidth == 500 && n > 2 {
+		n = 2
+	}
+	if n < 1 {
+		n = 1
+	}
+	if n > proto.MaxBurst {
+		n = proto.MaxBurst
+	}
+	return n
+}
+
 func (e *Engine) chooseBurstList(seq byte, left int) {
-	if alreadyDelivered(e.rxSeq, seq) || seqDelta(seq, e.rxFirstExpect) >= proto.MaxBurst {
-		// Whole repeated burst: consecutive numbers ending at seq+left.
-		n := left + 1
-		start := seq
-		// This decoded frame is not necessarily the first. Walk back by
-		// time from the first lock when we can.
-		if e.rxBurstGear > 0 || e.incomingG >= 0 {
-			g := e.incomingG
-			if e.rxBurstGear >= 0 {
-				g = e.rxBurstGear
-			}
-			frame := phy.FrameSamples(g)
-			if frame > 0 && e.decodeFrameEnd > e.rxFirstLock {
-				passed := int((e.decodeFrameEnd - e.rxFirstLock) / int64(frame))
-				if passed > 0 {
-					start = seq - byte(passed-1)
-				}
-			}
-		}
-		var list []byte
-		for i := 0; i < n+int(seq-start); i++ {
-			list = append(list, start+byte(i))
-		}
-		if len(list) == 0 {
-			list = []byte{seq}
-		}
-		e.rxBurstList = list
+	if e.rxWholeList {
 		return
 	}
-	e.rxBurstList = e.missingList()
+	whole := alreadyDelivered(e.rxSeq, seq) || seqDelta(seq, e.rxFirstExpect) >= proto.MaxBurst
+	if !whole {
+		e.rxBurstList = e.missingList()
+		return
+	}
+	// Whole repeated burst: consecutive numbers ending at seq+left.
+	g := e.rxBurstGear
+	if g < 0 {
+		g = e.incomingG
+	}
+	frame := phy.FrameSamples(g)
+	before := 0
+	if frame > 0 && e.rxFirstLock != 0 {
+		if slot, ok := placeFailedSlot(e.rxDecodeAbs, e.rxFirstLock, frame); ok && slot > 0 {
+			before = slot
+		}
+	}
+	n := before + 1 + left
+	lim := e.burstLimitFor(g)
+	if n > lim {
+		n = lim
+	}
+	if n < 1 {
+		n = 1
+	}
+	end := seq + byte(left)
+	start := end - byte(n-1)
+	var list []byte
+	for i := 0; i < n; i++ {
+		list = append(list, start+byte(i))
+	}
+	e.rxBurstList = list
+	e.rxWholeList = true
 }
 
 func (e *Engine) inBurstList(seq byte) bool {
@@ -616,70 +672,261 @@ func (e *Engine) inBurstList(seq byte) bool {
 	return false
 }
 
+// placeFailedSlot reports the nearest whole-frame slot of failedStart relative
+// to refStart. ok is false when the distance is more than 120 samples from a
+// whole number of frame lengths.
+func placeFailedSlot(failedStart, refStart int64, frameLen int) (slot int, ok bool) {
+	if frameLen < 1 {
+		return 0, false
+	}
+	d := failedStart - refStart
+	var n int64
+	if d >= 0 {
+		n = (d + int64(frameLen)/2) / int64(frameLen)
+	} else {
+		n = -((-d + int64(frameLen)/2) / int64(frameLen))
+	}
+	err := d - n*int64(frameLen)
+	if err < 0 {
+		err = -err
+	}
+	if err > slotTolSamples {
+		return 0, false
+	}
+	return int(n), true
+}
+
 func (e *Engine) placeByTime(at int64) (byte, bool) {
-	if len(e.rxBurstList) == 0 {
+	if len(e.rxBurstList) == 0 || e.rxLastDecodeAbs == 0 {
 		return 0, false
 	}
 	g := e.rxBurstGear
 	if g < 0 {
-		g = e.incomingG
-	}
-	if g < 0 {
-		g = 0
+		return 0, false
 	}
 	frame := phy.FrameSamples(g)
-	if frame < 1 {
-		frame = 1
+	slot, ok := placeFailedSlot(at, e.rxLastDecodeAbs, frame)
+	if !ok {
+		return 0, false
 	}
-	origin := e.rxFirstLock
-	slot := int((at - origin) / int64(frame))
-	if slot < 0 {
-		slot = 0
+	idx := -1
+	for i, s := range e.rxBurstList {
+		if s == e.rxLastDecodeSeq {
+			idx = i
+			break
+		}
 	}
-	if slot >= len(e.rxBurstList) {
-		slot = len(e.rxBurstList) - 1
+	if idx < 0 {
+		return 0, false
 	}
-	return e.rxBurstList[slot], true
+	pos := idx + slot
+	if pos < 0 || pos >= len(e.rxBurstList) {
+		return 0, false
+	}
+	return e.rxBurstList[pos], true
 }
 
-func (e *Engine) stashFailedFrame(dec phy.DecodeResult) {
+func (e *Engine) stashFailedFrame(dec phy.DecodeResult, at int64) {
 	if len(dec.LLR) == 0 {
 		return
 	}
-	p := softPend{at: e.samplesNow(), gear: dec.Gear, llr: append([]float64(nil), dec.LLR...)}
-	if e.inBurstList(dec.Header.Seq) {
-		p.seq = dec.Header.Seq
-		p.have = true
+	p := softPend{at: at, gear: dec.Gear, llr: append([]float64(nil), dec.LLR...), peak: e.rxLockPeak}
+	if e.rxBurstDecoded {
+		if e.rxBurstGear >= 0 && p.gear != e.rxBurstGear {
+			return
+		}
+		if _, ok := e.placeByTime(at); !ok {
+			// Off the slots but inside the burst: drop the bits.
+			return
+		}
+	} else if !e.keepStrongerOverlap(p) {
+		return
+	} else if e.rxGuessGear < 0 {
+		e.rxGuessGear = p.gear
 	}
+	e.noteBurstSpan(at, p.gear)
 	e.rxPendSoft = append(e.rxPendSoft, p)
 	if e.rxBurstDecoded {
-		e.placePendingSoft()
+		recs := e.placePendingSoft()
+		e.deliverRecovered(recs)
 	}
 }
 
-func (e *Engine) placePendingSoft() {
-	for _, p := range e.rxPendSoft {
-		seq := p.seq
-		if !p.have {
-			placed, ok := e.placeByTime(p.at)
-			if !ok {
-				continue
-			}
-			seq = placed
+func (e *Engine) keepStrongerOverlap(p softPend) bool {
+	frame := phy.FrameSamples(p.gear)
+	var kept []softPend
+	for _, old := range e.rxPendSoft {
+		of := phy.FrameSamples(old.gear)
+		span := frame
+		if of > span {
+			span = of
 		}
+		gap := p.at - old.at
+		if gap < 0 {
+			gap = -gap
+		}
+		if int(gap) >= span-slotTolSamples {
+			kept = append(kept, old)
+			continue
+		}
+		if old.peak >= p.peak {
+			return false
+		}
+	}
+	e.rxPendSoft = kept
+	return true
+}
+
+func (e *Engine) placePendingSoft() []recoveredFrame {
+	pend := e.rxPendSoft
+	e.rxPendSoft = nil
+	if len(pend) == 0 {
+		return nil
+	}
+	// Audio order.
+	for i := 0; i < len(pend); i++ {
+		for j := i + 1; j < len(pend); j++ {
+			if pend[j].at < pend[i].at {
+				pend[i], pend[j] = pend[j], pend[i]
+			}
+		}
+	}
+	var recs []recoveredFrame
+	guessed := !e.rxBurstDecoded
+	if guessed {
+		e.placeGuessed(pend, &recs)
+		return recs
+	}
+	for _, p := range pend {
 		if p.gear < 0 || p.gear > proto.MaxGear {
 			continue
 		}
-		code := fec.CodeForN(proto.Gears[p.gear].LDPCN)
-		hb := e.rxHARQFor(seq, p.gear)
-		mother := code.MapRVLLR(p.llr, proto.Rate34(p.gear), 0)
-		hb.CombineMother(mother)
+		if e.rxBurstGear >= 0 && p.gear != e.rxBurstGear {
+			continue
+		}
+		seq, ok := e.placeByTime(p.at)
+		if !ok {
+			continue
+		}
+		if rec, ok := e.combineSoft(seq, p, false); ok {
+			recs = append(recs, rec)
+		}
 	}
-	e.rxPendSoft = nil
+	return recs
+}
+
+func (e *Engine) placeGuessed(pend []softPend, recs *[]recoveredFrame) {
+	best := 0
+	for i := 1; i < len(pend); i++ {
+		if pend[i].peak > pend[best].peak {
+			best = i
+		}
+	}
+	gear := pend[best].gear
+	frame := phy.FrameSamples(gear)
+	origin := pend[0].at
+	for _, p := range pend {
+		if p.gear != gear {
+			continue
+		}
+		if _, ok := placeFailedSlot(p.at, pend[best].at, frame); ok && p.at < origin {
+			origin = p.at
+		}
+	}
+	list := e.rxBurstList
+	if len(list) == 0 {
+		list = e.missingList()
+	}
+	for _, p := range pend {
+		if p.gear != gear {
+			continue
+		}
+		slot, ok := placeFailedSlot(p.at, origin, frame)
+		if !ok || slot < 0 || slot >= len(list) {
+			continue
+		}
+		if rec, ok := e.combineSoft(list[slot], p, true); ok {
+			*recs = append(*recs, rec)
+		}
+	}
+}
+
+func (e *Engine) combineSoft(seq byte, p softPend, guessed bool) (recoveredFrame, bool) {
+	if alreadyDelivered(e.rxSeq, seq) {
+		return recoveredFrame{}, false
+	}
+	if _, held := e.rxHold[seq]; held {
+		return recoveredFrame{}, false
+	}
+	if p.gear < 0 || p.gear > proto.MaxGear || len(p.llr) == 0 {
+		return recoveredFrame{}, false
+	}
+	code := fec.CodeForN(proto.Gears[p.gear].LDPCN)
+	mother := code.MapRVLLR(p.llr, proto.Rate34(p.gear), 0)
+	if e.rxGuessed[seq] {
+		alone := phy.DecodeMother(p.gear, mother)
+		if alone.OK && alone.Header.Type == proto.FrameDATA && alone.Header.Session == e.session {
+			e.HARQCombines++
+			return recoveredFrame{at: p.at, dec: alone}, true
+		}
+	}
+	hb := e.rxHARQFor(seq, p.gear)
+	comb := hb.CombineMother(mother)
+	if guessed {
+		e.rxGuessed[seq] = true
+	} else {
+		delete(e.rxGuessed, seq)
+	}
+	if hb.Passes >= 2 {
+		got := phy.DecodeMother(p.gear, comb)
+		if got.OK && got.Header.Type == proto.FrameDATA && got.Header.Session == e.session {
+			e.HARQCombines++
+			return recoveredFrame{at: p.at, dec: got}, true
+		}
+	}
+	return recoveredFrame{}, false
+}
+
+func (e *Engine) deliverRecovered(recs []recoveredFrame) {
+	if len(recs) == 0 {
+		return
+	}
+	for i := 0; i < len(recs); i++ {
+		for j := i + 1; j < len(recs); j++ {
+			if recs[j].at < recs[i].at {
+				recs[i], recs[j] = recs[j], recs[i]
+			}
+		}
+	}
+	savedLeft, savedEnd, savedReply, savedDecode := e.rxLastLeft, e.rxBurstEnd, e.rxReplyAt, e.decodeFrameEnd
+	savedAbs := e.rxLastDecodeAbs
+	e.rxRecovering = true
+	for _, rec := range recs {
+		e.rxDecodeAbs = rec.at
+		frame := phy.FrameSamples(rec.dec.Gear)
+		e.decodeFrameEnd = e.txSamples + rec.at + int64(frame)
+		e.acceptData(rec.dec)
+	}
+	e.rxRecovering = false
+	// Timing stays with the frame that is latest in the audio.
+	if savedAbs != 0 && (e.rxLastDecodeAbs == 0 || savedAbs >= e.rxLastDecodeAbs) {
+		e.rxLastLeft, e.rxBurstEnd, e.rxReplyAt, e.decodeFrameEnd = savedLeft, savedEnd, savedReply, savedDecode
+		e.rxLastDecodeAbs = savedAbs
+	}
 }
 
 func (e *Engine) lockIsBurstLast() bool {
-	return e.rxBurstDecoded && e.rxLastLeft == 0 && e.rxLock
+	if !e.rxLock || !e.rxBurstDecoded || e.rxLastLeft <= 0 || e.rxBurstGear < 0 {
+		return false
+	}
+	frame := phy.FrameSamples(e.rxBurstGear)
+	want := e.rxBurstEnd - int64(frame)
+	got := e.txSamples + e.lockChirpAbs()
+	d := got - want
+	if d < 0 {
+		d = -d
+	}
+	return d <= 24
 }
 
 func (e *Engine) keepNAKSoftBits() {
@@ -725,6 +972,151 @@ func (e *Engine) clearBurstRX() {
 	e.rxGood = 0
 	e.rxBurstG = 0
 	e.rxIdle = 0
+	e.rxBurstGear = -1
+	e.rxFirstLock = 0
+	e.rxFirstExpect = 0
+	e.rxBurstEarliest = 0
+	e.rxBurstLastEnd = 0
+	e.rxLastDecodeAbs = 0
+	e.rxLastDecodeSeq = 0
+	e.rxDecodeAbs = 0
+	e.rxGuessGear = -1
+	e.rxWholeList = false
+}
+
+func (e *Engine) noteBurstSpan(at int64, gear int) {
+	if e.rxBurstEarliest == 0 || at < e.rxBurstEarliest {
+		e.rxBurstEarliest = at
+	}
+	if gear < 0 || gear > proto.MaxGear {
+		return
+	}
+	end := at + int64(phy.FrameSamples(gear))
+	if end > e.rxBurstLastEnd {
+		e.rxBurstLastEnd = end
+	}
+	if e.rxGuessGear < 0 {
+		e.rxGuessGear = gear
+	}
+}
+
+func (e *Engine) framesOverlap(a, b int64, gear int) bool {
+	frame := int64(phy.FrameSamples(gear))
+	if frame < 1 {
+		return false
+	}
+	gap := a - b
+	if gap < 0 {
+		gap = -gap
+	}
+	return gap < frame-slotTolSamples
+}
+
+func (e *Engine) burstPossibleEnd() int64 {
+	gear := e.rxGuessGear
+	if e.rxBurstDecoded && e.rxBurstGear >= 0 {
+		gear = e.rxBurstGear
+	}
+	if gear < 0 {
+		gear = 0
+	}
+	start := e.rxBurstEarliest
+	if start == 0 {
+		start = e.rxFirstLock
+	}
+	return start + int64(e.burstLimitFor(gear)*phy.FrameSamples(gear))
+}
+
+func (e *Engine) burstPossibleEndPassed() bool {
+	if e.rxBulk && !e.live() {
+		return true
+	}
+	return e.rxSamples >= e.burstPossibleEnd()
+}
+
+func (e *Engine) maybeStartNewBurst(at int64, gear int, decoded bool) {
+	if !e.rxBurstActive {
+		return
+	}
+	if !e.startsNewBurst(at, gear, decoded) {
+		return
+	}
+	e.closeBurstBeforeNew()
+}
+
+func (e *Engine) startsNewBurst(at int64, gear int, decoded bool) bool {
+	if e.cfg.Bandwidth == 500 {
+		if e.rxBurstEarliest != 0 && e.framesOverlap(at, e.rxBurstEarliest, gear) {
+			return false
+		}
+		if e.rxLastDecodeAbs != 0 && e.framesOverlap(at, e.rxLastDecodeAbs, gear) {
+			return false
+		}
+		return e.rxBurstEarliest != 0 || e.rxLastDecodeAbs != 0
+	}
+	if e.rxBurstLastEnd > 0 && at > e.rxBurstLastEnd+newBurstGapSamp {
+		return true
+	}
+	var end int64
+	if e.rxBurstDecoded && e.rxBurstGear >= 0 {
+		end = e.rxLastDecodeAbs + int64((1+e.rxLastLeft)*phy.FrameSamples(e.rxBurstGear))
+	} else {
+		end = e.burstPossibleEnd()
+	}
+	if end > 0 && at > end+slotTolSamples {
+		return true
+	}
+	_ = decoded
+	return false
+}
+
+func (e *Engine) closeBurstBeforeNew() {
+	if !e.rxBurstDecoded && len(e.rxPendSoft) > 0 {
+		e.finishSilentBurst()
+		return
+	}
+	if e.rxBurstDecoded && e.rxBurstKnown {
+		e.closeRXBurst()
+		return
+	}
+	e.clearBurstRX()
+}
+
+func (e *Engine) finishSilentBurst() {
+	recs := e.placePendingSoft()
+	due := e.txSamples + e.burstPossibleEnd() + msSamples(proto.ReplyDelayMs)
+	e.deliverRecovered(recs)
+	if e.rxBurstDecoded && e.rxOpen {
+		now := e.samplesNow()
+		if !e.rxLock && now <= due+lateReplySlack {
+			e.closeRXBurst()
+			return
+		}
+		// Keep the data; the next reply covers it.
+		e.clearBurstRX()
+		return
+	}
+	e.clearBurstRX()
+}
+
+func (e *Engine) dropGuessedHARQ() {
+	for seq := range e.rxGuessed {
+		if hb := e.rxHARQ[seq]; hb != nil {
+			hb.Reset()
+			delete(e.rxHARQ, seq)
+		}
+		delete(e.rxGuessed, seq)
+	}
+}
+
+func (e *Engine) dropOtherGearSoft(gear int) {
+	kept := e.rxPendSoft[:0]
+	for _, p := range e.rxPendSoft {
+		if p.gear == gear {
+			kept = append(kept, p)
+		}
+	}
+	e.rxPendSoft = kept
 }
 
 func (e *Engine) finishDeliveredFromPeer(nextMod byte) {

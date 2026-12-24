@@ -97,12 +97,12 @@ type Engine struct {
 	burst       []txCodeword
 	LastBurst   int
 
-	rxHold   map[byte][]byte
-	rxHARQ   map[byte]*fec.HARQBuffer
-	rxFail   map[byte]int
-	rxBurstN int
-	rxBurstG int
-	rxGood   int
+	rxHold    map[byte][]byte
+	rxHARQ    map[byte]*fec.HARQBuffer
+	rxGuessed map[byte]bool // HARQ bits placed by A1 before any frame decoded
+	rxBurstN  int
+	rxBurstG  int
+	rxGood    int
 	// gotData is set once this session has accepted a data frame.
 	gotData bool
 	// lastHeard is when a valid frame of this session last arrived.
@@ -136,7 +136,6 @@ type Engine struct {
 	// half-duplex turn: true when we owe the peer a response window
 	awaitAck     bool
 	blankLeft    int // RX samples to discard for AGC recovery
-	harqFails    int // consecutive failed observations of the current frame
 	callWait     int
 	waitSince    time.Time
 	rxLock       bool
@@ -179,76 +178,85 @@ type Engine struct {
 	ctrlChase     [4]ctrlChaseEntry
 	ctrlChaseN    int
 
-	turn           turnState
-	turnN          byte
-	overTurn       byte
-	overGear       byte
-	caller         bool
-	sentData       bool
-	decodedPeer    bool
-	lastDecodedG   int
-	awaitStatus    bool
-	statusLimit    int
-	statusIdle     bool
-	statusTries    int
-	idleStatusN    int
-	idleSinceSamp  int64
-	idleHeardSamp  int64
-	tries          int
-	unansTries     int
-	gear0Tries     int
-	lastAnswered   bool
-	lastSACK       byte
-	lastAnsSeq     byte
-	lastTXFirst    bool
-	waitKind       waitKind
-	waitNeed       int64
-	waitStartSamp  int64
-	jitterLeft     int64
-	rxSamples      int64
-	txSamples      int64
-	heardSamples   int64
-	rxBurstEnd     int64
-	rxBurstKnown   bool
-	rxReplyAt      int64
-	rxLastLeft     int
-	rxBurstGear    int
-	rxBurstDecoded bool
-	rxBurstActive  bool
-	rxFirstExpect  byte
-	rxBurstList    []byte
-	rxBurstHeld    map[byte]bool
-	rxFirstLock    int64
-	rxPendSoft     []softPend
-	decodeFrameEnd int64
-	statusHost     bool
-	discQuietSamp  int64
-	discJitter     int64
-	discJitterOn   bool
-	holdSNR        float64
-	holdSNROn      bool
-	replyReadySamp int64
-	waitElapsed    int64
-	waitPaused     int64
-	waitLastSamp   int64
-	waitArmed      bool
-	sentThisTurn   bool
-	issAtSamp      int64
-	discSinceSamp  int64
-	heardClock     time.Time
-	connWaitSamp   int64
-	discWanted     bool
-	discEchoSeq    byte
-	pingWanted     bool
-	pingAwait      bool
-	pollGear       int
-	rng            *rand.Rand
-	writtenBytes   int
-	confirmedBytes int
-	furthestSent   int
-	burstUsers     []int
-	txBurstUsers   int
-	lockStartSamp  int64
+	turn            turnState
+	turnN           byte
+	overTurn        byte
+	overGear        byte
+	caller          bool
+	sentData        bool
+	decodedPeer     bool
+	lastDecodedG    int
+	awaitStatus     bool
+	statusLimit     int
+	statusIdle      bool
+	statusTries     int
+	idleStatusN     int
+	idleSinceSamp   int64
+	idleHeardSamp   int64
+	tries           int
+	unansTries      int
+	gear0Tries      int
+	lastAnswered    bool
+	lastSACK        byte
+	lastAnsSeq      byte
+	lastTXFirst     bool
+	waitKind        waitKind
+	waitNeed        int64
+	waitStartSamp   int64
+	jitterLeft      int64
+	rxSamples       int64
+	txSamples       int64
+	heardSamples    int64
+	rxBurstEnd      int64
+	rxBurstKnown    bool
+	rxReplyAt       int64
+	rxLastLeft      int
+	rxBurstGear     int
+	rxBurstDecoded  bool
+	rxBurstActive   bool
+	rxFirstExpect   byte
+	rxBurstList     []byte
+	rxBurstHeld     map[byte]bool
+	rxFirstLock     int64
+	rxPendSoft      []softPend
+	decodeFrameEnd  int64
+	rxLockAbs       int64 // absolute receive-sample start of the current lock's chirp
+	rxDecodeAbs     int64 // absolute chirp start of the frame being accepted
+	rxLastDecodeAbs int64 // absolute chirp start of the latest decoded frame in this burst
+	rxLastDecodeSeq byte
+	rxBurstEarliest int64
+	rxBurstLastEnd  int64
+	rxGuessGear     int
+	rxWholeList     bool
+	rxRecovering    bool
+	statusHost      bool
+	discQuietSamp   int64
+	discJitter      int64
+	discJitterOn    bool
+	holdSNR         float64
+	holdSNROn       bool
+	replyReadySamp  int64
+	waitElapsed     int64
+	waitPaused      int64
+	waitLastSamp    int64
+	waitArmed       bool
+	sentThisTurn    bool
+	issAtSamp       int64
+	discSinceSamp   int64
+	heardClock      time.Time
+	connWaitSamp    int64
+	discWanted      bool
+	discEchoSeq     byte
+	pingWanted      bool
+	pingAwait       bool
+	pollGear        int
+	rng             *rand.Rand
+	writtenBytes    int
+	confirmedBytes  int
+	furthestSent    int
+	burstUsers      []int
+	txBurstUsers    int
+	lockStartSamp   int64
 }
 
 type ctrlChaseEntry struct {
@@ -289,7 +297,7 @@ func New(cfg Config) *Engine {
 		cfg: cfg, gear: cfg.StartGear, state: StateDisc, snr: 0,
 		rxHold:       map[byte][]byte{},
 		rxHARQ:       map[byte]*fec.HARQBuffer{},
-		rxFail:       map[byte]int{},
+		rxGuessed:    map[byte]bool{},
 		busy:         dsp.NewBusyDetector(),
 		rxFilt:       dsp.NewRXFilter(),
 		lastBusy:     false,
@@ -297,6 +305,9 @@ func New(cfg Config) *Engine {
 		rxExpectGear: -1,
 		lastDecodedG: -1,
 		pollGear:     -1,
+		rxBurstGear:  -1,
+		rxGuessGear:  -1,
+		rxLastLeft:   -1,
 		rng:          rand.New(rand.NewSource(seed)),
 	}
 }
@@ -1181,6 +1192,10 @@ func (e *Engine) dropReleasedWeakLock(lockOff, rOff int) {
 	}
 }
 
+func (e *Engine) rxBufStart() int64 {
+	return e.rxSamples - int64(len(e.rxPCM))
+}
+
 func maxRXKeep() int {
 	// Hold one longest frame plus a search margin and a second of slack.
 	return longestFrameSamples() + proto.SampleRate
@@ -1350,6 +1365,7 @@ func (e *Engine) consumeRX() {
 			}
 			e.setRXLock(true)
 			e.rxLockOff = peak
+			e.rxLockAbs = e.rxBufStart() + int64(peak)
 			e.rxLockCFO = r.CFOHz
 			e.rxLockPeak = r.Peak
 			e.rxLockDouble = r.Double
@@ -1391,6 +1407,7 @@ func (e *Engine) consumeRX() {
 							e.rxTriedGears = 0
 						}
 						e.rxLockOff = off
+						e.rxLockAbs = e.rxBufStart() + int64(off)
 						e.rxLockCFO = r.CFOHz
 						e.rxLockPeak = r.Peak
 						e.rxLockDouble = r.Double
@@ -1562,6 +1579,7 @@ func (e *Engine) consumeRX() {
 				r.Offset += wS
 				if absInt(r.Offset-peak) > 2 || absf(r.CFOHz-e.rxLockCFO) > 0.5 || r.BW != e.rxLockBW {
 					e.rxLockOff = r.Offset
+					e.rxLockAbs = e.rxBufStart() + int64(r.Offset)
 					e.rxLockCFO = r.CFOHz
 					e.rxLockPeak = r.Peak
 					e.rxLockBW = r.BW
@@ -1631,23 +1649,6 @@ func (e *Engine) consumeRX() {
 			return
 		} else {
 			e.rxWaitLen = 0
-		}
-		if !dec.OK && len(dec.LLR) > 0 && e.canReceiveData() {
-			seq := e.harqSeq(dec)
-			code := fec.CodeForN(proto.Gears[dec.Gear].LDPCN)
-			hb := e.rxHARQFor(seq, dec.Gear)
-			// Resends use puncture version 0, so combining always maps as 0.
-			mother := code.MapRVLLR(dec.LLR, proto.Rate34(dec.Gear), 0)
-			comb := hb.CombineMother(mother)
-			hb.Gear = dec.Gear
-			e.rxFail[seq]++
-			e.harqFails++
-			if hb.Passes > 1 {
-				if decOK := phy.DecodeMother(dec.Gear, comb); decOK.OK {
-					e.HARQCombines++
-					dec = decOK
-				}
-			}
 		}
 		if dec.OK && dec.Header.Type == proto.FrameDATA {
 			if e.state != StateConnected || dec.Header.Session != e.session || (!e.canReceiveData() && !e.canConfirmHandoff()) {

@@ -294,7 +294,7 @@ func (e *Engine) clearOtherGearHARQ(gear int) {
 		if hb != nil && hb.Gear != gear {
 			hb.Reset()
 			delete(e.rxHARQ, seq)
-			delete(e.rxFail, seq)
+			delete(e.rxGuessed, seq)
 		}
 	}
 }

@@ -374,7 +374,7 @@ func (e *Engine) answerSTATUS(cf phy.ControlFrame) {
 	if rec <= 2 {
 		e.rxHold = map[byte][]byte{}
 		e.rxHARQ = map[byte]*fec.HARQBuffer{}
-		e.rxFail = map[byte]int{}
+		e.rxGuessed = map[byte]bool{}
 		sack = 0
 	}
 	typ := proto.FrameACK
