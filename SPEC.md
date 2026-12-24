@@ -5,11 +5,11 @@ format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
 TNC) can encode, decode, and audit frames without reading the Go sources.
 v0.7 keeps the v0.1 TCP TNC ports and command set. Control frames use a
 320 ms double chirp, a compact 48-bit control block, rate-1/4 convolutional
-FEC, and coherent pilot-aided OFDM-BPSK. Protocol version is 7. Data gears
+FEC, and coherent pilot-aided OFDM-BPSK. Protocol version is 8. Data gears
 are unchanged from v0.5 except for the longer 160 ms data chirp.
 Operators see the survival gear as Gear L; on the wire and in TNC commands
-it is encoded as integer 0. v0.6 and v0.7 stations cannot connect to each
-other.
+it is encoded as integer 0. Stations on protocol version 7 cannot connect
+to version 8 stations.
 
 PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
 FEC information blocks are packed MSB-first. Bits inside a byte are also taken
@@ -462,8 +462,8 @@ sequence is acknowledged again and is not delivered twice.
 
 ## 7. Control frames
 
-CONNECT, CONACK, ACK, NAK, PING, DISC, ID, OVER, and BREAK are coherent
-pilot-aided OFDM-BPSK bursts. Including the 320 ms double chirp a 2300 Hz
+CONNECT, CONACK, ACK, NAK, PING, DISC, ID, OVER, BREAK, ACK_OVER, and STATUS
+are coherent pilot-aided OFDM-BPSK bursts. Including the 320 ms double chirp a 2300 Hz
 control frame lasts:
 
 ```
@@ -476,10 +476,10 @@ The 32-bit payload is:
 | --- | --- |
 | 0–3 | Type nibble (see below) |
 | 4–11 | Session |
-| 12–19 | Arg: SACK for ACK/NAK/BREAK/CONACK, Seq for PING and DISC, else 0 |
+| 12–19 | Arg: SACK for ACK/NAK/BREAK/CONACK; Seq for PING and DISC; turn number for OVER, ACK_OVER, and STATUS; else 0 |
 | 20–23 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
-| 24–27 | Recommended next gear, 0–15 (Gear L is integer 0) |
-| 28–31 | Protocol version 7, except ACK, NAK, and BREAK, which carry the next expected sequence number modulo 16 |
+| 24–27 | Gear field: recommended next gear, OVER first-burst gear, ACK_OVER receive gear, or STATUS answer limit |
+| 28–31 | Protocol version 8, except ACK, NAK, BREAK, and DISC, which carry the next expected sequence number modulo 16 |
 
 Type nibbles:
 
@@ -494,7 +494,11 @@ Type nibbles:
 | ID | 6 | `0x16` |
 | OVER | 7 | `0x17` |
 | BREAK | 8 | `0x18` |
-| DATA | 9 | `0x01` |
+| ACK_OVER | 9 | `0x19` |
+| STATUS | 11 | `0x1B` |
+
+Nibble 10 (`0x1A`) is unused. DATA is carried in data frames, not as a
+control type.
 
 The 32 bits are followed by CRC-16 (`fec.CRC16Bits(payload[0:32])`). The
 48-bit block is encoded with the constraint-length-7 rate-1/4 convolutional
@@ -523,50 +527,104 @@ port.
 ACK, NAK, and BREAK carry measured SNR, the recommended next gear, and the
 next expected sequence number modulo 16. That sequence is the 1-RTT
 acknowledgement path. A DISC with Seq 1 is an echo of the peer's DISC.
+DISC and its echo also carry the next expected sequence, so each side can
+finish its delivered count.
 In ACK, NAK, and BREAK, SACK bit `i` means the frame `i` places after the next
 expected one is held. Bit 0 is always 0 in a reply to data and 1 in the answer
 to a PING, so a PING answer never acknowledges data. The CONACK arg is always
 at least 1.
-A transmitter steps down when the peer recommends a lower gear, and steps
-up only after consecutive successful frames, one gear at a time.
+
+OVER gives the next turn. Its arg is the turn number being given. Its gear
+is the gear for the first burst: if this station has decoded data from the
+other station this session, the lower of its SNR choice and one above the
+last gear that decoded; otherwise the lower of its SNR choice and its own
+current gear.
+
+ACK_OVER confirms a handoff. Its arg is the same turn number. Its gear is
+the gear this station can receive.
+
+STATUS polls an idle holder, or asks the listener to name a gear when a
+re-cut is not yet safe. Its arg is the turn number the sender holds. Its
+gear is the highest gear the answer may name.
+
+A station sends the SNR it measures and chooses gears from that measurement.
+The SNR the other station reports is kept separately.
+
+A transmitter follows a lower recommended gear at once. After two tries in
+a row without progress it may also take one `stepDown`. The gear goes up
+only after new data is confirmed. Frames already sent are not re-cut under
+the same sequence numbers unless the last answer was fresh, answered the
+latest transmission, and had SACK 0. Otherwise the sender sends STATUS and
+keeps the current gear until the answer arrives. After any gear change a
+transmission carries only `DefaultBurst` of the new gear.
 
 ## 8. ARQ behaviour
 
 States: `DISC`, `CALLING`, `CONNECTED`, `DISCONNECTING`.
 
-A connected station that receives DISC echoes DISC and enters `DISC`. The
-station that started teardown leaves `DISCONNECTING` when that echo arrives,
-and retransmits DISC if the reply window expires. It sends at most 4 DISC
-frames and gives up after 30 s.
+A connected station that receives DISC clears queued transmit audio, echoes
+DISC, and enters `DISC`. A disconnect request does not cut in on a frame
+being received or an answer being waited for. The station that started
+teardown leaves `DISCONNECTING` when that echo arrives, and retransmits DISC
+if the reply window expires. It sends at most 4 DISC frames and gives up
+after 60 s.
 
-A station accepts CONNECT only in `DISC`. A connected station that hears no
-valid frame for 90 s ends the session.
+A station accepts CONNECT only in `DISC`. CONNECT while connected never
+resets the session. CONACK is repeated only for the same session, still
+turn 0, while this station is listening and no data has been sent or
+received. A connected station that hears no valid frame for 150 s ends the
+session.
+
+Turn states are `HOLDER`, `HANDING_OVER`, and `LISTENER`. The caller holds
+turn 0 after CONNECT. Each OVER gives turn N+1, modulo 256. At most one
+station holds the turn. Only the holder, or a station handing the turn
+over, starts or repeats a transmission. DISC is the exception. A station
+sends OVER only when every frame it has sent is confirmed. A station that
+has sent OVER for turn N never takes the turn back by itself.
 
 - A TX burst carries 1–8 data codewords back-to-back. Each codeword is a
   complete data frame with its own chirp, training symbols, sequence number,
   and burst-length field.
 - Nominal burst size is 1 on gears L–2, 2 on gears 3–4, 4 on gears 5–6, and
-  8 on gears 7–8. After a NAK the transmitter falls back to one codeword
-  until later successful bursts raise the size again.
+  8 on gears 7–8.
 - The receiver holds out-of-order codewords and delivers user bytes in
   sequence order. Clean codewords are acknowledged in the SACK bitmap;
   only missing or failed codewords are retransmitted, with HARQ combining
-  per sequence number.
-- When the receiver recommends a gear with a smaller payload than the one it
-  just received, it drops every frame it holds and reports SACK 0, because
-  the sender may re-cut its unacknowledged bytes to fit.
+  per sequence number. Soft bits are never combined across gears. After
+  data decodes at a new gear, soft bits from other gears are cleared.
+- The receiver replies about 110 ms after the computed end of the burst.
+  Gears 0–2 always count as one frame. If nothing decoded and the burst
+  length is unknown, the receiver stays silent.
 - CONNECT is retried by the caller until CONACK arrives or the retry limit
   expires.
-- The CONNECT caller becomes ISS on CONACK. The responder is IRS. Only ISS
-  runs retry timers and starts data bursts. IRS never transmits
-  spontaneously; it replies to a decoded frame after a short clear guard.
-- ISS sends OVER when its TX queue is empty. IRS may send BREAK only in the
-  reply slot after decoding an ISS frame when IRS has queued data. ISS
-  answers BREAK with OVER and the stations swap roles.
-- NAK, or a lost ACK, causes retransmission of the unacknowledged payloads.
-- The first retransmission stays on the same gear so the receiver can
-  combine. A later failure steps the gear down and re-encodes.
-- A large measured SNR drop, QRN, or QSB may step down and shrink the burst.
+- The CONNECT caller becomes HOLDER on CONACK. The responder is LISTENER.
+  A caller with data sends it. A caller with none hands over once after
+  800 ms.
+- A holder that has finished sending data passes the turn once. A holder
+  that got the turn and has nothing to send keeps it, and sends STATUS
+  after 5 s, then 10 s, then every 20 s. The answer is ACK, or BREAK if
+  the other station has data. An idle STATUS never changes the gear.
+- HANDING_OVER repeats the same OVER after a 7 s wait, paused while a
+  frame is locked. ACK_OVER, STATUS, or in-window data with this turn
+  confirms the handoff. There is no try limit; 150 s of silence ends it.
+- A listener accepts OVER only for the next turn number, and only once.
+  With data waiting it sends that data at the gear in the OVER. With none
+  it sends ACK_OVER. The first transmission must fit in 5.12 s; otherwise
+  ACK_OVER goes first.
+- A holder that hears OVER with the turn it holds resends whatever it is
+  waiting on. It does not change gear from a repeated OVER.
+- BREAK counts only while waiting for an answer. The holder first gets
+  everything it has sent confirmed, then sends OVER.
+- After a first-time data burst the sender uses a short wait of reply
+  airtime plus 0.9 s. OVER, STATUS, and any burst that repeats a frame
+  use a 7 s wait. When a wait expires, the caller adds 0–250 ms and the
+  other station adds 250–600 ms, from a seeded random source.
+- After 10 minutes with no host data in either direction, the holder ends
+  the link. The listener does so at 11 minutes if it has not. One setting
+  changes this; a negative idle limit means never.
+- When a session ends the host is told delivered, unknown, and unsent
+  byte counts from the uncompressed host stream, before `BUFFER 0` and
+  `DISCONNECTED`.
 
 Transmit lead-in, audio drain, and receive AGC blanking are local timer
 settings. They pad or ignore PCM around a burst and do not change the on-air
@@ -588,7 +646,7 @@ Commands:
 | `LISTEN ON\|OFF` | Accept inbound CONNECT |
 | `CONNECT <src> <dst>` | Start a session |
 | `DISCONNECT` | Orderly teardown |
-| `PING` | Send PING |
+| `PING` | Send PING once this station holds the turn |
 | `ABORT` | Drop the session immediately |
 | `VERSION` | Report `VERSION 0.7.0-dev` |
 | `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports integer 0–8; Gear L is `GEAR 0`. |
@@ -604,6 +662,9 @@ Asynchronous status lines:
 
 ```
 CONNECTED <call>
+DELIVERED <n>
+UNKNOWN <n>
+UNSENT <n>
 DISCONNECTED
 PTT ON
 PTT OFF

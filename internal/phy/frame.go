@@ -301,6 +301,12 @@ func packControlBits(c ControlFrame) []byte {
 	case proto.FramePING, proto.FrameDISC:
 		// DISC uses Seq 1 to mark an echo.
 		arg = c.Seq
+	case proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS:
+		arg = c.Seq
+	}
+	if c.Type == proto.FrameDISC {
+		// DISC carries the next expected sequence, not the protocol version.
+		c.Extra = c.BurstLen & 15
 	}
 	put(0, 4, uint(proto.TypeNibble(c.Type)))
 	put(4, 8, uint(c.Session))
@@ -340,7 +346,14 @@ func unpackControlBits(bits []byte) ControlFrame {
 		if cf.SACK == 0 && typ == proto.FrameCONACK {
 			cf.SACK = 0x01
 		}
-	case proto.FramePING, proto.FrameDISC:
+	case proto.FramePING:
+		cf.Seq = arg
+	case proto.FrameDISC:
+		cf.Seq = arg
+		// Last 4 bits are the next expected sequence, stored in BurstLen.
+		cf.BurstLen = cf.Extra
+		cf.Extra = proto.ProtoVersion
+	case proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS:
 		cf.Seq = arg
 	}
 	return cf
@@ -469,7 +482,8 @@ func DemodControlLLRBW(samples []float64, bw int) ([]float64, bool) {
 }
 
 // DecodeControlFromLLR Viterbi-decodes 216 deinterleaved LLRs and checks CRC-16
-// plus protocol version 7.
+// plus protocol version 8. DISC carries the next expected sequence in the last
+// four bits, so its version is not checked there.
 func DecodeControlFromLLR(llr []float64) (ControlFrame, bool) {
 	if len(llr) > proto.CtrlCodedBits {
 		llr = llr[:proto.CtrlCodedBits]
@@ -491,8 +505,10 @@ func DecodeControlFromLLR(llr []float64) (ControlFrame, bool) {
 		return ControlFrame{}, false
 	}
 	cf := unpackControlBits(payload)
-	if cf.Extra != proto.ProtoVersion {
-		return ControlFrame{}, false
+	if cf.Type != proto.FrameACK && cf.Type != proto.FrameNAK && cf.Type != proto.FrameBREAK && cf.Type != proto.FrameDISC {
+		if cf.Extra != proto.ProtoVersion {
+			return ControlFrame{}, false
+		}
 	}
 	return cf, true
 }

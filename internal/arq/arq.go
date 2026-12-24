@@ -4,6 +4,7 @@ package arq
 
 import (
 	"errors"
+	"math/rand"
 	"sync"
 	"time"
 
@@ -64,6 +65,11 @@ type Config struct {
 	Now func() time.Time
 	// LiveTiming enables busy-detector gating and computed ReplyWait.
 	LiveTiming bool
+	// IdleLimit is how long the holder waits with no host data before
+	// ending the link. Zero means the 10 minute default. Negative means never.
+	IdleLimit time.Duration
+	// RandSeed seeds retry jitter. Zero derives a seed from Session and MyCall.
+	RandSeed int64
 }
 
 // Engine is one side of an IonLink ARQ session.
@@ -120,6 +126,7 @@ type Engine struct {
 	onControl func(phy.ControlFrame)
 
 	snr          float64
+	peerSNR      float64 // last SNR the other station reported; not used to pick gears
 	retries      int
 	ptt          bool
 	ackRun       int
@@ -170,6 +177,51 @@ type Engine struct {
 	hostQueued    bool
 	ctrlChase     [4]ctrlChaseEntry
 	ctrlChaseN    int
+
+	turn           turnState
+	turnN          byte
+	overTurn       byte
+	overGear       byte
+	caller         bool
+	sentData       bool
+	decodedPeer    bool
+	lastDecodedG   int
+	awaitStatus    bool
+	statusLimit    int
+	statusIdle     bool
+	statusTries    int
+	idleStatusN    int
+	idleSinceSamp  int64
+	idleHeardSamp  int64
+	tries          int
+	unansTries     int
+	gear0Tries     int
+	lastAnswered   bool
+	lastSACK       byte
+	lastAnsSeq     byte
+	lastTXFirst    bool
+	waitKind       waitKind
+	waitNeed       int64
+	waitStartSamp  int64
+	jitterLeft     int64
+	rxSamples      int64
+	txSamples      int64
+	heardSamples   int64
+	rxBurstStart   int64
+	rxBurstKnown   bool
+	rxReplyAt      int64
+	pendingReply   bool
+	discWanted     bool
+	discEchoSeq    byte
+	pingWanted     bool
+	pollGear       int
+	rng            *rand.Rand
+	writtenBytes   int
+	confirmedBytes int
+	furthestSent   int
+	burstUsers     []int
+	txBurstUsers   int
+	lockStartSamp  int64
 }
 
 type ctrlChaseEntry struct {
@@ -196,6 +248,16 @@ func New(cfg Config) *Engine {
 	if !cfg.NoCompress {
 		cfg.Compress = true
 	}
+	if cfg.IdleLimit == 0 {
+		cfg.IdleLimit = time.Duration(proto.IdleLimitSec) * time.Second
+	}
+	seed := cfg.RandSeed
+	if seed == 0 {
+		seed = int64(cfg.Session) + 1
+		for i := 0; i < len(cfg.MyCall); i++ {
+			seed = seed*33 + int64(cfg.MyCall[i])
+		}
+	}
 	return &Engine{
 		cfg: cfg, gear: cfg.StartGear, state: StateDisc, snr: 0,
 		burstCap:     proto.DefaultBurst(cfg.StartGear),
@@ -207,6 +269,9 @@ func New(cfg Config) *Engine {
 		lastBusy:     false,
 		incomingG:    -1,
 		rxExpectGear: -1,
+		lastDecodedG: -1,
+		pollGear:     -1,
+		rng:          rand.New(rand.NewSource(seed)),
 	}
 }
 
@@ -311,6 +376,14 @@ func (e *Engine) Connect(src, dst string) error {
 	e.retries = 0
 	e.role = roleNone
 	e.incomingG = -1
+	e.caller = true
+	e.turnN = 0
+	e.writtenBytes = 0
+	e.confirmedBytes = 0
+	e.furthestSent = 0
+	e.txBurstUsers = 0
+	e.sentData = false
+	e.decodedPeer = false
 	e.resetRXSession()
 	e.queueControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear), Extra: proto.ProtoVersion})
 	e.callWait = 0
@@ -318,34 +391,54 @@ func (e *Engine) Connect(src, dst string) error {
 	return nil
 }
 
-// Disconnect starts an orderly teardown.
+// Disconnect starts an orderly teardown. DISC waits until a receive lock or
+// an outstanding answer wait has finished.
 func (e *Engine) Disconnect() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.state == StateDisc || e.state == StateDisconnecting {
 		return
 	}
-	e.state = StateDisconnecting
-	e.discSince = e.now()
-	e.discTries = 1
-	e.txPCM = nil
-	e.replyTX = false
-	e.awaitAck = false
-	e.awaitOver = false
-	e.callWait = 0
-	e.clearRXPCM()
-	e.rxExpectGear = -1
-	e.setRXLock(false)
-	e.queueControl(phy.ControlFrame{Type: proto.FrameDISC, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear), Extra: proto.ProtoVersion})
+	e.discWanted = true
+	e.pingWanted = false
+	if e.rxLockHolding() || e.rxOpen || e.awaitAck || e.awaitStatus {
+		return
+	}
+	if e.turn == turnHanding {
+		return
+	}
+	e.sendDISC()
 }
 
 // endSession drops everything that belongs to the session, so unsent or
 // unacknowledged bytes can never reach the next station.
+func (e *Engine) reportEnd() {
+	unknown := e.furthestSent - e.confirmedBytes
+	if unknown < 0 {
+		unknown = 0
+	}
+	unsent := e.writtenBytes - e.furthestSent
+	if unsent < 0 {
+		unsent = 0
+	}
+	e.emit("DELIVERED " + itoa(e.confirmedBytes))
+	e.emit("UNKNOWN " + itoa(unknown))
+	e.emit("UNSENT " + itoa(unsent))
+}
+
 func (e *Engine) endSession() {
+	if e.state == StateConnected || e.state == StateDisconnecting {
+		e.reportEnd()
+	}
 	e.state = StateDisc
 	e.role = roleNone
+	e.turn = turnNone
+	e.pingWanted = false
+	e.discWanted = false
 	if len(e.txData) > 0 {
 		e.txData = nil
+		e.emit("BUFFER 0")
+	} else if e.writtenBytes > e.confirmedBytes {
 		e.emit("BUFFER 0")
 	}
 	e.burst = nil
@@ -382,11 +475,16 @@ func (e *Engine) Abort() {
 	e.emit("DISCONNECTED")
 }
 
-// Ping sends a PING control frame.
+// Ping sends a PING control frame once this station holds the turn.
+// The request is dropped if the session ends first.
 func (e *Engine) Ping() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.queueControl(phy.ControlFrame{Type: proto.FramePING, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear), Extra: proto.ProtoVersion})
+	if e.state != StateConnected {
+		return
+	}
+	e.pingWanted = true
+	e.maybePing()
 }
 
 // Write queues outbound user bytes. Data is segmented to the current gear.
@@ -404,6 +502,8 @@ func (e *Engine) Write(p []byte) int {
 	e.txData = append(e.txData, p...)
 	if len(p) > 0 {
 		e.hostQueued = true
+		e.writtenBytes += len(p)
+		e.idleHeardSamp = e.samplesNow()
 	}
 	e.emit("BUFFER " + itoa(len(e.txData)))
 	return len(p)
@@ -473,11 +573,6 @@ func (e *Engine) NoteTXDone() {
 	if e.busy != nil {
 		e.busy.SetTX(false)
 	}
-	if e.awaitOver && e.role == roleISS {
-		// Spec: swap ISS/IRS after OVER plus a 100 ms clear guard.
-		e.role = roleIRS
-		e.awaitOver = false
-	}
 }
 
 // Busy reports the spectral busy detector, including chirp lock and hang.
@@ -526,6 +621,7 @@ func (e *Engine) setRXLock(on bool) {
 	if on {
 		if !e.rxLock {
 			e.rxLockSince = e.now()
+			e.lockStartSamp = e.samplesNow()
 		}
 	} else {
 		e.rxLockSince = time.Time{}
@@ -538,15 +634,39 @@ func (e *Engine) setRXLock(on bool) {
 	e.rxLock = on
 }
 
+func (e *Engine) rxLockHoldSamples() int64 {
+	need := e.ctrlNeed()
+	if !e.rxLockDouble {
+		g := e.incomingG
+		if g < 0 {
+			g = e.gear
+		}
+		if n := phy.FrameSamples(g); n > need {
+			need = n
+		}
+	}
+	return int64(need) + msSamples(proto.RXLockSlackMs)
+}
+
 func (e *Engine) rxLockHolding() bool {
-	return e.rxLock && !e.rxLockSince.IsZero() && e.now().Sub(e.rxLockSince) < 6*time.Second
+	if !e.rxLock || e.rxLockSince.IsZero() {
+		return false
+	}
+	if e.live() {
+		held := e.samplesNow() - e.lockStartSamp
+		return held < e.rxLockHoldSamples()
+	}
+	return e.now().Sub(e.rxLockSince) < 6*time.Second
 }
 
 // PullTX returns PCM samples ready to transmit and clears the TX queue.
 func (e *Engine) PullTX() []float64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.live() && e.state == StateConnected && !e.lastHeard.IsZero() && e.now().Sub(e.lastHeard) > silentSession {
+	if e.live() && e.state == StateConnected && e.heardSamples > 0 && e.samplesNow()-e.heardSamples > secSamples(proto.SilentSessionSec) {
+		e.dropSilentSession()
+	}
+	if e.live() && e.state == StateConnected && !e.lastHeard.IsZero() && e.rxSamples == 0 && e.now().Sub(e.lastHeard) > silentSession {
 		e.dropSilentSession()
 	}
 	if e.live() && e.state == StateDisconnecting && e.now().Sub(e.discSince) > teardownLimit {
@@ -587,26 +707,31 @@ func (e *Engine) PullTX() []float64 {
 				}
 			}
 		}
-		if e.awaitAck && e.role != roleIRS {
-			if e.replyTimedOut(&e.ackWait) {
-				// ACK/NAK was lost: retransmit the pending frame.
+		if e.awaitAck && e.turn == turnHolder && !e.awaitStatus {
+			timed := false
+			if e.live() {
+				timed = e.waitExpired()
+			} else {
+				timed = e.replyTimedOut(&e.ackWait)
+			}
+			if timed {
 				e.awaitAck = false
 				e.ackWait = 0
 				e.rxExpectGear = -1
 				e.retries++
-				if e.retries > e.cfg.MaxRetry {
-					e.dropSilentSession()
-				}
+				e.endWait()
+				e.handleNoAnswer()
 			}
 		}
-		if e.awaitOver && e.role == roleISS {
-			if e.replyTimedOut(&e.ackWait) {
-				e.awaitOver = false
-				e.overSent = false
-			}
-		}
+		e.maybeRepeatTurn()
 		e.maybeSendData()
 		e.maybeSendOver()
+		e.maybeIdleStatus()
+		e.maybePing()
+		e.maybeIdleHangup()
+		if e.discWanted && e.state == StateConnected && !e.rxLockHolding() && !e.rxOpen && !e.awaitAck && !e.awaitStatus && e.turn != turnHanding {
+			e.sendDISC()
+		}
 	}
 	if len(e.txPCM) == 0 {
 		if !e.live() || e.txDone {
@@ -622,7 +747,11 @@ func (e *Engine) PullTX() []float64 {
 	}
 	out := e.txPCM
 	e.txPCM = nil
-	if e.awaitAck {
+	e.txSamples += int64(len(out))
+	e.noteTXBytes()
+	if e.replyTX || e.pendingReply {
+		e.clearAfterReply()
+	} else if e.awaitAck || e.awaitStatus || e.turn == turnHanding {
 		// Half duplex: audio heard before this burst can only describe an
 		// earlier one, so it must not be decoded as the answer to this one.
 		e.clearRXPCM()
@@ -647,22 +776,17 @@ func (e *Engine) PullTX() []float64 {
 	if e.busy != nil {
 		e.busy.SetTX(true)
 	}
-	if !e.live() && e.awaitOver && e.role == roleISS {
-		// Loopback has no NoteTXDone; swap after the OVER burst is handed off.
-		e.role = roleIRS
-		e.awaitOver = false
-	}
 	return out
 }
 
 // silentSession ends a session that has heard no valid frame. It is longer
 // than a full set of gear 0 retries (about 60 s).
-const silentSession = 90 * time.Second
+const silentSession = 150 * time.Second
 
 // maxDISC and teardownLimit bound an orderly teardown whose echo never comes.
 const (
 	maxDISC       = 4
-	teardownLimit = 30 * time.Second
+	teardownLimit = 60 * time.Second
 )
 
 func (e *Engine) replyTimedOut(counter *int) bool {
@@ -671,8 +795,8 @@ func (e *Engine) replyTimedOut(counter *int) bool {
 			// Pause the retry timer while a locked inbound frame is in progress.
 			return false
 		}
-		if e.busy != nil && e.busy.Busy() {
-			return false
+		if e.waitKind != waitNone {
+			return e.waitExpired()
 		}
 		if e.waitSince.IsZero() {
 			e.waitSince = e.now()
@@ -721,6 +845,7 @@ func (e *Engine) PushRX(samples []float64) {
 	// same ~300–2800 Hz RX bandpass on its search window.
 	e.rxPCM = append(e.rxPCM, samples...)
 	e.rxIdle += len(samples)
+	e.rxSamples += int64(len(samples))
 	e.consumeRX()
 	e.maybeCloseRXBurst(len(samples))
 }
@@ -750,6 +875,12 @@ func (e *Engine) queueControl(c phy.ControlFrame) {
 	if c.Extra == 0 {
 		c.Extra = proto.ProtoVersion
 	}
+	if c.Type == proto.FrameDISC {
+		c.BurstLen = (e.rxSeq + 1) & 15
+		if e.state == StateDisc {
+			c.BurstLen = e.discEchoSeq
+		}
+	}
 	pcm := phy.EncodeControlBW(c, e.cfg.Bandwidth)
 	e.txPCM = append(e.txPCM, pcm...)
 	e.lastTXOver = c.Type == proto.FrameOVER
@@ -758,8 +889,9 @@ func (e *Engine) queueControl(c phy.ControlFrame) {
 func (e *Engine) queueReply(c phy.ControlFrame) {
 	e.queueControl(c)
 	e.replyTX = true
+	e.pendingReply = true
 	if e.cfg.LiveTiming {
-		e.replyReady = e.now().Add(time.Duration(proto.IRSClearGuardMs) * time.Millisecond)
+		e.replyReady = e.now().Add(time.Duration(proto.ReplyDelayMs) * time.Millisecond)
 	} else {
 		e.replyReady = time.Time{}
 	}
@@ -769,12 +901,14 @@ func (e *Engine) maybeSendData() {
 	if e.state != StateConnected || e.awaitAck {
 		return
 	}
-	if e.role == roleIRS {
+	if e.turn == turnListener || e.turn == turnHanding {
 		return
 	}
-	if e.role == roleNone && e.state == StateConnected {
-		// Session came up before roles were assigned; treat the caller path as ISS.
-		e.role = roleISS
+	if e.turn == turnNone && e.state == StateConnected {
+		e.setTurn(turnHolder)
+	}
+	if e.awaitStatus {
+		return
 	}
 	if e.outstanding() == 0 && len(e.txData) == 0 {
 		return
@@ -794,6 +928,12 @@ func (e *Engine) maybeSendData() {
 	}
 	e.txPCM = append(e.txPCM, pcm...)
 	e.awaitAck = true
+	e.sentData = true
+	if e.lastTXFirst {
+		e.startWait(waitShort)
+	} else {
+		e.startWait(waitLong)
+	}
 	e.emit("GEAR " + itoa(e.gear))
 }
 
@@ -1486,7 +1626,7 @@ func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult
 				failed, failNeed, tried = got, off+n, true
 			}
 			if got.OK {
-				e.gear = g
+				e.incomingG = g
 				e.rxExpectGear = -1
 				return got, off + n, true
 			}
@@ -1624,7 +1764,7 @@ func (e *Engine) decodeAnyGear(aligned []float64) (phy.DecodeResult, int, bool) 
 			if g > maxGear {
 				g = maxGear
 			}
-			e.gear = g
+			e.incomingG = g
 			e.rxExpectGear = -1
 			return dec, need, true
 		}
@@ -1741,7 +1881,7 @@ func (e *Engine) chaseCtrl(llr []float64) (phy.ControlFrame, bool) {
 			}
 			continue
 		}
-		if cf.Extra != proto.ProtoVersion {
+		if cf.Type != proto.FrameACK && cf.Type != proto.FrameNAK && cf.Type != proto.FrameBREAK && cf.Type != proto.FrameDISC && cf.Extra != proto.ProtoVersion {
 			continue
 		}
 		if (e.state == StateConnected || e.state == StateCalling) && cf.Session != e.session {
@@ -1755,11 +1895,8 @@ func (e *Engine) chaseCtrl(llr []float64) (phy.ControlFrame, bool) {
 func (e *Engine) handleControl(cf phy.ControlFrame) {
 	e.clearCtrlChase()
 	defer func() { e.staleCtrl = false }()
-	if e.state == StateConnected && cf.Session == e.session {
-		e.lastHeard = e.now()
-	}
 	if cf.SNR != 0 {
-		e.snr = float64(cf.SNR)
+		e.peerSNR = float64(cf.SNR)
 	}
 	switch cf.Type {
 	case proto.FrameCONNECT:
@@ -1767,8 +1904,10 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 			return
 		}
 		if e.state == StateConnected {
-			// Only a caller that missed our CONACK repeats its CONNECT.
-			if cf.Session == e.session && e.role == roleIRS && !e.gotData && e.seq == 0 {
+			// CONNECT never resets a live session. Repeat CONACK only on
+			// turn 0 while listening and before any data.
+			if cf.Session == e.session && e.turn == turnListener && e.turnN == 0 && !e.gotData && !e.sentData && e.seq == 0 {
+				e.heardValid()
 				e.queueReply(phy.ControlFrame{Type: proto.FrameCONACK, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear)})
 			}
 			return
@@ -1785,14 +1924,23 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 		}
 		e.session = cf.Session
 		e.state = StateConnected
-		e.role = roleIRS
+		e.caller = false
+		e.turnN = 0
+		e.setTurn(turnListener)
 		e.rxSeq = 0
 		e.seq = 0
 		e.burst = nil
 		e.awaitAck = false
 		e.retries = 0
 		e.lastHeard = e.now()
+		e.heardSamples = e.samplesNow()
+		e.idleHeardSamp = e.samplesNow()
 		e.incomingG = -1
+		e.sentData = false
+		e.decodedPeer = false
+		e.writtenBytes = 0
+		e.confirmedBytes = 0
+		e.furthestSent = 0
 		e.resetRXSession()
 		e.maybeGear0(cf)
 		e.clearCtrlChase()
@@ -1802,7 +1950,11 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 		if e.state == StateCalling && cf.Session == e.session {
 			e.state = StateConnected
 			e.lastHeard = e.now()
-			e.role = roleISS
+			e.heardSamples = e.samplesNow()
+			e.idleHeardSamp = e.samplesNow()
+			e.caller = true
+			e.turnN = 0
+			e.setTurn(turnHolder)
 			e.overIdle = 0
 			e.callWait = 0
 			e.waitSince = time.Time{}
@@ -1814,118 +1966,48 @@ func (e *Engine) handleControl(cf phy.ControlFrame) {
 			e.clearCtrlChase()
 			e.emit("CONNECTED " + e.peer)
 		}
-	case proto.FrameACK:
-		if e.state == StateConnected && e.awaitAck && cf.Session == e.session {
-			if !e.applySACK(cf) {
+	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK:
+		if e.state == StateConnected && cf.Session == e.session {
+			if cf.Type == proto.FrameBREAK && e.turn == turnHolder && !e.awaitAck && !e.awaitStatus {
 				return
 			}
-			if e.outstanding() == 0 {
-				e.awaitAck = false
-				e.ackWait = 0
-				e.waitSince = time.Time{}
-				e.retries = 0
-				e.harq.Reset()
-				e.ackRun++
-				e.noteBurstResult(true)
-				if int(cf.Gear) > e.gear {
-					e.gear = e.smoothUp(int(cf.Gear))
-				} else if int(cf.Gear) < e.gear && cf.Gear <= proto.MaxGear {
-					e.gear = int(cf.Gear)
-					if e.cfg.Bandwidth == 500 && e.gear > 2 {
-						e.gear = 2
-					}
-				} else if e.ackRun >= 2 {
-					e.gear = e.smoothUp(e.gear + 1)
-					e.ackRun = 0
-				}
-				e.txGear = e.gear
-				e.GearLog = append(e.GearLog, e.gear)
-				e.emit("GEAR " + itoa(e.gear))
-			} else {
-				e.handleBurstNAK(cf)
-			}
-		}
-	case proto.FrameNAK:
-		if e.state == StateConnected && e.awaitAck && cf.Session == e.session {
-			if !e.applySACK(cf) {
-				return
-			}
-			e.handleBurstNAK(cf)
+			e.handleAnswer(cf)
 		}
 	case proto.FramePING:
-		if e.state == StateConnected && cf.Session != e.session {
+		if e.state != StateConnected || cf.Session != e.session {
 			return
 		}
+		e.heardValid()
 		e.queueReply(phy.ControlFrame{Type: proto.FrameACK, Session: e.session, Seq: cf.Seq, SACK: 1, SNR: int(e.snr), Gear: byte(e.gear)})
+		e.clearAfterReply()
 	case proto.FrameOVER:
-		if e.state != StateConnected || cf.Session != e.session {
-			return
-		}
-		if cf.Gear <= proto.MaxGear {
-			g := int(cf.Gear)
-			if e.cfg.Bandwidth == 500 && g > 2 {
-				g = 2
-			}
-			e.gear = g
-			e.txGear = g
-		}
-		e.rxExpectGear = -1
-		if e.role == roleIRS {
-			e.role = roleISS
-			e.awaitOver = false
-			e.overSent = false
-			e.overIdle = 0
-			e.waitSince = time.Time{}
-			e.issAt = e.now()
-			e.hostQueued = len(e.txData) > 0
-		}
-	case proto.FrameBREAK:
-		if e.state != StateConnected || cf.Session != e.session {
-			return
-		}
-		if e.role == roleISS {
-			if e.awaitAck {
-				if !e.applySACK(cf) {
-					return
-				}
-				if e.outstanding() == 0 {
-					e.awaitAck = false
-					e.ackWait = 0
-					e.retries = 0
-					e.harq.Reset()
-					e.noteBurstResult(true)
-				} else {
-					// BREAK carried an incomplete SACK. Retransmit and keep
-					// the token until the burst is acknowledged.
-					e.handleBurstNAK(cf)
-					return
-				}
-			}
-			// Answer BREAK with OVER. Role swaps after that OVER leaves
-			// the transmitter, matching a normal token pass.
-			e.queueControl(phy.ControlFrame{Type: proto.FrameOVER, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear)})
-			e.overSent = true
-			e.awaitOver = true
-		}
+		e.handleOVER(cf)
+	case proto.FrameACKOVER:
+		e.handleACKOVER(cf)
+	case proto.FrameSTATUS:
+		e.handleSTATUS(cf)
 	case proto.FrameDISC:
 		// Seq 1 marks an echo. An echo is never answered, so two stations
 		// that end together cannot keep answering each other.
 		echo := cf.Seq == 1
 		if e.state == StateDisc {
 			if !echo && cf.Session == e.endedID && e.now().Before(e.endedTill) {
-				e.queueReply(phy.ControlFrame{Type: proto.FrameDISC, Session: cf.Session, Seq: 1, SNR: int(e.snr), Gear: byte(e.gear)})
+				e.queueReply(phy.ControlFrame{Type: proto.FrameDISC, Session: cf.Session, Seq: 1, SNR: int(e.snr), Gear: byte(e.gear), BurstLen: e.discEchoSeq})
 			}
 			return
 		}
 		if cf.Session != e.session {
 			return
 		}
+		e.heardValid()
+		e.discEchoSeq = (e.rxSeq + 1) & 15
+		e.txPCM = nil
+		e.replyTX = false
 		e.endSession()
 		e.endedID = cf.Session
 		e.endedTill = e.now().Add(teardownLimit)
 		if !echo {
-			// Echo DISC so the station that started teardown can leave DISCONNECTING.
-			e.queueReply(phy.ControlFrame{Type: proto.FrameDISC, Session: e.session, Seq: 1, SNR: int(e.snr), Gear: byte(e.gear)})
+			e.queueReply(phy.ControlFrame{Type: proto.FrameDISC, Session: cf.Session, Seq: 1, SNR: int(e.snr), Gear: byte(e.gear), BurstLen: e.discEchoSeq})
 		}
 		e.emit("DISCONNECTED")
 	}
@@ -2034,7 +2116,13 @@ func (e *Engine) expectingControl() bool {
 	// for a control frame. Idle/DISC is the listener state (StateIdle in
 	// operator traces). A connected receiver that is not awaiting an
 	// acknowledgement is in data-RX mode.
-	return e.state != StateConnected || e.awaitAck
+	if e.state != StateConnected {
+		return true
+	}
+	if e.turn == turnHanding {
+		return false
+	}
+	return e.awaitAck || e.awaitStatus
 }
 
 // acceptControlChirp reports whether a detect may take or refresh rxLock

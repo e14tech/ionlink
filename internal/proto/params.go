@@ -7,7 +7,7 @@ const (
 	Version = "0.7.0-dev"
 
 	// ProtoVersion is the 4-bit wire version carried in control frames.
-	ProtoVersion = 7
+	ProtoVersion = 8
 
 	SampleRate = 12000
 	FFTSize    = 256
@@ -134,9 +134,11 @@ const (
 	FrameID      = 0x16
 	FrameOVER    = 0x17
 	FrameBREAK   = 0x18
+	FrameACKOVER = 0x19 // ACK_OVER; 0x1A stays unused
+	FrameSTATUS  = 0x1B
 )
 
-// Timing constants for v0.6.0 live turnaround.
+// Timing constants for live turnaround. Waits are counted in audio samples.
 const (
 	TurnaroundMs    = 350
 	ReplyMarginMs   = 220
@@ -145,6 +147,37 @@ const (
 	BusyHangMs      = 300
 	PTTLeadMinMs    = 50
 	PTTLeadMaxMs    = 80
+
+	// ReplyDelayMs is 50 ms turnaround plus 60 ms for audio chunks.
+	ReplyDelayMs = 110
+	// ShortWaitExtraMs is added to the reply airtime for a first-time data burst.
+	ShortWaitExtraMs = 900
+	// LongWaitMs is the wait after OVER, STATUS, or a repeated data burst.
+	LongWaitMs = 7000
+	// OverHoldMs is how long a caller with no data waits before the first OVER.
+	OverHoldMs = 800
+	// FirstTXMaxMs is the longest first transmission after OVER.
+	FirstTXMaxMs = 5120
+	// IdleStatusFirstMs, IdleStatusSecondMs and IdleStatusPeriodMs space idle STATUS polls.
+	IdleStatusFirstMs  = 5000
+	IdleStatusSecondMs = 10000
+	IdleStatusPeriodMs = 20000
+	// RXLockSlackMs is added to the locked frame length for the RX-lock hold.
+	RXLockSlackMs = 500
+	// SilentSessionSec ends a session with no valid frame.
+	SilentSessionSec = 150
+	// TeardownLimitSec bounds an orderly hang-up.
+	TeardownLimitSec = 60
+	// IdleLimitSec is the default holder idle hang-up. 0 in Config means never
+	// only when IdleLimitSet is true; New fills the default otherwise.
+	IdleLimitSec = 600
+	// IdleListenExtraSec is how much later the listener hangs up if the holder is gone.
+	IdleListenExtraSec = 60
+	// RetryJitterCallerMaxMs is the caller's extra delay after a wait expires.
+	RetryJitterCallerMaxMs = 250
+	// RetryJitterPeerMinMs and RetryJitterPeerMaxMs bound the other station's delay.
+	RetryJitterPeerMinMs = 250
+	RetryJitterPeerMaxMs = 600
 )
 
 // ChirpBand returns the up-chirp start/stop frequencies for a bandwidth mode.
@@ -273,8 +306,14 @@ func TypeNibble(t byte) byte {
 		return 7
 	case FrameBREAK:
 		return 8
+	case FrameACKOVER:
+		// Host code 0x19. Nibble 9 was unused on the control wire; DATA
+		// control nibble 9 is not sent. Nibble 10 stays free with 0x1A.
+		return 9
 	case FrameDATA:
 		return 9
+	case FrameSTATUS:
+		return 11
 	default:
 		return t & 0x0f
 	}
@@ -302,7 +341,9 @@ func TypeFromNibble(n byte) byte {
 	case 8:
 		return FrameBREAK
 	case 9:
-		return FrameDATA
+		return FrameACKOVER
+	case 11:
+		return FrameSTATUS
 	default:
 		return n & 0x0f
 	}

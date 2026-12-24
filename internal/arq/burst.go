@@ -15,6 +15,7 @@ type txCodeword struct {
 	comp bool
 	rv   int
 	ack  bool
+	sent bool
 }
 
 func (e *Engine) burstLimit() int {
@@ -90,6 +91,7 @@ func (e *Engine) fillBurst() {
 		}
 		e.burst = append(e.burst, cw)
 		e.txData = e.txData[n:]
+		e.burstUsers = append(e.burstUsers, n)
 		if comp {
 			e.emit("COMP 1")
 		} else {
@@ -106,20 +108,37 @@ func (e *Engine) encodeBurst() []float64 {
 		e.keepBurst(e.gear)
 	}
 	var pcm []float64
+	limit := proto.DefaultBurst(e.txGear)
+	if e.cfg.MaxBurst > 0 && e.cfg.MaxBurst < limit {
+		limit = e.cfg.MaxBurst
+	}
 	n := 0
 	for _, cw := range e.burst {
 		if !cw.ack {
 			n++
 		}
 	}
+	if n > limit {
+		n = limit
+	}
 	if n == 0 {
 		return nil
 	}
 	idx := 0
-	for _, cw := range e.burst {
+	first := true
+	users := 0
+	for i, cw := range e.burst {
 		if cw.ack {
 			continue
 		}
+		if idx >= n {
+			break
+		}
+		if cw.sent {
+			first = false
+		}
+		e.burst[i].sent = true
+		users += len(cw.user)
 		gear := e.txGear
 		if gear < 0 || gear > proto.MaxGear {
 			gear = e.gear
@@ -135,14 +154,23 @@ func (e *Engine) encodeBurst() []float64 {
 		idx++
 	}
 	e.LastBurst = n
+	e.lastTXFirst = first
+	e.txBurstUsers = e.confirmedBytes + users
+	if e.txBurstUsers < e.furthestSent {
+		e.txBurstUsers = e.furthestSent
+	}
 	return pcm
 }
 
 func (e *Engine) applySACK(cf phy.ControlFrame) bool {
 	// The next expected frame is missing by definition. PING answers set
 	// bit 0 so they can never be taken for a data reply.
-	if len(e.burst) == 0 || cf.SACK&1 != 0 {
+	if cf.SACK&1 != 0 {
 		return false
+	}
+	if len(e.burst) == 0 {
+		want := e.seq + 1
+		return cf.Seq == want || cf.Seq == want&15
 	}
 	// The reply names the receiver's next expected sequence, mod 16. The
 	// window is at most 8 frames, so that is unambiguous.
@@ -241,10 +269,7 @@ func (e *Engine) closeRXBurst() {
 		typ = proto.FrameNAK
 		e.nakRun++
 		e.rxExpectGear = -1
-		if e.harqFails >= 2 || e.nakRun >= 2 {
-			rec = e.stepDown()
-			e.harqFails = 0
-		}
+		// NAK names only the SNR choice. The sender does the stepping.
 	} else {
 		e.nakRun = 0
 		if rec > e.gear {
@@ -260,21 +285,12 @@ func (e *Engine) closeRXBurst() {
 			e.rxExpectGear = -1
 		}
 	}
-	if !all && proto.MaxPayload(rec) < proto.MaxPayload(e.incomingG) {
-		// The sender may re-cut its frames for this gear, so nothing cut the
-		// old way may be kept or reported.
-		e.rxHold = map[byte][]byte{}
-		e.rxHARQ = map[byte]*fec.HARQBuffer{}
-		e.rxFail = map[byte]int{}
-		sack = 0
-	}
 	n := e.rxBurstN
 	if n < 1 {
 		n = 1
 	}
 	replyType := byte(typ)
-	if all && e.role == roleIRS && len(e.txData) > 0 {
-		// IRS may BREAK only in the reply slot after decoding an ISS frame.
+	if e.turn == turnListener && len(e.txData) > 0 {
 		replyType = proto.FrameBREAK
 	}
 	e.queueReply(phy.ControlFrame{
@@ -283,7 +299,10 @@ func (e *Engine) closeRXBurst() {
 	})
 	e.rxOpen = false
 	e.rxBurstG = 0
+	e.rxBurstN = 0
+	e.rxBurstKnown = false
 	e.rxIdle = 0
+	e.clearAfterReply()
 }
 
 func (e *Engine) acceptData(dec phy.DecodeResult) {
@@ -295,14 +314,24 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	}
 	e.rxOpen = true
 	e.gotData = true
-	e.lastHeard = e.now()
-	e.rxBurstN = n
+	e.decodedPeer = true
+	e.heardValid()
+	e.confirmHandoffFromData(seq)
+	if !e.rxBurstKnown {
+		e.rxBurstN = n
+		e.rxBurstKnown = true
+		e.rxBurstStart = e.samplesNow()
+	}
 	e.rxBurstG++
 	e.rxGood++
 	if g := int(dec.Header.Gear); g >= 0 && g <= proto.MaxGear {
 		e.incomingG = g
+		e.lastDecodedG = g
+		e.clearOtherGearHARQ(g)
 	} else if dec.Gear >= 0 {
 		e.incomingG = dec.Gear
+		e.lastDecodedG = dec.Gear
+		e.clearOtherGearHARQ(dec.Gear)
 	}
 	if h := e.rxHARQ[seq]; h != nil {
 		h.Reset()
@@ -329,14 +358,13 @@ func (e *Engine) noteRXBurst(dec phy.DecodeResult) {
 		if n > e.rxBurstN {
 			e.rxBurstN = n
 		}
-	} else if e.rxBurstN < 1 {
-		e.rxBurstN = 1
+	} else if !e.rxBurstKnown {
+		// Length stays unknown until a header decodes.
 	}
 	e.rxBurstG++
 	if e.rxBurstG >= e.rxBurstN && e.rxBurstN > 0 {
-		// Live failed bursts stay open until the chirp lock clears, so a NAK
-		// cannot overlap the rest of the frame.
-		if !dec.OK && e.live() {
+		// Live replies wait for the computed burst end in maybeCloseRXBurst.
+		if e.live() {
 			return
 		}
 		e.closeRXBurst()
@@ -352,33 +380,29 @@ func (e *Engine) maybeCloseRXBurst(pushed int) {
 	if e.rxLockHolding() {
 		return
 	}
-	if e.rxBurstN > 0 && e.rxBurstG >= e.rxBurstN {
-		e.closeRXBurst()
-		return
-	}
-	// Whole-burst loopback deliveries have no trailing idle samples. Once
-	// the decoder has released rxLock, close the observation window.
-	if e.rxBulk && !e.rxLock {
-		e.closeRXBurst()
+	if !e.rxBurstKnown {
+		if e.rxGood == 0 && !e.rxLock {
+			// Nothing decoded and the length is unknown: stay silent.
+			e.rxOpen = false
+			e.rxBurstN = 0
+		}
 		return
 	}
 	inGear := e.incomingG
 	if inGear < 0 {
-		inGear = 0 // unknown incoming gear defaults to Gear 0 length
+		inGear = 0
+	}
+	if inGear <= 2 {
+		e.rxBurstN = 1
 	}
 	frame := phy.FrameSamples(inGear)
-	scaled := frame + frame/4 // *1.25
-	local := phy.FrameSamples(e.gear)
-	timeout := scaled
-	if local > timeout {
-		timeout = local
-	}
-	timeout += proto.SampleRate * proto.BusyHangMs / 1000
-	if timeout < proto.SampleRate/20 {
-		timeout = proto.SampleRate / 20
-	}
+	end := e.rxBurstStart + int64(e.rxBurstN*frame) + msSamples(proto.ReplyDelayMs)
 	_ = pushed
-	if e.rxIdle > timeout {
+	if e.rxBulk && !e.rxLock {
+		e.closeRXBurst()
+		return
+	}
+	if e.samplesNow() >= end && !e.rxLock {
 		e.closeRXBurst()
 	}
 }
@@ -482,6 +506,7 @@ func (e *Engine) resetRXSession() {
 	e.rxFail = map[byte]int{}
 	e.rxHold = map[byte][]byte{}
 	e.rxBurstN = 0
+	e.rxBurstKnown = false
 	e.rxGood = 0
 	e.gotData = false
 	e.rxBurstG = 0
@@ -518,5 +543,6 @@ func (e *Engine) rxHARQFor(seq byte, gear int) *fec.HARQBuffer {
 	if h.Passes > 0 && (h.Gear != gear || len(h.Mother) != code.N) {
 		h.Reset()
 	}
+	h.Gear = gear
 	return h
 }
