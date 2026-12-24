@@ -38,6 +38,40 @@ func TestMultiCodewordBurstDelivery(t *testing.T) {
 	}
 }
 
+func TestMultiCodewordBurstStreamingDelivery(t *testing.T) {
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 11, NoCompress: true})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 11, NoCompress: true})
+	a.Connect("KE0AAA", "KE0BBB")
+	for step := 0; step < 40 && (a.State() != StateConnected || b.State() != StateConnected); step++ {
+		exchangeOnce(a, b)
+	}
+	if a.State() != StateConnected || b.State() != StateConnected {
+		t.Fatalf("CONNECT failed a=%s b=%s", a.State(), b.State())
+	}
+	payload := bytes.Repeat([]byte("burst-payload-"), 30)
+	a.Write(payload)
+	tx := a.PullTX()
+	if len(tx) == 0 {
+		t.Fatal("expected data burst")
+	}
+	if a.LastBurst < 2 {
+		t.Fatalf("expected multi-codeword burst, LastBurst=%d", a.LastBurst)
+	}
+	for off := 0; off < len(tx); off += 360 {
+		end := off + 360
+		if end > len(tx) {
+			end = len(tx)
+		}
+		b.PushRX(tx[off:end])
+	}
+	b.PushRX(make([]float64, 1200))
+	got := make([]byte, len(payload)+8)
+	n := b.Read(got)
+	if n < len(payload) || !bytes.Equal(got[:len(payload)], payload) {
+		t.Fatalf("streamed burst payload mismatch n=%d lastBurst=%d", n, a.LastBurst)
+	}
+}
+
 func TestSelectiveRetransmitDroppedCodeword(t *testing.T) {
 	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 16, Session: 12, NoCompress: true, MaxBurst: 4})
 	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 16, Session: 12, NoCompress: true, MaxBurst: 4})

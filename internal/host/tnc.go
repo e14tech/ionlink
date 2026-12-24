@@ -210,7 +210,9 @@ func (s *Server) exec(line string) string {
 		if len(fields) < 3 {
 			return "ERR CONNECT"
 		}
-		s.Engine.Connect(strings.ToUpper(fields[1]), strings.ToUpper(fields[2]))
+		if err := s.Engine.Connect(strings.ToUpper(fields[1]), strings.ToUpper(fields[2])); err != nil {
+			return "ERR CONNECT " + err.Error()
+		}
 		return "OK"
 	case "DISCONNECT":
 		s.Engine.Disconnect()

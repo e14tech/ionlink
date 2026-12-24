@@ -1,14 +1,15 @@
-# IonLink v0.6 Wire Protocol
+# IonLink v0.7 Wire Protocol
 
-IonLink is an HF adaptive ARQ modem. This document specifies the v0.6 on-air
+IonLink is an HF adaptive ARQ modem. This document specifies the v0.7 on-air
 format so an independent implementation (HamMail, pat, BPQ32, RMS, or another
 TNC) can encode, decode, and audit frames without reading the Go sources.
-v0.6 keeps the v0.1 TCP TNC ports and command set. Control frames use a
+v0.7 keeps the v0.1 TCP TNC ports and command set. Control frames use a
 320 ms double chirp, a compact 48-bit control block, rate-1/4 convolutional
-FEC, and coherent pilot-aided OFDM-BPSK. Protocol version is 6. Data gears
+FEC, and coherent pilot-aided OFDM-BPSK. Protocol version is 7. Data gears
 are unchanged from v0.5 except for the longer 160 ms data chirp.
 Operators see the survival gear as Gear L; on the wire and in TNC commands
-it is encoded as integer 0. v0.5 stations cannot decode v0.6 control frames.
+it is encoded as integer 0. v0.6 and v0.7 stations cannot connect to each
+other.
 
 PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
 FEC information blocks are packed MSB-first. Bits inside a byte are also taken
@@ -266,14 +267,25 @@ sample(n) = A * sin(phase(n))
 ```
 
 The two halves are concatenated and the 1,920-sample preamble is scaled to
-the burst RMS. The detector soft-clips QRN (`±3.5 × 1.4826 × median(|x|)`),
-CFAR-normalises `|corr|^2` by `median / ln(2)`, and combines chirp halves
-before thresholding. The start lock is the strongest correlation peak.
-An earlier peak replaces it only when the earlier peak is at least 95% of
-that maximum, or when it lies within 24 samples (2 ms) and is at least 70%
-of the maximum. Data frames require `S2 ≥ 15`. Control frames combine
-four half-chirps and require `S4 ≥ 22`. Coarse CFO is
-`d × B / (2 × N_half)` and is refined over `±2.5 Hz` in `0.15 Hz` steps.
+the burst RMS. Receive audio is bandpassed to approximately 300–2800 Hz
+before chirp search. After that bandpass, buffers quieter than −80 dBFS
+(`0.0001` RMS) are ignored. The detector soft-clips QRN (`±3.5 × 1.4826 × median(|x|)`),
+CFAR-normalises `|corr|^2` by the larger of `median / ln(2)` and the local
+80 ms window noise estimate, and combines chirp halves before thresholding.
+The start lock is the strongest correlation peak.
+An earlier peak replaces it only when it lies within 24 samples (2 ms) and
+is at least 70% of the maximum. Data frames require `S2 ≥ 15`. Control frames combine
+four half-chirps and require `S4 ≥ 22`. A later single-chirp lock is rewound
+to copy #1 only when the earlier copy has `S2 ≥ 15`, the pair meets `S4`,
+and `(ratio ≥ 0.15 && rho ≥ 0.05) || rho ≥ 0.20`, where `rho` is the weaker
+half's local-energy correlation. While listening for control, a single-chirp
+lock is accepted only after the 320 ms copy-#2 window, with `Peak ≥ 120` and
+at least 10% of the chirp's 300–2800 Hz energy in the following 160 ms.
+If that lock is copy #2 of a preamble whose start was clipped by up to
+160 ms, the decoder retries the body one chirp earlier and fills any
+missing copy-#1 samples with silence.
+Coarse CFO is `d × B / (2 × N_half)` and is refined over `±2.5 Hz` in
+`0.15 Hz` steps.
 
 OFDM data frames follow the preamble with **two training symbols**. Every
 active carrier of those symbols carries the known Newman value. The receiver
@@ -283,16 +295,17 @@ refresh the estimate from pilots and interpolate linearly in frequency
 between neighbouring pilots, with a 0.85/0.15 blend against the previous
 estimate.
 
-After coarse CFO correction, residual CFO may be refined from the cyclic
-prefix of the first training symbol. The analytic Schmidl-Cox correlation
-`sum conj(CP[n]) * symbol[n+256]` gives
+After coarse CFO correction, residual CFO is refined from the phase between
+the two identical training symbols, using only in-band carriers:
 
 ```
-cfo = angle * 12000 / (2π * 256)
+cfo = angle * 12000 / (2π * 320)
 ```
 
-A positive receive CFO produces a positive angle. The receiver then mixes
-the burst by `−cfo` before the training FFTs.
+A positive receive CFO produces a positive angle. The estimate wraps at
+±18.75 Hz. The receiver then mixes the burst by `−cfo` before the training
+FFTs. Short buffers that do not yet hold both training symbols still use
+the cyclic-prefix estimate.
 
 Gear L has no training symbols. Its 16-FSK body starts immediately after the
 chirp. Control frames start the OFDM-BPSK body immediately after the 320 ms
@@ -463,10 +476,10 @@ The 32-bit payload is:
 | --- | --- |
 | 0–3 | Type nibble (see below) |
 | 4–11 | Session |
-| 12–19 | Arg: SACK for ACK/NAK/BREAK/CONACK, Seq for PING, else 0 |
+| 12–19 | Arg: SACK for ACK/NAK/BREAK/CONACK, Seq for PING and DISC, else 0 |
 | 20–23 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
 | 24–27 | Recommended next gear, 0–15 (Gear L is integer 0) |
-| 28–31 | Protocol version, transmitted as 6 for v0.6.0 |
+| 28–31 | Protocol version 7, except ACK, NAK, and BREAK, which carry the next expected sequence number modulo 16 |
 
 Type nibbles:
 
@@ -507,10 +520,15 @@ CONNECT answers with CONACK using the session id from the caller. Host
 software already knows the local and remote callsigns from the TNC command
 port.
 
-ACK and NAK carry measured SNR and the recommended next gear. That is the
-1-RTT rate-control path. A transmitter steps down when the peer recommends a
-lower gear, and steps up only after consecutive successful frames, one gear
-at a time.
+ACK, NAK, and BREAK carry measured SNR, the recommended next gear, and the
+next expected sequence number modulo 16. That sequence is the 1-RTT
+acknowledgement path. A DISC with Seq 1 is an echo of the peer's DISC.
+In ACK, NAK, and BREAK, SACK bit `i` means the frame `i` places after the next
+expected one is held. Bit 0 is always 0 in a reply to data and 1 in the answer
+to a PING, so a PING answer never acknowledges data. The CONACK arg is always
+at least 1.
+A transmitter steps down when the peer recommends a lower gear, and steps
+up only after consecutive successful frames, one gear at a time.
 
 ## 8. ARQ behaviour
 
@@ -518,7 +536,11 @@ States: `DISC`, `CALLING`, `CONNECTED`, `DISCONNECTING`.
 
 A connected station that receives DISC echoes DISC and enters `DISC`. The
 station that started teardown leaves `DISCONNECTING` when that echo arrives,
-and retransmits DISC if the reply window expires.
+and retransmits DISC if the reply window expires. It sends at most 4 DISC
+frames and gives up after 30 s.
+
+A station accepts CONNECT only in `DISC`. A connected station that hears no
+valid frame for 90 s ends the session.
 
 - A TX burst carries 1–8 data codewords back-to-back. Each codeword is a
   complete data frame with its own chirp, training symbols, sequence number,
@@ -530,6 +552,9 @@ and retransmits DISC if the reply window expires.
   sequence order. Clean codewords are acknowledged in the SACK bitmap;
   only missing or failed codewords are retransmitted, with HARQ combining
   per sequence number.
+- When the receiver recommends a gear with a smaller payload than the one it
+  just received, it drops every frame it holds and reports SACK 0, because
+  the sender may re-cut its unacknowledged bytes to fit.
 - CONNECT is retried by the caller until CONACK arrives or the retry limit
   expires.
 - The CONNECT caller becomes ISS on CONACK. The responder is IRS. Only ISS
@@ -565,7 +590,7 @@ Commands:
 | `DISCONNECT` | Orderly teardown |
 | `PING` | Send PING |
 | `ABORT` | Drop the session immediately |
-| `VERSION` | Report `VERSION 0.6.0` |
+| `VERSION` | Report `VERSION 0.7.0-dev` |
 | `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports integer 0–8; Gear L is `GEAR 0`. |
 | `COMP ON\|OFF` | Enable or disable per-frame compression |
 | `PTT ON\|OFF` | Key or unkey the configured PTT controller |
@@ -590,8 +615,15 @@ GEAR <0..8>   (Gear L is reported as 0)
 COMP <0|1>
 ```
 
-Bytes written to the data port are queued for transmission once the session
-is `CONNECTED`. Bytes received from the peer are written to the data port.
+The command and data ports are separate sockets, so a host must wait before it
+writes. Bytes are accepted only after `CONNECT` returns `OK`, or after
+`CONNECTED` for an incoming call, and are sent once the session is
+`CONNECTED`. Bytes written at any other time are discarded. The data port
+reports no error for this; the only sign is a `BUFFER 0` line. Bytes received
+from the peer are written to the data port.
+
+`CONNECT` replies `ERR CONNECT session in progress` while another session is
+open or closing.
 
 A host may integrate the TNC by moving PCM itself, or start `ionlink` to open
 the default sound card. Live audio is the default; `--audio=false` selects

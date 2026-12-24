@@ -103,7 +103,7 @@ func (e *Engine) fillBurst() {
 
 func (e *Engine) encodeBurst() []float64 {
 	if e.gear != e.txGear && e.outstanding() > 0 {
-		e.resegmentBurst(e.gear)
+		e.keepBurst(e.gear)
 	}
 	var pcm []float64
 	n := 0
@@ -138,63 +138,40 @@ func (e *Engine) encodeBurst() []float64 {
 	return pcm
 }
 
-func (e *Engine) applySACK(cf phy.ControlFrame) {
-	base := cf.Seq
-	if cf.Type == proto.FrameACK || cf.Type == proto.FrameNAK || cf.Type == proto.FrameBREAK {
-		// v0.6.0 ACK/NAK/BREAK carry SACK in Arg; the ISS already knows the
-		// outstanding burst base sequence.
-		for _, cw := range e.burst {
-			if !cw.ack {
-				base = cw.seq
-				break
-			}
-		}
+func (e *Engine) applySACK(cf phy.ControlFrame) bool {
+	// The next expected frame is missing by definition. PING answers set
+	// bit 0 so they can never be taken for a data reply.
+	if len(e.burst) == 0 || cf.SACK&1 != 0 {
+		return false
 	}
-	sack := cf.SACK
-	if sack == 0 && cf.Type == proto.FrameACK {
-		sack = 0x01
+	// The reply names the receiver's next expected sequence, mod 16. The
+	// window is at most 8 frames, so that is unambiguous.
+	first := e.burst[0].seq
+	ahead := (cf.Seq - first) & 15
+	if int(ahead) > int(e.seq-first)+1 {
+		return false
 	}
+	base := first + ahead
+	kept := e.burst[:0]
 	changed := false
-	for i := range e.burst {
-		cw := &e.burst[i]
-		if cw.ack {
-			continue
-		}
-		delta := int(cw.seq - base)
-		if delta < 0 {
-			delta += 256
-		}
-		if delta < 8 && sack&(1<<uint(delta)) != 0 {
-			cw.ack = true
+	for _, cw := range e.burst {
+		if seqDelta(cw.seq, first) < int(ahead) {
 			changed = true
 			continue
 		}
-		// A NAK/ACK base past this sequence means the peer already delivered it.
-		back := int(base - cw.seq)
-		if back < 0 {
-			back += 256
-		}
-		if back > 0 && back < 128 {
-			cw.ack = true
-			changed = true
-		}
+		d := seqDelta(cw.seq, base)
+		got := d < 8 && cf.SACK&(1<<uint(d)) != 0
+		changed = changed || (got && !cw.ack)
+		// Held frames stay here until they are delivered in order.
+		cw.ack = got
+		kept = append(kept, cw)
 	}
-	if !changed && cf.Type == proto.FrameACK && len(e.burst) == 1 && e.burst[0].seq == cf.Seq {
-		e.burst[0].ack = true
-		changed = true
-	}
+	e.burst = kept
 	if changed {
 		e.retries = 0
 	}
-	// Drop fully acknowledged prefix so the next burst starts clean.
-	kept := e.burst[:0]
-	for _, cw := range e.burst {
-		if !cw.ack {
-			kept = append(kept, cw)
-		}
-	}
-	e.burst = kept
 	e.syncPending()
+	return true
 }
 
 func (e *Engine) noteBurstResult(ok bool) {
@@ -239,26 +216,14 @@ func alreadyDelivered(rxSeq, seq byte) bool {
 	return back > 0 && back < 128
 }
 
-func (e *Engine) sackBitmap(base byte) (byte, bool) {
+func (e *Engine) sackBitmap(base byte) byte {
 	var sack byte
-	all := true
-	n := e.rxBurstN
-	if n < 1 {
-		n = 1
-	}
-	for i := 0; i < n && i < 8; i++ {
-		seq := base + byte(i)
-		if alreadyDelivered(e.rxSeq, seq) {
+	for i := 0; i < 8; i++ {
+		if _, ok := e.rxHold[base+byte(i)]; ok {
 			sack |= 1 << uint(i)
-			continue
 		}
-		if _, ok := e.rxHold[seq]; ok {
-			sack |= 1 << uint(i)
-			continue
-		}
-		all = false
 	}
-	return sack, all
+	return sack
 }
 
 func (e *Engine) closeRXBurst() {
@@ -266,11 +231,10 @@ func (e *Engine) closeRXBurst() {
 		e.rxOpen = false
 		return
 	}
-	base := e.rxBase
-	if base == 0 {
-		base = e.rxSeq + 1
-	}
-	sack, all := e.sackBitmap(base)
+	base := e.rxSeq + 1
+	sack := e.sackBitmap(base)
+	all := e.rxGood >= e.rxBurstN && sack == 0
+	e.rxGood = 0
 	typ := proto.FrameACK
 	rec := e.recommendGear()
 	if !all {
@@ -296,6 +260,14 @@ func (e *Engine) closeRXBurst() {
 			e.rxExpectGear = -1
 		}
 	}
+	if !all && proto.MaxPayload(rec) < proto.MaxPayload(e.incomingG) {
+		// The sender may re-cut its frames for this gear, so nothing cut the
+		// old way may be kept or reported.
+		e.rxHold = map[byte][]byte{}
+		e.rxHARQ = map[byte]*fec.HARQBuffer{}
+		e.rxFail = map[byte]int{}
+		sack = 0
+	}
 	n := e.rxBurstN
 	if n < 1 {
 		n = 1
@@ -306,13 +278,12 @@ func (e *Engine) closeRXBurst() {
 		replyType = proto.FrameBREAK
 	}
 	e.queueReply(phy.ControlFrame{
-		Type: replyType, Session: e.session, Seq: base, SACK: sack,
+		Type: replyType, Session: e.session, Seq: base, SACK: sack, Extra: base & 15,
 		SNR: int(e.snr), Gear: byte(rec), BurstLen: byte(n),
 	})
 	e.rxOpen = false
 	e.rxBurstG = 0
 	e.rxIdle = 0
-	e.rxBase = 0
 }
 
 func (e *Engine) acceptData(dec phy.DecodeResult) {
@@ -323,11 +294,11 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 		n = 1
 	}
 	e.rxOpen = true
-	if e.rxBase == 0 {
-		e.rxBase = e.rxSeq + 1
-	}
+	e.gotData = true
+	e.lastHeard = e.now()
 	e.rxBurstN = n
 	e.rxBurstG++
+	e.rxGood++
 	if g := int(dec.Header.Gear); g >= 0 && g <= proto.MaxGear {
 		e.incomingG = g
 	} else if dec.Gear >= 0 {
@@ -350,9 +321,6 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 func (e *Engine) noteRXBurst(dec phy.DecodeResult) {
 	e.rxIdle = 0
 	e.rxOpen = true
-	if e.rxBase == 0 {
-		e.rxBase = e.rxSeq + 1
-	}
 	if dec.OK {
 		n := int(dec.Header.BurstLen)
 		if n < 1 {
@@ -441,7 +409,13 @@ func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
 			// The recommended gear cannot carry the in-flight payloads.
 			// Rebuild the unacked user bytes at that gear so both stations
 			// can step down together instead of stranding the receiver.
-			e.resegmentBurst(next)
+			// A reply from before the latest burst may not know that the
+			// receiver has since accepted these frames.
+			if cf.SACK == 0 && !e.staleCtrl {
+				e.resegmentBurst(next)
+			} else {
+				e.keepBurst(next)
+			}
 		}
 	} else if proto.Rate34(e.txGear) {
 		for i := range e.burst {
@@ -459,8 +433,22 @@ func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
 	e.awaitAck = false
 	e.emit("GEAR " + itoa(e.gear))
 	if e.retries > e.cfg.MaxRetry {
-		e.state = StateDisc
+		e.endSession()
 		e.emit("DISCONNECTED")
+	}
+}
+
+// keepBurst changes gear without re-cutting frames that have been on the air.
+func (e *Engine) keepBurst(next int) {
+	for _, cw := range e.burst {
+		for !cw.ack && next < proto.MaxGear && len(cw.air) > proto.MaxPayload(next) {
+			next++
+		}
+	}
+	e.gear = next
+	e.txGear = next
+	for i := range e.burst {
+		e.burst[i].rv = 0
 	}
 }
 
@@ -494,9 +482,10 @@ func (e *Engine) resetRXSession() {
 	e.rxFail = map[byte]int{}
 	e.rxHold = map[byte][]byte{}
 	e.rxBurstN = 0
+	e.rxGood = 0
+	e.gotData = false
 	e.rxBurstG = 0
 	e.rxOpen = false
-	e.rxBase = 0
 	e.harqFails = 0
 	e.rxExpectGear = -1
 	e.rxRedetected = false

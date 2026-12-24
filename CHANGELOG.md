@@ -3,6 +3,103 @@
 All notable IonLink releases are recorded here. Wire-format details live in
 [SPEC.md](SPEC.md).
 
+## v0.7.0 — unreleased
+
+RX false-chirp-lock fix, plus the ARQ changes below. Protocol version is 7.
+v0.7.0 stations cannot talk to v0.6.0 stations.
+
+- Chirp CFAR normalises each 80 ms window against `max(globalMedian, localEnergy)`,
+  with matched-chirp energy subtracted and local noise scaled by `1.60` so
+  stationary bandpassed AWGN stays at the original CFAR floor. Clock ticks,
+  taps, and QRN bursts in a quiet room no longer inflate S2/S4. Stationary
+  AWGN and WeakGoodHF keep the same lock floor down to −60 dBFS.
+- A later single-chirp lock is treated as copy #2 of a control preamble only
+  when the earlier copy still looks like a chirp: `prev.s2 ≥ 15`, the pair
+  sum meets `S4`, and `(ratio ≥ 0.15 && rho ≥ 0.05) || rho ≥ 0.20`. `ratio`
+  is the earlier/later S2 ratio. `rho` is the weaker half's local-energy
+  correlation on a 0–2 scale. A faint first copy or a room-echo frame with
+  no lead-in still rewinds to copy #1. OFDM sidelobes on a data burst do not.
+- After the double-chirp window, idle/calling/ACK-wait still accept a strong
+  surviving single-copy control chirp (`Peak ≥ 120`) when the 160 ms window
+  after the chirp holds at least 10% of the chirp's 300–2800 Hz energy.
+  A lone chirp followed by silence is rejected. Rumble well below the
+  passband (tested at 60 and 100 Hz) is also rejected; strong rumble near
+  the band edge can still lock, for example 280+410 Hz at the test level
+  and 150+280 Hz at twice that level.
+- A control frame whose start is clipped by up to 160 ms still decodes:
+  a single-chirp lock is retried as copy #2, with missing copy-#1 audio
+  filled by silence.
+- OFDM data frames estimate leftover frequency error from the two identical
+  training symbols instead of the short guard interval. Echoes and noise
+  were throwing the old estimate off by 11–13 Hz rms on the 500 Hz gears.
+  In 160 simulated transfers started at gear 3 with a 40 s limit, 127
+  delivered, against 107 for v0.6.0 on the same seeds (quiet room 93
+  against 86 of 100, HF-like 34 against 21 of 60).
+- Capture audio is bandpassed to ~300–2800 Hz before the busy detector and
+  `sync.Detect`, stripping room rumble and the IC-7410 18–300 Hz USB-D skirt.
+- Dead-silence chirp search is gated at −80 dBFS (`0.0001` RMS) after the RX
+  bandpass, so DC offset or 60 Hz hum cannot bypass the floor. Real −58 dBFS
+  HF audio still detects.
+- In idle, calling, and ACK-wait, a weak or unaccompanied single-chirp
+  (`Double == false`) detect does not take `rxLock`, assert `BUSY ON`, emit
+  idle `SNR`, pause `callWait`, or starve outgoing CONNECT.
+
+Known limits:
+
+- If copy #1 survives but copy #2 and the body fade, the single chirp can
+  be rejected. With copy #2 and the body 10 dB down it connected 3/3; at
+  15 dB down it connected 0/3.
+- A lone chirp followed by in-band noise or another station's data can still
+  take the lock for about 0.9 s.
+- In a noisy room with acoustic coupling, the busy detector can stay on most
+  of the time and delay outgoing connects. In one 12.1 s room recording it
+  was busy for about 10.4 s. v0.6.0 was slightly worse on the same clip, so
+  this is not a regression. A redesign is still needed.
+- On HF multipath, a data burst can still occasionally be reported as
+  `Double=true`. In a test of 1,440 bursts, 9 were: 4 through the first-copy
+  check and 5 with `Copy=0` through another path.
+- Transfers started at gear 3 still failed in all 8 bad-HF and noisy-room
+  simulator runs we tried. v0.5.0 and v0.6.0 fail the same 8, so this
+  isn't new.
+- The receiver can send its NAK while the sender is still transmitting,
+  when the first codeword of a longer burst fails. v0.6.0 does this too.
+- After a reply timeout the sender repeats the burst at the same gear and
+  does not step down.
+- One failed control-frame search can hold up a 30 ms audio chunk for about
+  8–9 s. That was measured on a busy 8-core Linux machine and hasn't been
+  timed elsewhere. v0.6.0 does this too.
+- A sample slip that lands exactly between the two training symbols is
+  handled worse than before at most gears. Slips inside the first training
+  symbol are handled better.
+- `trainCFO` can't correct a leftover offset of 18.75 Hz or more after
+  chirp correction. In 3,980 simulated chirps the largest leftover error
+  was about 15 Hz, on the worst fading channel tested.
+
+ARQ and host changes in this unreleased version:
+
+- Bytes could go missing from the middle of a long message with no error,
+  after a drop to a slower gear. v0.4.1, v0.5.0, and v0.6.0 contain the
+  same code.
+- ACK, NAK, and BREAK now carry the next expected sequence number, modulo 16.
+- Hang-up retries in both roles, and ends within 30 s.
+- A connected session with a silent peer ends after 90 s.
+- CONNECT is accepted only when idle.
+- Data-port bytes are accepted only after CONNECT has been sent or a call
+  has been received.
+- PTT events now cover control frames.
+
+Known limits of the ARQ changes:
+
+- Two stations that call each other within about 0.3 s never connect.
+- A lost OVER leaves the sender waiting.
+- Idle listening uses more CPU than v0.6.0.
+- IonLink does not send a station ID, so the operator must identify.
+- Long messages can still stall on a weaker signal. In simulated calls
+  over a recorded 30 m band noise loop, 1 KB messages arrived whole in
+  9 of 10 runs at 20 dB SNR and 4 of 10 at 10 dB (the test gives up
+  after 20 s without progress), never with wrong bytes. Short 76-byte
+  messages arrived in 89 of 90 runs at 5 to 20 dB.
+
 ## v0.6.0 — 2026-12-20
 
 Wire-breaking weak-signal HF control and PHY.

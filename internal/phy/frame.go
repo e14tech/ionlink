@@ -237,7 +237,9 @@ func DecodeMother(gear int, mother []float64) DecodeResult {
 }
 
 // ControlFrame is a decoded v0.6.0 control payload.
-// ACK/NAK/BREAK carry a selective bitmap: bit i set means burst slot i decoded.
+// In ACK/NAK/BREAK, Seq is the next expected sequence number modulo 16 and
+// SACK bit i means the frame i places after it is held. Bit 0 is always 0 in
+// a reply to data and 1 in a PING answer.
 type ControlFrame struct {
 	Type     byte
 	Session  byte
@@ -290,10 +292,14 @@ func packControlBits(c ControlFrame) []byte {
 	switch c.Type {
 	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK, proto.FrameCONACK:
 		arg = c.SACK
-		if arg == 0 && (c.Type == proto.FrameACK || c.Type == proto.FrameCONACK) {
+		if c.Type != proto.FrameCONACK {
+			c.Extra = c.Seq & 15
+		}
+		if arg == 0 && c.Type == proto.FrameCONACK {
 			arg = 0x01
 		}
-	case proto.FramePING:
+	case proto.FramePING, proto.FrameDISC:
+		// DISC uses Seq 1 to mark an echo.
 		arg = c.Seq
 	}
 	put(0, 4, uint(proto.TypeNibble(c.Type)))
@@ -325,10 +331,16 @@ func unpackControlBits(bits []byte) ControlFrame {
 	switch typ {
 	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK, proto.FrameCONACK:
 		cf.SACK = arg
-		if cf.SACK == 0 && (typ == proto.FrameACK || typ == proto.FrameCONACK) {
+		if typ != proto.FrameCONACK {
+			// Replies carry the next expected sequence where other control
+			// frames carry the protocol version.
+			cf.Seq = cf.Extra
+			cf.Extra = proto.ProtoVersion
+		}
+		if cf.SACK == 0 && typ == proto.FrameCONACK {
 			cf.SACK = 0x01
 		}
-	case proto.FramePING:
+	case proto.FramePING, proto.FrameDISC:
 		cf.Seq = arg
 	}
 	return cf
@@ -457,7 +469,7 @@ func DemodControlLLRBW(samples []float64, bw int) ([]float64, bool) {
 }
 
 // DecodeControlFromLLR Viterbi-decodes 216 deinterleaved LLRs and checks CRC-16
-// plus protocol version 6.
+// plus protocol version 7.
 func DecodeControlFromLLR(llr []float64) (ControlFrame, bool) {
 	if len(llr) > proto.CtrlCodedBits {
 		llr = llr[:proto.CtrlCodedBits]

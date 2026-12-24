@@ -3,12 +3,16 @@
 > [!WARNING]
 > **Known data-loss bug in v0.6.0.** A long message can arrive with bytes missing from the middle, with no error reported. It can happen when the link drops to a slower gear partway through a transfer. v0.4.1 and v0.5.0 contain the same code. Don't rely on these versions for anything important. A fix is planned for v0.7.0.
 
-IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.6.0 is a wire-breaking
-release: control frames use a 320 ms double chirp and coherent pilot-aided
-OFDM-BPSK with a compact 48-bit control block, aimed at weak-signal HF
-paths. ISS/IRS `OVER`/`BREAK` turn-taking is unchanged. Gear 8 remains
-64-QAM R=3/4 with multi-codeword ARQ bursts. Gear L is the human-facing
-name of integer gear 0.
+IonLink is an HF adaptive OFDM / FSK ARQ modem. v0.7.0 is unreleased and
+changes the wire format to protocol version 7, so v0.7.0 stations cannot
+talk to v0.6.0 stations. It also tightens receive chirp lock: local-energy
+CFAR, a ~300–2800 Hz RX bandpass, a −80 dBFS silence floor, and a
+double-chirp guard on idle/calling control search. Control frames use a
+320 ms double chirp and coherent pilot-aided OFDM-BPSK with a compact
+48-bit control block, aimed at weak-signal HF paths. ISS/IRS
+`OVER`/`BREAK` turn-taking is unchanged. Gear 8 remains 64-QAM R=3/4 with
+multi-codeword ARQ bursts. Gear L is the human-facing name of integer
+gear 0.
 
 The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 [CHANGELOG.md](CHANGELOG.md).
@@ -23,7 +27,7 @@ The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 - Adaptive gears L, 1–8 with 1-RTT SNR/gear feedback
 - Multi-codeword ARQ bursts with selective ACK/NAK and QRN fallback
 - QC-LDPC, CRC-32C, block interleaving, Chase combining, and IR-HARQ
-- 160 ms up/down chirp preamble with CFAR detection and CFO recovery
+- 160 ms up/down chirp preamble with local-energy CFAR, ~300–2800 Hz RX bandpass, and CFO recovery
 - Optional per-frame zstd compression with a pinned public dictionary
 - Live sound-card audio via `malgo` (CGO) with a pure-Go stub
 - PTT/CAT: XML-RPC (flrig), serial RTS/DTR, or VOX/none
@@ -32,8 +36,8 @@ The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 ## Quickstart
 
 ```bash
-go test ./...
-CGO_ENABLED=0 go test ./...
+go test -timeout 90m ./...
+CGO_ENABLED=0 go test -timeout 90m ./...
 go run ./cmd/ionlink --version
 go run ./cmd/ionlink --licenses
 go run ./cmd/ionlink --sim

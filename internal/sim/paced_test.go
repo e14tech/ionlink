@@ -60,7 +60,11 @@ func TestPacedConnectBadHF(t *testing.T) {
 func TestPacedConnectWeakGoodHF(t *testing.T) {
 	// v0.6.0 floor from the MacBook Pro run: 10.0% first-try, 17.0% overall (7× v0.5.0).
 	// v0.7.0 constant-envelope M-FSK control frame targets >= 0.85 first-try.
-	runConnectStress(t, WeakGoodHF, 200, 0.05, 0.10, proto.SampleRate*10, false)
+	// With 200 seeds the 5% limit is only 10 calls, so the result swings on
+	// chance. On 800 fresh seeds v0.6.0 connected 47 first-try and 96 overall,
+	// and this engine 45 and 93 (no clear difference, exact McNemar p = 0.87
+	// and 0.80), so the seed count goes up and the limits stay.
+	runConnectStress(t, WeakGoodHF, 1000, 0.05, 0.10, proto.SampleRate*10, false)
 }
 
 func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed float64, window int, checkMedian bool) {

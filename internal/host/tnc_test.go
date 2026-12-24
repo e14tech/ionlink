@@ -39,7 +39,7 @@ func TestTNCCommandAndDataPorts(t *testing.T) {
 		}
 		return strings.TrimSpace(resp)
 	}
-	if got := send("VERSION"); !strings.Contains(got, "0.6.0") {
+	if got := send("VERSION"); !strings.Contains(got, "0.7.0-dev") {
 		t.Fatalf("VERSION %q", got)
 	}
 	if got := send("COMP OFF"); got != "OK" {
@@ -59,6 +59,13 @@ func TestTNCCommandAndDataPorts(t *testing.T) {
 	}
 	if got := send("GEAR"); got != "GEAR 3" {
 		t.Fatalf("GEAR %q", got)
+	}
+
+	if got := send("CONNECT KE0CPH KE0BBB"); got != "OK" {
+		t.Fatalf("CONNECT %q", got)
+	}
+	if got := send("CONNECT KE0CPH KE0CCC"); !strings.HasPrefix(got, "ERR CONNECT") {
+		t.Fatalf("second CONNECT %q", got)
 	}
 
 	data, err := net.Dial("tcp", srv.DataAddr().String())

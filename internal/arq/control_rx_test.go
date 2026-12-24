@@ -24,7 +24,7 @@ func TestEngineAcceptsImpairedNAKAfterPrefix(t *testing.T) {
 	}
 	a.PushRX(prefix)
 
-	nak := phy.EncodeControl(phy.ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, SACK: 1, SNR: 10, Gear: 1, BurstLen: 1})
+	nak := phy.EncodeControl(phy.ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, SNR: 10, Gear: 1, BurstLen: 1})
 	rx := channel.Apply(nak, channel.Config{SNRDb: 16, Seed: 4, QSB: true, Doppler: 0.4})
 	a.PushRX(rx)
 	if a.awaitAck {
