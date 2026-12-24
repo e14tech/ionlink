@@ -94,6 +94,11 @@ Known limits of the ARQ changes:
 - A lost OVER leaves the sender waiting.
 - Idle listening uses more CPU than v0.6.0.
 - IonLink does not send a station ID, so the operator must identify.
+- Long messages can still stall on a weaker signal. In simulated calls
+  over a recorded 30 m band noise loop, 1 KB messages arrived whole in
+  9 of 10 runs at 20 dB SNR and 4 of 10 at 10 dB (the test gives up
+  after 20 s without progress), never with wrong bytes. Short 76-byte
+  messages arrived in 89 of 90 runs at 5 to 20 dB.
 
 ## v0.6.0 — 2026-12-20
 
