@@ -34,7 +34,7 @@ func TestReceiverStepDownDoesNotMutateOwnGear(t *testing.T) {
 	e.setTurn(turnListener)
 	e.gear, e.txGear, e.incomingG, e.snr = 8, 8, 3, 20
 	for i := 0; i < 4; i++ {
-		e.rxOpen, e.rxBurstKnown, e.rxBurstDecoded, e.rxLastLeft = true, true, true, 0
+		e.rxOpen, e.rxBurstKnown, e.rxBurstDecoded, e.rxLastLeft = true, true, true, 1
 		e.closeRXBurst()
 		if e.gear != 8 {
 			t.Fatalf("NAK %d changed receiver sending gear to %d", i+1, e.gear)
@@ -88,7 +88,6 @@ func TestLostOVERRepeatsUntilHeard(t *testing.T) {
 	if l.e[0].turn != turnHolder {
 		t.Fatalf("after connect station 0 turn %v, want holder", l.e[0].turn)
 	}
-	runChecked(t, l, 1.2)
 	dropped := 0
 	l.drop = func(k, n int) bool {
 		if k == 0 && dropped < 1 && len(l.pcm[0]) > 0 {
@@ -236,7 +235,8 @@ func TestOVERGearBeatsOldPoll(t *testing.T) {
 		t.Fatal("OVER did not decode")
 	}
 	e.handleControl(cf)
-	if e.txGear != 4 && e.gear != 4 {
-		t.Fatalf("gear %d txGear %d, want 4 from OVER", e.gear, e.txGear)
+	pcm := e.PullTX()
+	if e.txGear != 4 || e.gear != 4 || gearFromAudio(pcm) != 4 {
+		t.Fatalf("gear %d txGear %d audio %d, want 4 from OVER", e.gear, e.txGear, gearFromAudio(pcm))
 	}
 }

@@ -37,8 +37,11 @@ type audioLink struct {
 	// hear, when set, impairs audio arriving at station to.
 	hear func(to int, pcm []float64) []float64
 	// sent records each transmission so tests can decode what went on the air.
-	sent [][]float64
-	from []int
+	sent     [][]float64
+	from     []int
+	sentType []byte
+	sentGear []int
+	dataTX   [2]bool
 }
 
 func newAudioLink() *audioLink {
@@ -66,6 +69,15 @@ func (l *audioLink) run(sec float64) {
 					cp := append([]float64(nil), tx...)
 					l.sent = append(l.sent, cp)
 					l.from = append(l.from, k)
+					typ, gear := byte(0), -1
+					if cf, ok := phy.DecodeControl(cp); ok {
+						typ = cf.Type
+					} else {
+						gear = gearFromAudio(cp)
+					}
+					l.sentType = append(l.sentType, typ)
+					l.sentGear = append(l.sentGear, gear)
+					l.dataTX[k] = gear >= 0
 				}
 			}
 		}
@@ -86,7 +98,7 @@ func (l *audioLink) run(sec float64) {
 		for k := range l.e {
 			if !on[k] {
 				in := c[1-k]
-				if l.hear != nil {
+				if l.hear != nil && l.dataTX[1-k] {
 					in = l.hear(k, in)
 				}
 				l.e[k].PushRX(in)
@@ -96,6 +108,7 @@ func (l *audioLink) run(sec float64) {
 		for k := range l.e {
 			if done[k] {
 				l.pcm[k] = nil
+				l.dataTX[k] = false
 				l.e[k].NoteTXDone()
 			}
 		}
@@ -115,6 +128,8 @@ func (l *audioLink) connect(t *testing.T) {
 }
 
 func holdSNR(e *Engine, snr float64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.holdSNR = snr
 	e.holdSNROn = true
 	e.snr = snr

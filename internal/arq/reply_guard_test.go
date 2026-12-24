@@ -13,6 +13,7 @@ import (
 func TestSilentSessionEnds(t *testing.T) {
 	now := time.Unix(1000, 0)
 	b := liveEngine(&now, "KE0BBB", 0, nil)
+	b.PushRX(make([]float64, 360))
 	b.handleControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 5, Gear: 3, Extra: proto.ProtoVersion})
 	start := now
 	for b.State() == StateConnected && now.Sub(start) < 2*silentSession {
@@ -23,7 +24,7 @@ func TestSilentSessionEnds(t *testing.T) {
 		b.PushRX(make([]float64, 360))
 		now = now.Add(30 * time.Millisecond)
 	}
-	if d := now.Sub(start); b.State() != StateDisc || d < 80*time.Second || d > 92*time.Second {
+	if d := now.Sub(start); b.State() != StateDisc || d < 140*time.Second || d > 160*time.Second {
 		t.Fatalf("state %s after %s", b.State(), d)
 	}
 }
@@ -41,7 +42,9 @@ func TestResendDropsOldAudio(t *testing.T) {
 	// Complete but not yet searched when the reply timer runs out.
 	a.rxPCM = append([]float64(nil), nak...)
 	a.rxScanLen = len(a.rxPCM)
-	now = now.Add(10 * time.Second)
+	a.rxSamples += 12 * proto.SampleRate
+	_ = a.PullTX()
+	a.rxSamples += proto.SampleRate
 	n := 0
 	for i := 0; i < 200 && n == 0; i++ {
 		n = len(a.PullTX())
@@ -121,7 +124,8 @@ func TestCombinedNAKDoesNotRecut(t *testing.T) {
 			t.Fatalf("seed %d: combined copies did not decode", s)
 		}
 		a.handleControl(cf)
-		if a.awaitAck {
+		acted := (a.awaitStatus && a.statusLimit == 1) || !a.awaitAck || a.gear != 3
+		if !acted {
 			t.Fatalf("seed %d: NAK ignored", s)
 		}
 		if len(a.burst[0].air) != size {
