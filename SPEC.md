@@ -625,6 +625,13 @@ has sent OVER for turn N never takes the turn back by itself.
 - When a session ends the host is told delivered, unknown, and unsent
   byte counts from the uncompressed host stream, before `BUFFER 0` and
   `DISCONNECTED`.
+- A host that wants queued data delivered waits for `BUFFER 0` before
+  `DISCONNECT`.
+- Data resends use puncture version 0 for now. The receiver combines
+  only version 0, and only for the same sequence number, gear, and frame
+  size.
+- The idle limit defaults to 10 minutes. In the Go config, 0 or an empty
+  value means that default, and a negative value means never.
 
 Transmit lead-in, audio drain, and receive AGC blanking are local timer
 settings. They pad or ignore PCM around a burst and do not change the on-air

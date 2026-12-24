@@ -11,6 +11,7 @@ double-chirp guard on idle/calling control search. Control frames use a
 320 ms double chirp and coherent pilot-aided OFDM-BPSK with a compact
 48-bit control block, aimed at weak-signal HF paths. Turn-taking uses
 HOLDER, HANDING_OVER, and LISTENER, with OVER, ACK_OVER, STATUS, and BREAK.
+An idle link ends after 10 minutes unless the idle limit is set negative.
 Gear 8 remains 64-QAM R=3/4 with multi-codeword ARQ bursts. Gear L is the
 human-facing name of integer gear 0.
 

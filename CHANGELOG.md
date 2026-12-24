@@ -97,11 +97,12 @@ ARQ and host changes in this unreleased version:
   delivered, unknown, and unsent byte counts.
 - Measured SNR and reported SNR are kept apart. The receiver no longer
   steps its own sending gear on a NAK.
+- A lost OVER is repeated after the 7 s wait.
+- Data resends use one puncture version for now.
 
 Known limits of the ARQ changes:
 
 - Two stations that call each other within about 0.3 s never connect.
-- A lost OVER is repeated after the 7 s wait.
 - Idle listening uses more CPU than v0.6.0.
 - IonLink does not send a station ID, so the operator must identify.
 - Long messages can still stall on a weaker signal. In simulated calls

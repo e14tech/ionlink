@@ -55,7 +55,6 @@ func lateTransfer(seed int64, c lateCfg) string {
 		caller.handleControl(cf)
 		tx.role, rx.role = roleISS, roleIRS
 		tx.gear, tx.txGear, rx.gear = 3, 3, 3
-		tx.burstCap = 0
 		payload := make([]byte, c.n)
 		rng.Read(payload)
 		tx.txData = append([]byte(nil), payload...)

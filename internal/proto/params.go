@@ -168,8 +168,8 @@ const (
 	SilentSessionSec = 150
 	// TeardownLimitSec bounds an orderly hang-up.
 	TeardownLimitSec = 60
-	// IdleLimitSec is the default holder idle hang-up. 0 in Config means never
-	// only when IdleLimitSet is true; New fills the default otherwise.
+	// IdleLimitSec is the default holder idle hang-up. In Config, 0 means this
+	// default and a negative value means never.
 	IdleLimitSec = 600
 	// IdleListenExtraSec is how much later the listener hangs up if the holder is gone.
 	IdleListenExtraSec = 60
@@ -307,10 +307,8 @@ func TypeNibble(t byte) byte {
 	case FrameBREAK:
 		return 8
 	case FrameACKOVER:
-		// Host code 0x19. Nibble 9 was unused on the control wire; DATA
-		// control nibble 9 is not sent. Nibble 10 stays free with 0x1A.
-		return 9
-	case FrameDATA:
+		// Host code 0x19. Nibble 9 was unused on the control wire.
+		// Nibble 10 stays free with 0x1A.
 		return 9
 	case FrameSTATUS:
 		return 11

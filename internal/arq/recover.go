@@ -6,7 +6,7 @@ import (
 )
 
 func (e *Engine) progressSince(cf phy.ControlFrame, prevSeq byte, prevSACK byte) bool {
-	if cf.Seq != prevSeq {
+	if cf.Seq&15 != prevSeq&15 {
 		return true
 	}
 	return cf.SACK&^prevSACK != 0
@@ -16,16 +16,15 @@ func (e *Engine) handleAnswer(cf phy.ControlFrame) {
 	if e.state != StateConnected || cf.Session != e.session {
 		return
 	}
-	if e.turn != turnHolder && e.turn != turnHanding {
+	if e.turn != turnHolder && !(e.turn == turnNone && e.role == roleISS) {
 		return
 	}
 	if e.staleCtrl && e.awaitStatus {
 		return
 	}
 	if !e.awaitAck && !e.awaitStatus {
-		// Idle ACK with nothing outstanding is accepted when the next
-		// expected sequence matches.
-		if e.outstanding() == 0 && cf.Seq == e.seq+1 {
+		want := e.seq + 1
+		if e.outstanding() == 0 && (cf.Seq == want || cf.Seq == want&15) {
 			e.heardValid()
 			e.endWait()
 			if cf.Type == proto.FrameBREAK {
@@ -34,8 +33,6 @@ func (e *Engine) handleAnswer(cf phy.ControlFrame) {
 		}
 		return
 	}
-	e.heardValid()
-	e.endWait()
 	prevSeq := e.lastAnsSeq
 	prevSACK := e.lastSACK
 	if e.outstanding() == 0 && !e.awaitStatus {
@@ -46,6 +43,8 @@ func (e *Engine) handleAnswer(cf phy.ControlFrame) {
 	if !e.applySACKAllowEmpty(cf) {
 		return
 	}
+	e.heardValid()
+	e.endWait()
 	progress := e.progressSince(cf, prevSeq, prevSACK)
 	e.lastAnsSeq = cf.Seq
 	e.lastSACK = cf.SACK
@@ -66,17 +65,13 @@ func (e *Engine) handleAnswer(cf phy.ControlFrame) {
 	}
 
 	e.awaitAck = false
-	e.removeDelivered()
-	if e.outstanding() == 0 {
+	if e.unacked() == 0 {
 		e.tries = 0
 		e.gear0Tries = 0
-		e.burst = nil
-		e.syncPending()
 		if named < e.gear {
 			e.gear = named
 			e.txGear = named
 		} else if progress {
-			// Gear goes up only after new data is confirmed.
 			if named > e.gear {
 				e.gear = e.smoothUp(named)
 				e.txGear = e.gear
@@ -93,6 +88,7 @@ func (e *Engine) handleAnswer(cf phy.ControlFrame) {
 		return
 	}
 
+	wasZero := e.gear == 0
 	if named < e.gear {
 		e.followLowerGear(named, cf)
 	} else if progress {
@@ -109,13 +105,13 @@ func (e *Engine) handleAnswer(cf phy.ControlFrame) {
 			e.tries = 0
 		}
 	}
-	if e.gear == 0 && !progress {
+	if e.gear == 0 && wasZero && !progress {
 		e.gear0Tries++
 		if e.gear0Tries >= 8 {
 			e.dropSilentSession()
 			return
 		}
-	} else if progress {
+	} else if progress || e.gear != 0 {
 		e.gear0Tries = 0
 	}
 	e.syncPending()
@@ -125,19 +121,19 @@ func (e *Engine) handleAnswer(cf phy.ControlFrame) {
 func (e *Engine) handleStatusAnswer(cf phy.ControlFrame, named int, progress bool) {
 	idle := e.statusIdle
 	limit := e.statusLimit
+	gearBefore := e.gear
 	e.awaitStatus = false
 	e.awaitAck = false
 	e.statusIdle = false
-	e.removeDelivered()
 	if idle {
 		e.pollGear = named
 		e.tries = 0
-		if e.outstanding() == 0 && cf.Type == proto.FrameBREAK {
+		if e.unacked() == 0 && cf.Type == proto.FrameBREAK {
 			e.afterConfirmedBREAK()
 		}
 		return
 	}
-	if !progress && named >= e.gear {
+	if !progress && named >= gearBefore {
 		e.statusTries++
 		if e.statusTries >= 8 {
 			e.dropSilentSession()
@@ -148,10 +144,9 @@ func (e *Engine) handleStatusAnswer(cf phy.ControlFrame, named int, progress boo
 	}
 	use := named
 	if use > proto.MaxGear {
-		use = e.gear
+		use = gearBefore
 	}
-	// After STATUS the answer's gear is used as it is, with no extra stepDown.
-	if e.outstanding() == 0 {
+	if e.unacked() == 0 {
 		e.gear = use
 		e.txGear = use
 		if cf.Type == proto.FrameBREAK {
@@ -168,8 +163,7 @@ func (e *Engine) handleStatusAnswer(cf phy.ControlFrame, named int, progress boo
 		e.gear = use
 		e.txGear = use
 	}
-	if limit >= e.txGear && !progress {
-		// Limit was the current gear: two data tries already failed.
+	if limit == gearBefore && !progress && named >= gearBefore {
 		if use > 0 {
 			e.followLowerGear(use-1, cf)
 		}
@@ -197,8 +191,7 @@ func (e *Engine) followLowerGear(next int, cf phy.ControlFrame) {
 		e.tries = 0
 		return
 	}
-	fresh := !e.staleCtrl
-	if fresh && cf.SACK == 0 {
+	if !e.staleCtrl && cf.SACK == 0 {
 		e.resegmentBurst(next)
 		e.tries = 0
 		return
@@ -216,17 +209,14 @@ func (e *Engine) waitingFit(gear int) bool {
 	return true
 }
 
-func (e *Engine) removeDelivered() {
-	kept := e.burst[:0]
+func (e *Engine) unacked() int {
+	n := 0
 	for _, cw := range e.burst {
-		if cw.ack {
-			e.confirmedBytes += len(cw.user)
-			continue
+		if !cw.ack {
+			n++
 		}
-		kept = append(kept, cw)
 	}
-	e.burst = kept
-	e.syncPending()
+	return n
 }
 
 func (e *Engine) nextExpectedFromBurst() byte {
@@ -234,6 +224,9 @@ func (e *Engine) nextExpectedFromBurst() byte {
 		if !cw.ack {
 			return cw.seq
 		}
+	}
+	if len(e.burst) > 0 {
+		return e.burst[len(e.burst)-1].seq + 1
 	}
 	return e.seq + 1
 }
@@ -253,7 +246,7 @@ func (e *Engine) afterConfirmedBREAK() {
 	if e.turn != turnHolder {
 		return
 	}
-	if e.outstanding() > 0 || len(e.txData) > 0 {
+	if e.unacked() > 0 {
 		return
 	}
 	e.queueOVER()
@@ -278,6 +271,7 @@ func (e *Engine) handleNoAnswer() {
 	}
 	e.unansTries++
 	e.tries++
+	wasZero := e.gear == 0
 	if e.gear <= 2 {
 		if e.unansTries >= 2 && e.gear > 0 {
 			e.gear--
@@ -285,7 +279,7 @@ func (e *Engine) handleNoAnswer() {
 			e.unansTries = 0
 			e.tries = 0
 		}
-		if e.gear == 0 {
+		if e.gear == 0 && wasZero {
 			e.gear0Tries++
 			if e.gear0Tries >= 8 {
 				e.dropSilentSession()
@@ -307,10 +301,6 @@ func (e *Engine) clearOtherGearHARQ(gear int) {
 			delete(e.rxFail, seq)
 		}
 	}
-}
-
-func (e *Engine) replyGear() int {
-	return e.recommendGear()
 }
 
 func (e *Engine) noteTXBytes() {

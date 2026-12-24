@@ -20,9 +20,6 @@ type txCodeword struct {
 
 func (e *Engine) burstLimit() int {
 	n := proto.DefaultBurst(e.gear)
-	if e.burstCap > 0 && e.burstCap < n {
-		n = e.burstCap
-	}
 	if e.cfg.MaxBurst > 0 && e.cfg.MaxBurst < n {
 		n = e.cfg.MaxBurst
 	}
@@ -48,6 +45,10 @@ func (e *Engine) outstanding() int {
 	return n
 }
 
+func (e *Engine) burstOpen() bool {
+	return len(e.burst) > 0
+}
+
 func (e *Engine) syncPending() {
 	e.pending = nil
 	e.pendingAir = nil
@@ -65,7 +66,7 @@ func (e *Engine) syncPending() {
 
 func (e *Engine) fillBurst() {
 	limit := e.burstLimit()
-	for e.outstanding() < limit && len(e.txData) > 0 {
+	for len(e.burst) < limit && len(e.txData) > 0 {
 		max := proto.MaxPayload(e.gear)
 		var air []byte
 		var n int
@@ -112,6 +113,9 @@ func (e *Engine) encodeBurst() []float64 {
 	if e.cfg.MaxBurst > 0 && e.cfg.MaxBurst < limit {
 		limit = e.cfg.MaxBurst
 	}
+	if e.cfg.Bandwidth == 500 && limit > 2 {
+		limit = 2
+	}
 	n := 0
 	for _, cw := range e.burst {
 		if !cw.ack {
@@ -148,7 +152,7 @@ func (e *Engine) encodeBurst() []float64 {
 		}
 		h := phy.DataHeader{
 			Type: proto.FrameDATA, Session: e.session, Seq: cw.seq,
-			Comp: cw.comp, RV: byte(cw.rv), BurstLen: byte(n), BurstIdx: byte(idx),
+			Comp: cw.comp, RV: 0, BurstLen: byte(n), BurstIdx: byte(idx),
 		}
 		pcm = append(pcm, phy.EncodeDataFrame(gear, h, cw.air)...)
 		idx++
@@ -184,6 +188,8 @@ func (e *Engine) applySACK(cf phy.ControlFrame) bool {
 	changed := false
 	for _, cw := range e.burst {
 		if seqDelta(cw.seq, first) < int(ahead) {
+			// Only frames below the next expected one were delivered in order.
+			e.confirmedBytes += len(cw.user)
 			changed = true
 			continue
 		}
@@ -200,16 +206,6 @@ func (e *Engine) applySACK(cf phy.ControlFrame) bool {
 	}
 	e.syncPending()
 	return true
-}
-
-func (e *Engine) noteBurstResult(ok bool) {
-	if ok {
-		if e.burstCap < proto.MaxBurst {
-			e.burstCap++
-		}
-		return
-	}
-	e.burstCap = 1
 }
 
 func seqDelta(seq, base byte) int {
@@ -293,6 +289,16 @@ func (e *Engine) closeRXBurst() {
 	if e.turn == turnListener && len(e.txData) > 0 {
 		replyType = proto.FrameBREAK
 	}
+	if e.discWanted && e.turn == turnListener {
+		e.sendDISC()
+		e.rxOpen = false
+		e.rxBurstG = 0
+		e.rxBurstN = 0
+		e.rxBurstKnown = false
+		e.rxIdle = 0
+		e.clearAfterReply()
+		return
+	}
 	e.queueReply(phy.ControlFrame{
 		Type: replyType, Session: e.session, Seq: base, SACK: sack, Extra: base & 15,
 		SNR: int(e.snr), Gear: byte(rec), BurstLen: byte(n),
@@ -305,33 +311,59 @@ func (e *Engine) closeRXBurst() {
 	e.clearAfterReply()
 }
 
+func (e *Engine) canReceiveData() bool {
+	if e.state != StateConnected {
+		return false
+	}
+	if e.turn == turnHolder {
+		return false
+	}
+	if e.turn == turnListener || e.turn == turnHanding {
+		return true
+	}
+	return e.role == roleIRS
+}
+
+func (e *Engine) inRXWindow(seq byte) bool {
+	return seqDelta(seq, e.rxSeq+1) < proto.MaxBurst
+}
+
 func (e *Engine) acceptData(dec phy.DecodeResult) {
+	if !e.canReceiveData() {
+		return
+	}
 	seq := dec.Header.Seq
+	if e.turn == turnHanding && !e.confirmHandoffFromData(seq) {
+		return
+	}
 	e.rxIdle = 0
 	n := int(dec.Header.BurstLen)
 	if n < 1 {
+		n = 1
+	}
+	g := int(dec.Header.Gear)
+	if g < 0 || g > proto.MaxGear {
+		g = dec.Gear
+	}
+	if g <= 2 {
 		n = 1
 	}
 	e.rxOpen = true
 	e.gotData = true
 	e.decodedPeer = true
 	e.heardValid()
-	e.confirmHandoffFromData(seq)
+	e.noteHostRX()
 	if !e.rxBurstKnown {
 		e.rxBurstN = n
 		e.rxBurstKnown = true
-		e.rxBurstStart = e.samplesNow()
 	}
+	e.noteBurstTiming(seq, n, g)
 	e.rxBurstG++
 	e.rxGood++
-	if g := int(dec.Header.Gear); g >= 0 && g <= proto.MaxGear {
+	if g >= 0 && g <= proto.MaxGear {
 		e.incomingG = g
 		e.lastDecodedG = g
 		e.clearOtherGearHARQ(g)
-	} else if dec.Gear >= 0 {
-		e.incomingG = dec.Gear
-		e.lastDecodedG = dec.Gear
-		e.clearOtherGearHARQ(dec.Gear)
 	}
 	if h := e.rxHARQ[seq]; h != nil {
 		h.Reset()
@@ -339,7 +371,7 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	delete(e.rxFail, seq)
 	e.harqFails = 0
 	e.rxExpectGear = -1
-	if !alreadyDelivered(e.rxSeq, seq) {
+	if !alreadyDelivered(e.rxSeq, seq) && e.inRXWindow(seq) {
 		if _, held := e.rxHold[seq]; !held {
 			e.rxHold[seq] = append([]byte(nil), dec.Payload...)
 		}
@@ -347,7 +379,34 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	e.deliverInOrder()
 }
 
+func (e *Engine) noteBurstTiming(seq byte, burstN, gear int) {
+	frame := phy.FrameSamples(gear)
+	pos := 0
+	if alreadyDelivered(e.rxSeq, seq) || seqDelta(seq, e.rxSeq+1) >= proto.MaxBurst {
+		// A whole repeated burst sits below the window. Count from burst length.
+		pos = e.rxBurstG
+		if pos >= burstN {
+			pos = burstN - 1
+		}
+	} else {
+		pos = seqDelta(seq, e.rxSeq+1)
+		if pos >= burstN {
+			pos = burstN - 1
+		}
+	}
+	left := burstN - 1 - pos
+	if left < 0 {
+		left = 0
+	}
+	end := e.samplesNow() + int64(left*frame)
+	e.rxBurstEnd = end
+	e.rxReplyAt = end + msSamples(proto.ReplyDelayMs)
+}
+
 func (e *Engine) noteRXBurst(dec phy.DecodeResult) {
+	if !e.canReceiveData() {
+		return
+	}
 	e.rxIdle = 0
 	e.rxOpen = true
 	if dec.OK {
@@ -395,70 +454,13 @@ func (e *Engine) maybeCloseRXBurst(pushed int) {
 	if inGear <= 2 {
 		e.rxBurstN = 1
 	}
-	frame := phy.FrameSamples(inGear)
-	end := e.rxBurstStart + int64(e.rxBurstN*frame) + msSamples(proto.ReplyDelayMs)
 	_ = pushed
 	if e.rxBulk && !e.rxLock {
 		e.closeRXBurst()
 		return
 	}
-	if e.samplesNow() >= end && !e.rxLock {
+	if e.rxReplyAt > 0 && e.samplesNow() >= e.rxReplyAt && !e.rxLock {
 		e.closeRXBurst()
-	}
-}
-
-func (e *Engine) handleBurstNAK(cf phy.ControlFrame) {
-	e.retries++
-	e.ackRun = 0
-	e.rxExpectGear = -1
-	e.noteBurstResult(false)
-	if int(cf.Gear) < e.gear && cf.Gear <= proto.MaxGear {
-		next := int(cf.Gear)
-		if e.cfg.Bandwidth == 500 && next > 2 {
-			next = 2
-		}
-		fits := true
-		for _, cw := range e.burst {
-			if !cw.ack && len(cw.air) > proto.MaxPayload(next) {
-				fits = false
-			}
-		}
-		if fits {
-			e.gear = next
-			e.txGear = next
-			for i := range e.burst {
-				e.burst[i].rv = 0
-			}
-		} else {
-			// The recommended gear cannot carry the in-flight payloads.
-			// Rebuild the unacked user bytes at that gear so both stations
-			// can step down together instead of stranding the receiver.
-			// A reply from before the latest burst may not know that the
-			// receiver has since accepted these frames.
-			if cf.SACK == 0 && !e.staleCtrl {
-				e.resegmentBurst(next)
-			} else {
-				e.keepBurst(next)
-			}
-		}
-	} else if proto.Rate34(e.txGear) {
-		for i := range e.burst {
-			if e.burst[i].ack {
-				continue
-			}
-			e.burst[i].rv++
-			if e.burst[i].rv > proto.MaxRV {
-				e.burst[i].rv = proto.MaxRV
-			}
-		}
-	}
-	e.syncPending()
-	e.GearLog = append(e.GearLog, e.gear)
-	e.awaitAck = false
-	e.emit("GEAR " + itoa(e.gear))
-	if e.retries > e.cfg.MaxRetry {
-		e.endSession()
-		e.emit("DISCONNECTED")
 	}
 }
 
@@ -545,4 +547,20 @@ func (e *Engine) rxHARQFor(seq byte, gear int) *fec.HARQBuffer {
 	}
 	h.Gear = gear
 	return h
+}
+
+func (e *Engine) noteHostRX() {
+	e.idleHeardSamp = e.samplesNow()
+}
+
+func (e *Engine) finishDeliveredFromPeer(nextMod byte) {
+	for _, cw := range e.burst {
+		if (cw.seq & 15) == nextMod {
+			break
+		}
+		if !cw.ack {
+			// Frames the peer already took in order, named by DISC.
+			e.confirmedBytes += len(cw.user)
+		}
+	}
 }
