@@ -401,28 +401,17 @@ are both below the single-pass threshold.
 
 ### Incremental redundancy
 
-Rate 3/4 gears (5–7) use four redundancy versions of the mother codeword.
-Let `P = M/3`.
+Every send, first or repeat, is version 0. The receiver decodes version 0
+only. Repeats are added together as the same codeword.
 
-| RV | Transmitted bits |
-| --- | --- |
-| 0 | info `[0:K]` plus parity `[0:P]` |
-| 1 | parity `[P:M]` plus info `[0 : TxLen−(M−P)]` |
-| 2 | parity `[0:M]` plus info `[0 : TxLen−M]` |
-| 3 | info `[0:K]` plus parity `[P:2P]` |
+For rate 3/4, version 0 sends info `[0:K]` plus parity `[0:P]`, where
+`P = M/3`. Versions 1–3 are not sent and not decoded.
 
-RV0 and RV1 together cover every mother bit. The receiver maps each
-observation onto the mother LLR vector and adds overlapping positions
-(Chase combining of a repeated RV). Rate 1/2 gears already send the full
-mother word, so every RV is the same codeword and combining is Chase only.
-Gears 5–8 use IR-HARQ.
+The receiver maps each observation onto the mother LLR vector and adds
+overlapping positions. Rate 1/2 gears already send the full mother word,
+so combining is Chase only.
 
-The first transmission uses RV0. A same-gear NAK advances the RV. A gear
-change resets to RV0.
-
-The length-byte RV bits are transmitted as zero. The receiver recovers the
-redundancy version by trying RV0–RV3. That keeps every RV of a frame on
-one mother codeword so LLR combining is valid.
+The length-byte RV bits are transmitted as zero.
 
 ## 6. Data frame layout
 
@@ -439,7 +428,7 @@ The LDPC information block is:
 | Type | 1 byte. Bits 6–0 are the type (`0x01` = DATA). Bit 7 is COMP. |
 | Session | 1 byte |
 | Sequence | 1 byte |
-| Length/RV | 1 byte. Bits 5–0 are the on-air payload length (0–63). Bits 7–6 are reserved and transmitted as 0; the RV is recovered by puncture search. |
+| Length/RV | 1 byte. Bits 5–0 are the on-air payload length (0–63). Bits 7–6 are reserved and transmitted as 0. |
 | Gear/burst | 1 byte. Bits 3–0 are the gear (0–8). Gear L is encoded as integer 0. Bits 6–4 are the number of frames still to come after this one in the same burst (0–7). Bit 7 is reserved 0. |
 | Payload | `length` on-air bytes |
 | CRC-32C | 4 bytes |
@@ -476,7 +465,7 @@ The 32-bit payload is:
 | --- | --- |
 | 0–3 | Type nibble (see below) |
 | 4–11 | Session |
-| 12–19 | Arg: SACK for ACK/NAK/BREAK/CONACK; Seq for PING and DISC; turn number for OVER, ACK_OVER, and STATUS; else 0 |
+| 12–19 | Arg: SACK for ACK/NAK/BREAK/CONACK; Seq for DISC; turn number for OVER, ACK_OVER, and STATUS; else 0 |
 | 20–23 | SNR code, 2 dB steps, `snr = code*2 − 16` (−16…+14 dB) |
 | 24–27 | Gear field: recommended next gear, OVER first-burst gear, ACK_OVER receive gear, or STATUS answer limit |
 | 28–31 | Protocol version 8, except ACK, NAK, BREAK, and DISC, which carry the next expected sequence number modulo 16 |
@@ -530,8 +519,7 @@ acknowledgement path. A DISC with Seq 1 is an echo of the peer's DISC.
 DISC and its echo also carry the next expected sequence, so each side can
 finish its delivered count.
 In ACK, NAK, and BREAK, SACK bit `i` means the frame `i` places after the next
-expected one is held. Bit 0 is always 0 in a reply to data and 1 in the answer
-was used for a PING answer. Type `0x14` is reserved and a received PING is ignored. The CONACK arg is always
+expected one is held. Bit 0 is always 0 in a reply to data. Type `0x14` is reserved and a received PING is ignored. The CONACK arg is always
 at least 1.
 
 OVER gives the next turn. Its arg is the turn number being given. Its gear

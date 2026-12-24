@@ -92,7 +92,6 @@ func (e *Engine) fillBurst() {
 		}
 		e.burst = append(e.burst, cw)
 		e.txData = e.txData[n:]
-		e.burstUsers = append(e.burstUsers, n)
 		if comp {
 			e.emit("COMP 1")
 		} else {
@@ -150,6 +149,7 @@ func (e *Engine) encodeBurst() []float64 {
 		if len(cw.air) > proto.MaxPayload(gear) {
 			// Every frame of a burst uses the same gear. A payload that
 			// does not fit is a sender bug, not a reason to change gear.
+			e.emit("ERR burst payload does not fit gear " + itoa(gear))
 			return nil
 		}
 		h := phy.DataHeader{
@@ -169,8 +169,8 @@ func (e *Engine) encodeBurst() []float64 {
 }
 
 func (e *Engine) applySACK(cf phy.ControlFrame) bool {
-	// The next expected frame is missing by definition. PING answers set
-	// bit 0 so they can never be taken for a data reply.
+	// The next expected frame is missing by definition. Bit 0 stays 0 in a
+	// reply to data.
 	if cf.SACK&1 != 0 {
 		return false
 	}
@@ -265,11 +265,9 @@ func (e *Engine) closeRXBurst() {
 	rec := e.recommendGear()
 	if !all {
 		typ = proto.FrameNAK
-		e.nakRun++
 		e.rxExpectGear = -1
 		// NAK names only the SNR choice. The sender does the stepping.
 	} else {
-		e.nakRun = 0
 		if rec > e.gear {
 			next := e.gear + 1
 			if rec < next {
@@ -283,7 +281,7 @@ func (e *Engine) closeRXBurst() {
 			e.rxExpectGear = -1
 		}
 	}
-	n := e.rxBurstN
+	n := len(e.rxBurstList)
 	if n < 1 {
 		n = 1
 	}
@@ -511,11 +509,9 @@ func (e *Engine) resetRXSession() {
 	e.rxHARQ = map[byte]*fec.HARQBuffer{}
 	e.rxGuessed = map[byte]bool{}
 	e.rxHold = map[byte][]byte{}
-	e.rxBurstN = 0
 	e.rxBurstKnown = false
 	e.rxGood = 0
 	e.gotData = false
-	e.rxBurstG = 0
 	e.rxOpen = false
 	e.clearBurstRX()
 	e.rxExpectGear = -1
@@ -959,7 +955,6 @@ func (e *Engine) keepNAKSoftBits() {
 
 func (e *Engine) clearBurstRX() {
 	e.rxOpen = false
-	e.rxBurstN = 0
 	e.rxBurstKnown = false
 	e.rxBurstDecoded = false
 	e.rxBurstActive = false
@@ -970,7 +965,6 @@ func (e *Engine) clearBurstRX() {
 	e.rxReplyAt = 0
 	e.rxBurstEnd = 0
 	e.rxGood = 0
-	e.rxBurstG = 0
 	e.rxIdle = 0
 	e.rxBurstGear = -1
 	e.rxFirstLock = 0

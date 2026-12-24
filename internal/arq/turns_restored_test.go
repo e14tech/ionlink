@@ -48,7 +48,6 @@ func TestPrevBurstNDoesNotCauseEarlyReply(t *testing.T) {
 	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 	rx.state, rx.session = StateConnected, 7
 	rx.setTurn(turnListener)
-	rx.rxBurstN = 4
 	rx.rxBurstKnown = false
 	tx := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 	tx.state, tx.session = StateConnected, 7

@@ -100,7 +100,7 @@ func TestDecodeAnyGearHonors500HzCap(t *testing.T) {
 	e.gear = 2
 	payload := []byte("bw500")
 	frame := phy.EncodeDataFrame(2, phy.DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}, payload)
-	dec, _, ok := e.decodeAnyGear(frame)
+	dec, _, ok := e.decodeAnyGear(frame, 0)
 	if !ok || !dec.OK {
 		t.Fatal("gear 2 decode")
 	}
@@ -109,7 +109,7 @@ func TestDecodeAnyGearHonors500HzCap(t *testing.T) {
 	}
 	// A 2300 Hz frame must not pull a 500 Hz station above gear 2.
 	wide := phy.EncodeDataFrame(4, phy.DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 2}, payload)
-	_, _, _ = e.decodeAnyGear(wide)
+	_, _, _ = e.decodeAnyGear(wide, 0)
 	if e.gear > 2 {
 		t.Fatalf("500 Hz station climbed to gear %d", e.gear)
 	}

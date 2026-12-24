@@ -82,7 +82,6 @@ func (e *Engine) queueOVER() {
 	e.clearRXPCM()
 	e.setRXLock(false)
 	e.rxOpen = false
-	e.rxBurstN = 0
 	e.rxBurstKnown = false
 	e.queueControl(phy.ControlFrame{
 		Type: proto.FrameOVER, Session: e.session, Seq: e.overTurn,
@@ -135,10 +134,6 @@ func (e *Engine) armWait(k waitKind) {
 		return
 	}
 	e.waitNeed = msSamples(proto.LongWaitMs)
-}
-
-func (e *Engine) startWait(k waitKind) {
-	e.armWait(k)
 }
 
 func (e *Engine) advanceWait() {
@@ -224,7 +219,6 @@ func (e *Engine) clearAfterReply() {
 	e.rxPendLen = 0
 	e.rxTriedLen = 0
 	e.rxWaitLen = 0
-	e.rxBurstN = 0
 	e.rxBurstKnown = false
 }
 
@@ -236,6 +230,7 @@ func (e *Engine) becomeListener() {
 	e.overSent = false
 	e.awaitAck = false
 	e.awaitStatus = false
+	e.statusHost = false
 	e.endWait()
 }
 
@@ -516,7 +511,11 @@ func (e *Engine) maybeRepeatTurn() {
 }
 
 func (e *Engine) maybeListenerDISC() {
-	if !e.discWanted || e.turn != turnListener || e.rxLockHolding() {
+	if !e.discWanted || e.turn != turnListener {
+		return
+	}
+	if e.rxLockHolding() {
+		e.discQuietSamp = e.samplesNow()
 		return
 	}
 	if e.discQuietSamp == 0 {
@@ -552,6 +551,7 @@ func (e *Engine) sendDISC() {
 	e.awaitAck = false
 	e.awaitOver = false
 	e.awaitStatus = false
+	e.statusHost = false
 	e.connWaitSamp = e.samplesNow()
 	e.clearBurstRX()
 	e.queueControl(phy.ControlFrame{

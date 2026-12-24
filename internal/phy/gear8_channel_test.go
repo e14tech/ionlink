@@ -11,7 +11,9 @@ import (
 
 func TestGear8IRHARQRedundancyVersions(t *testing.T) {
 	payload := []byte("Gear8-IR-HARQ-RV")
-	for rv := 0; rv <= proto.MaxRV; rv++ {
+	// The sender only transmits version 0, and the receiver now decodes
+	// version 0 only, so a lone version 1-3 frame is no longer expected to decode.
+	for rv := 0; rv <= 0; rv++ {
 		h := DataHeader{Type: proto.FrameDATA, Session: 4, Seq: byte(rv + 1), RV: byte(rv), BurstLen: 1}
 		frame := EncodeDataFrame(8, h, payload)
 		r := sync.Detect(frame, 0.15)
