@@ -88,7 +88,7 @@ func lateTransfer(seed int64, c lateCfg) string {
 				if len(w.air) > proto.MaxPayload(tx.txGear) {
 					return "TOOBIG"
 				}
-				h := phy.DataHeader{Type: proto.FrameDATA, Session: tx.session, Seq: w.seq, BurstLen: byte(len(fr)), BurstIdx: byte(i), Gear: byte(tx.txGear)}
+				h := phy.DataHeader{Type: proto.FrameDATA, Session: tx.session, Seq: w.seq, FramesLeft: byte(len(fr) - 1 - i), BurstIdx: byte(i), Gear: byte(tx.txGear)}
 				rx.acceptData(phy.DecodeResult{OK: true, Gear: tx.txGear, Header: h, Payload: w.air})
 			}
 			if !c.pin {

@@ -99,6 +99,10 @@ ARQ and host changes in this unreleased version:
   steps its own sending gear on a NAK.
 - A lost OVER is repeated after the 7 s wait.
 - Data resends use one puncture version for now.
+- Data headers carry frames still to come, not burst length minus one.
+  Protocol version stays 8.
+- Host PING sends STATUS when the station is idle. A received PING frame
+  is ignored.
 
 Known limits of the ARQ changes:
 

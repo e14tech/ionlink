@@ -64,7 +64,7 @@ func TestStepDownResendsHeldBytes(t *testing.T) {
 			if len(w.air) > proto.MaxPayload(a.txGear) {
 				t.Fatalf("codeword of %d bytes at gear %d", len(w.air), a.txGear)
 			}
-			h := phy.DataHeader{Type: proto.FrameDATA, Session: a.session, Seq: w.seq, BurstLen: byte(len(fr)), BurstIdx: byte(i), Gear: byte(a.txGear)}
+			h := phy.DataHeader{Type: proto.FrameDATA, Session: a.session, Seq: w.seq, FramesLeft: byte(len(fr) - 1 - i), BurstIdx: byte(i), Gear: byte(a.txGear)}
 			b.acceptData(phy.DecodeResult{OK: true, Gear: a.txGear, Header: h, Payload: w.air})
 		}
 		a.awaitAck = true

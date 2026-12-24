@@ -118,7 +118,7 @@ codeword under QRN, QSB, or repeated NAKs.
 
 Connect a client to `127.0.0.1:8300` and send CR-terminated commands:
 `MYCALL`, `BW500`, `BW2300`, `LISTEN ON|OFF`, `CONNECT <src> <dst>`,
-`DISCONNECT`, `PING`, `ABORT`, `VERSION`, `BUFFER`, `GEAR`, `SNR`,
+`DISCONNECT`, `PING` (sends STATUS when idle), `ABORT`, `VERSION`, `BUFFER`, `GEAR`, `SNR`,
 `COMP ON|OFF`, `PTT ON|OFF`, `PTTMODE`, `VFO`, `RIGMODE`.
 Payload bytes use port 8301. v0.1 commands remain valid.
 

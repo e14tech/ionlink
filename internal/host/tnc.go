@@ -218,7 +218,9 @@ func (s *Server) exec(line string) string {
 		s.Engine.Disconnect()
 		return "OK"
 	case "PING":
-		s.Engine.Ping()
+		if err := s.Engine.Ping(); err != nil {
+			return "ERR PING " + err.Error()
+		}
 		return "OK"
 	case "ABORT":
 		s.Engine.Abort()

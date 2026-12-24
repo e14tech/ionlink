@@ -94,10 +94,19 @@ func (l *audioLink) run(sec float64) {
 func (l *audioLink) connect(t *testing.T) {
 	t.Helper()
 	l.e[0].Connect("KE0AAA", "KE0BBB")
-	l.run(12)
-	if l.e[0].State() != StateConnected || l.e[1].State() != StateConnected {
-		t.Fatalf("not connected: %s / %s", l.e[0].State(), l.e[1].State())
+	for i := 0; i < 400; i++ {
+		l.run(0.03)
+		if l.e[0].State() == StateConnected && l.e[1].State() == StateConnected {
+			return
+		}
 	}
+	t.Fatalf("not connected: %s / %s", l.e[0].State(), l.e[1].State())
+}
+
+func holdSNR(e *Engine, snr float64) {
+	e.holdSNR = snr
+	e.holdSNROn = true
+	e.snr = snr
 }
 
 func (l *audioLink) bothIdle(limit float64) bool {

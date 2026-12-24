@@ -14,15 +14,20 @@ const txRMS = 0.20
 // Type bit 7 is COMP. Length bits 7–6 are the HARQ redundancy version.
 // Gear bits 3–0 are the gear; bits 6–4 are burst length minus one.
 type DataHeader struct {
-	Type     byte
-	Session  byte
-	Seq      byte
-	Length   byte
-	Comp     bool
-	RV       byte
-	Gear     byte
-	BurstLen byte
-	BurstIdx byte
+	Type    byte
+	Session byte
+	Seq     byte
+	Length  byte
+	Comp    bool
+	RV      byte
+	Gear    byte
+	// FramesLeft is the number of frames still to come after this one in
+	// the same burst (0–7). BurstLen is kept as the same value for callers
+	// that still use the old field name; PackInfo reads FramesLeft when
+	// FramesLeft is set, otherwise BurstLen.
+	BurstLen   byte
+	FramesLeft byte
+	BurstIdx   byte
 }
 
 // PackInfo builds a K-bit information block: header + payload + CRC-32C, zero padded.
@@ -42,12 +47,16 @@ func PackInfo(gear int, h DataHeader, payload []byte) []byte {
 	// zero so every redundancy version of a frame shares one mother codeword
 	// and IR-HARQ combining is valid.
 	lenByte := byte(len(payload) & proto.LenMask)
-	burstLen := int(h.BurstLen)
-	if burstLen == 0 {
-		burstLen = 1
+	left := int(h.FramesLeft)
+	if h.FramesLeft == 0 && h.BurstLen != 0 {
+		// Legacy callers stored burst length in BurstLen. A value of 1
+		// meant a single frame, which is 0 frames left.
+		if h.BurstLen > 1 {
+			left = int(h.BurstLen) - 1
+		}
 	}
 	raw := make([]byte, 0, proto.HeaderLen+len(payload)+proto.CRC32Size)
-	raw = append(raw, typ, h.Session, h.Seq, lenByte, proto.PackGearBurst(gear, burstLen))
+	raw = append(raw, typ, h.Session, h.Seq, lenByte, proto.PackGearBurst(gear, left))
 	raw = append(raw, payload...)
 	raw = fec.AppendCRC32C(raw)
 	bits := fec.BytesToBits(raw)
@@ -64,16 +73,17 @@ func UnpackInfo(info []byte) (DataHeader, []byte, bool) {
 	if len(raw) < proto.HeaderLen+proto.CRC32Size {
 		return DataHeader{}, nil, false
 	}
-	gear, burstLen := proto.UnpackGearBurst(raw[4])
+	gear, framesLeft := proto.UnpackGearBurst(raw[4])
 	h := DataHeader{
-		Type:     raw[0] & proto.TypeMask,
-		Session:  raw[1],
-		Seq:      raw[2],
-		Length:   raw[3] & proto.LenMask,
-		Comp:     raw[0]&proto.CompFlag != 0,
-		RV:       raw[3] >> proto.RVShift,
-		Gear:     byte(gear),
-		BurstLen: byte(burstLen),
+		Type:       raw[0] & proto.TypeMask,
+		Session:    raw[1],
+		Seq:        raw[2],
+		Length:     raw[3] & proto.LenMask,
+		Comp:       raw[0]&proto.CompFlag != 0,
+		RV:         raw[3] >> proto.RVShift,
+		Gear:       byte(gear),
+		FramesLeft: byte(framesLeft),
+		BurstLen:   byte(framesLeft),
 	}
 	n := int(h.Length)
 	need := proto.HeaderLen + n + proto.CRC32Size

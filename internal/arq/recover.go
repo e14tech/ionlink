@@ -23,14 +23,6 @@ func (e *Engine) handleAnswer(cf phy.ControlFrame) {
 		return
 	}
 	if !e.awaitAck && !e.awaitStatus {
-		want := e.seq + 1
-		if e.outstanding() == 0 && (cf.Seq == want || cf.Seq == want&15) {
-			e.heardValid()
-			e.endWait()
-			if cf.Type == proto.FrameBREAK {
-				e.afterConfirmedBREAK()
-			}
-		}
 		return
 	}
 	prevSeq := e.lastAnsSeq
@@ -125,8 +117,9 @@ func (e *Engine) handleStatusAnswer(cf phy.ControlFrame, named int, progress boo
 	e.awaitStatus = false
 	e.awaitAck = false
 	e.statusIdle = false
-	if idle {
+	if idle || e.statusHost {
 		e.pollGear = named
+		e.statusHost = false
 		e.tries = 0
 		if e.unacked() == 0 && cf.Type == proto.FrameBREAK {
 			e.afterConfirmedBREAK()
@@ -243,6 +236,9 @@ func (e *Engine) applySACKAllowEmpty(cf phy.ControlFrame) bool {
 }
 
 func (e *Engine) afterConfirmedBREAK() {
+	if e.discWanted {
+		return
+	}
 	if e.turn != turnHolder {
 		return
 	}

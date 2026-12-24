@@ -440,7 +440,7 @@ The LDPC information block is:
 | Session | 1 byte |
 | Sequence | 1 byte |
 | Length/RV | 1 byte. Bits 5–0 are the on-air payload length (0–63). Bits 7–6 are reserved and transmitted as 0; the RV is recovered by puncture search. |
-| Gear/burst | 1 byte. Bits 3–0 are the gear (0–8). Gear L is encoded as integer 0. Bits 6–4 are burst length minus one (0–7 → 1–8 codewords). Bit 7 is reserved 0. |
+| Gear/burst | 1 byte. Bits 3–0 are the gear (0–8). Gear L is encoded as integer 0. Bits 6–4 are the number of frames still to come after this one in the same burst (0–7). Bit 7 is reserved 0. |
 | Payload | `length` on-air bytes |
 | CRC-32C | 4 bytes |
 | Zero pad | to K bits |
@@ -462,7 +462,7 @@ sequence is acknowledged again and is not delivered twice.
 
 ## 7. Control frames
 
-CONNECT, CONACK, ACK, NAK, PING, DISC, ID, OVER, BREAK, ACK_OVER, and STATUS
+CONNECT, CONACK, ACK, NAK, DISC, ID, OVER, BREAK, ACK_OVER, and STATUS. Type `0x14` (PING) is reserved and ignored if received.
 are coherent pilot-aided OFDM-BPSK bursts. Including the 320 ms double chirp a 2300 Hz
 control frame lasts:
 
@@ -620,8 +620,9 @@ has sent OVER for turn N never takes the turn back by itself.
   use a 7 s wait. When a wait expires, the caller adds 0–250 ms and the
   other station adds 250–600 ms, from a seeded random source.
 - After 10 minutes with no host data in either direction, the holder ends
-  the link. The listener does so at 11 minutes if it has not. One setting
-  changes this; a negative idle limit means never.
+  the link. The listener does so at 11 minutes if it has not. In the Go
+  config, 0 or an empty idle limit means the default 10 minutes, and a
+  negative value means never.
 - When a session ends the host is told delivered, unknown, and unsent
   byte counts from the uncompressed host stream, before `BUFFER 0` and
   `DISCONNECTED`.
@@ -653,7 +654,7 @@ Commands:
 | `LISTEN ON\|OFF` | Accept inbound CONNECT |
 | `CONNECT <src> <dst>` | Start a session |
 | `DISCONNECT` | Orderly teardown |
-| `PING` | Send PING once this station holds the turn |
+| `PING` | Send STATUS now if this station holds the turn and is idle; otherwise `ERR PING` |
 | `ABORT` | Drop the session immediately |
 | `VERSION` | Report `VERSION 0.7.0-dev` |
 | `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports integer 0–8; Gear L is `GEAR 0`. |

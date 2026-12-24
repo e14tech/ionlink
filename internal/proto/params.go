@@ -223,23 +223,25 @@ func MaxPayload(gear int) int {
 	return n
 }
 
-// PackGearBurst encodes gear in bits 3–0 and burst length (1–8) in bits 6–4.
-// A single-codeword burst leaves the gear byte equal to the gear index.
-func PackGearBurst(gear, burstLen int) byte {
-	if burstLen < 1 {
-		burstLen = 1
+// PackGearBurst encodes gear in bits 3–0 and frames still to come after this
+// one (0–7) in bits 6–4. A last or only frame leaves the gear byte equal to
+// the gear index.
+func PackGearBurst(gear, framesLeft int) byte {
+	if framesLeft < 0 {
+		framesLeft = 0
 	}
-	if burstLen > MaxBurst {
-		burstLen = MaxBurst
+	if framesLeft > MaxBurst-1 {
+		framesLeft = MaxBurst - 1
 	}
-	return byte(gear&0x0f) | byte(((burstLen-1)&7)<<4)
+	return byte(gear&0x0f) | byte((framesLeft&7)<<4)
 }
 
-// UnpackGearBurst decodes the gear/burst header byte.
-func UnpackGearBurst(b byte) (gear, burstLen int) {
+// UnpackGearBurst decodes the gear/burst header byte. framesLeft is the
+// number of frames still to come after this one in the same burst.
+func UnpackGearBurst(b byte) (gear, framesLeft int) {
 	gear = int(b & 0x0f)
-	burstLen = int((b>>4)&7) + 1
-	return gear, burstLen
+	framesLeft = int((b >> 4) & 7)
+	return gear, framesLeft
 }
 
 // DefaultBurst is the nominal ARQ burst size for a gear before SNR/QRN fallback.

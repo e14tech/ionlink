@@ -57,27 +57,22 @@ func TestResendDropsOldAudio(t *testing.T) {
 	}
 }
 
-// The answer to our PING must never acknowledge data.
+// A received PING is ignored completely. Spec fix round 2 section 1.4:
+// type 0x14 stays reserved and does not reset the silence timer.
 func TestPingAnswerIsNotAnAck(t *testing.T) {
 	now := time.Unix(1000, 0)
-	a := connectedCaller(&now)
-	a.Write(make([]byte, 252))
-	for i := 0; i < 200 && len(a.PullTX()) == 0; i++ {
-		now = now.Add(30 * time.Millisecond)
-	}
 	b := liveEngine(&now, "KE0BBB", 0, nil)
 	b.handleControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 9, Gear: 3, Extra: proto.ProtoVersion})
+	heard := b.heardSamples
 	var ans phy.ControlFrame
 	ok := false
 	b.onControl = func(c phy.ControlFrame) { ans, ok = wireControl(c) }
-	b.handleControl(phy.ControlFrame{Type: proto.FramePING, Session: 9, Seq: a.burst[0].seq + 1})
-	if !ok || ans.Type != proto.FrameACK {
-		t.Fatalf("no PING answer: %+v", ans)
+	b.handleControl(phy.ControlFrame{Type: proto.FramePING, Session: 9, Seq: 1})
+	if ok {
+		t.Fatalf("PING produced a reply: %+v", ans)
 	}
-	before := len(a.burst)
-	a.handleControl(ans)
-	if len(a.burst) != before || !a.awaitAck {
-		t.Fatalf("PING answer acknowledged data: %d of %d frames left", len(a.burst), before)
+	if b.heardSamples != heard {
+		t.Fatal("PING reset the silence timer")
 	}
 }
 

@@ -19,7 +19,7 @@ const (
 )
 
 func (e *Engine) replyWaitDur() time.Duration {
-	ctrl := time.Duration(phy.ControlSamples()) * time.Second / time.Duration(proto.SampleRate)
+	ctrl := time.Duration(phy.ControlSamplesBW(e.cfg.Bandwidth)) * time.Second / time.Duration(proto.SampleRate)
 	turn := time.Duration(proto.TurnaroundMs) * time.Millisecond
 	margin := time.Duration(proto.ReplyMarginMs) * time.Millisecond
 	replyMax := ctrl

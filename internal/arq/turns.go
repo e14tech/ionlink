@@ -1,6 +1,8 @@
 package arq
 
 import (
+	"time"
+
 	"github.com/e14tech/ionlink/internal/fec"
 	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
@@ -89,6 +91,7 @@ func (e *Engine) queueOVER() {
 	e.overSent = true
 	e.awaitOver = true
 	e.setTurn(turnHanding)
+	e.clearBurstRX()
 }
 
 func (e *Engine) queueACKOVER(turn byte) {
@@ -231,6 +234,7 @@ func (e *Engine) clearAfterReply() {
 func (e *Engine) becomeListener() {
 	e.turnN = e.overTurn
 	e.setTurn(turnListener)
+	e.clearBurstRX()
 	e.awaitOver = false
 	e.overSent = false
 	e.awaitAck = false
@@ -250,14 +254,8 @@ func (e *Engine) becomeHolder(turn byte) {
 	e.idleStatusN = 0
 	e.idleSinceSamp = e.samplesNow()
 	e.endWait()
-	if e.pollGear >= 0 {
-		g := e.pollGear
-		if e.gear < g {
-			g = e.gear
-		}
-		e.gear = g
-		e.txGear = g
-	}
+	e.pollGear = -1
+	e.clearBurstRX()
 }
 
 func (e *Engine) firstBurstSamples(gear int) int {
@@ -307,7 +305,6 @@ func (e *Engine) handleOVER(cf phy.ControlFrame) {
 			return
 		}
 		e.heardValid()
-		e.armWait(waitLong)
 		if e.awaitStatus {
 			e.txPCM = nil
 			e.txBurstUsers = 0
@@ -475,6 +472,9 @@ func (e *Engine) maybeIdleHangup() {
 	if lim < 0 {
 		return
 	}
+	if lim == 0 {
+		lim = time.Duration(proto.IdleLimitSec) * time.Second
+	}
 	idleSamp := e.samplesNow() - e.idleHeardSamp
 	limSamp := int64(lim) * int64(proto.SampleRate) / 1e9
 	if e.turn == turnHolder && idleSamp >= limSamp {
@@ -509,14 +509,12 @@ func (e *Engine) maybeRepeatTurn() {
 	}
 	if e.awaitStatus && e.waitExpired() {
 		e.endWait()
+		if e.discWanted {
+			e.sendDISC()
+			return
+		}
 		e.queueSTATUS(e.statusLimit, e.statusIdle)
 		return
-	}
-	if e.pingAwait && e.waitExpired() {
-		e.endWait()
-		e.pingAwait = false
-		e.awaitAck = false
-		e.maybePing()
 	}
 }
 
@@ -524,33 +522,24 @@ func (e *Engine) maybeListenerDISC() {
 	if !e.discWanted || e.turn != turnListener || e.rxLockHolding() {
 		return
 	}
-	if e.samplesNow()-e.heardSamples < msSamples(proto.LongWaitMs) {
+	if e.discQuietSamp == 0 {
+		e.discQuietSamp = e.samplesNow()
+	}
+	if e.samplesNow()-e.discQuietSamp < msSamples(proto.LongWaitMs) {
 		return
 	}
-	if e.jitterLeft == 0 {
-		e.jitterLeft = e.retryJitterSamples()
-		e.heardSamples = e.samplesNow()
+	if !e.discJitterOn {
+		e.discJitter = e.retryJitterSamples()
+		e.discJitterOn = true
+		e.discQuietSamp = e.samplesNow()
+		if e.discJitter == 0 {
+			e.sendDISC()
+		}
 		return
 	}
-	if e.samplesNow()-e.heardSamples >= e.jitterLeft {
+	if e.samplesNow()-e.discQuietSamp >= e.discJitter {
 		e.sendDISC()
 	}
-}
-
-func (e *Engine) maybePing() {
-	if !e.pingWanted || e.state != StateConnected {
-		return
-	}
-	if e.discWanted || e.turn != turnHolder || e.awaitAck || e.awaitStatus || e.pingAwait {
-		return
-	}
-	if e.rxOpen || e.rxLockHolding() || len(e.txPCM) > 0 {
-		return
-	}
-	e.pingWanted = false
-	e.pingAwait = true
-	e.awaitAck = true
-	e.queueControl(phy.ControlFrame{Type: proto.FramePING, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear), Extra: proto.ProtoVersion})
 }
 
 func (e *Engine) sendDISC() {
@@ -566,8 +555,8 @@ func (e *Engine) sendDISC() {
 	e.awaitAck = false
 	e.awaitOver = false
 	e.awaitStatus = false
-	e.pingAwait = false
 	e.connWaitSamp = e.samplesNow()
+	e.clearBurstRX()
 	e.queueControl(phy.ControlFrame{
 		Type: proto.FrameDISC, Session: e.session, Seq: 0,
 		SNR: int(e.snr), Gear: byte(e.gear), BurstLen: (e.rxSeq + 1) & 15,

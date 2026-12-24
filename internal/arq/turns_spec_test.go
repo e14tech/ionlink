@@ -16,6 +16,9 @@ func specLink(t *testing.T) *audioLink {
 	l.e[0].cfg.IdleLimit = -1
 	l.e[1].cfg.IdleLimit = -1
 	l.connect(t)
+	if l.e[0].turn != turnHolder || l.e[1].turn != turnListener {
+		t.Fatalf("after connect turns %v / %v, want holder / listener", l.e[0].turn, l.e[1].turn)
+	}
 	return l
 }
 
@@ -807,12 +810,9 @@ func TestTimingReplyAfterBurstEnd(t *testing.T) {
 		if replyAt < 0 {
 			t.Fatalf("gear %d: no reply", gear)
 		}
-		if replyAt < burstEnd {
-			t.Fatalf("gear %d reply at %.3f before burst end %.3f", gear, replyAt, burstEnd)
-		}
-		short := float64(phy.ControlSamples())/12000 + 0.9
-		if replyAt > burstEnd+short {
-			t.Fatalf("gear %d reply at %.3f after sender short wait from %.3f", gear, replyAt, burstEnd)
+		want := burstEnd + 0.110
+		if replyAt < want-0.200 || replyAt > want+0.200 {
+			t.Fatalf("gear %d reply at %.3f, want %.3f ± 0.200", gear, replyAt, want)
 		}
 	}
 }
