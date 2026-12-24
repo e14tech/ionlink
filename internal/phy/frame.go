@@ -12,7 +12,7 @@ const txRMS = 0.20
 
 // DataHeader is the 5-byte data-frame header.
 // Type bit 7 is COMP. Length bits 7–6 are the HARQ redundancy version.
-// Gear bits 3–0 are the gear; bits 6–4 are burst length minus one.
+// Gear bits 3–0 are the gear; bits 6–4 are frames still to come.
 type DataHeader struct {
 	Type    byte
 	Session byte

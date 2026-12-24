@@ -489,7 +489,7 @@ Type nibbles:
 | CONACK | 1 | `0x11` |
 | ACK | 2 | `0x12` |
 | NAK | 3 | `0x13` |
-| PING | 4 | `0x14` |
+| PING (reserved) | 4 | `0x14` |
 | DISC | 5 | `0x15` |
 | ID | 6 | `0x16` |
 | OVER | 7 | `0x17` |
@@ -531,7 +531,7 @@ DISC and its echo also carry the next expected sequence, so each side can
 finish its delivered count.
 In ACK, NAK, and BREAK, SACK bit `i` means the frame `i` places after the next
 expected one is held. Bit 0 is always 0 in a reply to data and 1 in the answer
-to a PING, so a PING answer never acknowledges data. The CONACK arg is always
+was used for a PING answer. Type `0x14` is reserved and a received PING is ignored. The CONACK arg is always
 at least 1.
 
 OVER gives the next turn. Its arg is the turn number being given. Its gear
