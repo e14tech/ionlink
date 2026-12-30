@@ -60,6 +60,7 @@ func TestSecondCall500HzStartsAtGear2(t *testing.T) {
 	a.Write(pay)
 	var burst []float64
 	for i := 0; i < 40 && len(burst) == 0; i++ {
+		a.PushRX(make([]float64, 360))
 		burst = a.PullTX()
 		now = now.Add(30 * time.Millisecond)
 	}
@@ -86,19 +87,26 @@ func TestLiveStallKeepsFollowingFrame(t *testing.T) {
 	if len(burst) < 2*one {
 		t.Fatal("need two frames")
 	}
+	// 0.3 s lead silence keeps the burst away from absolute sample 0.
+	feedLive(rx, &now, make([]float64, 3600))
 	bad := spoilBody(burst, proto.ChirpSamples, one)
 	rx.PushRX(bad[:one])
 	rx.PushRX(bad[one : one+1200])
 	feedLive(rx, &now, append(bad[one+1200:], make([]float64, proto.SampleRate)...))
+	want2 := pay[proto.MaxPayload(5):]
 	got := make([]byte, len(pay)+4)
 	n := rx.Read(got)
-	if n == 0 || !bytes.Contains(pay, got[:n]) && !bytes.Contains(got[:n], pay[proto.MaxPayload(5):]) {
-		if rx.RxAvailable() == 0 && n == 0 {
-			t.Fatal("frame 2 was not delivered after the live stall")
+	ok := n >= len(want2) && bytes.Contains(got[:n], want2)
+	if !ok {
+		// Seq 1 was spoiled, so in-order delivery holds seq 2 in rxHold.
+		for _, v := range rx.rxHold {
+			if bytes.Equal(v, want2) {
+				ok = true
+			}
 		}
 	}
-	if n < proto.MaxPayload(5) {
-		t.Fatalf("got %d bytes, want frame 2 delivered", n)
+	if !ok {
+		t.Fatalf("frame 2 was not kept after the live stall (read=%d, hold=%d)", n, len(rx.rxHold))
 	}
 }
 
@@ -232,11 +240,15 @@ func TestMixedGearSpoiledFirstKeepsRest(t *testing.T) {
 						bad[i] = 0.15 * float64((i%5)-2)
 					}
 				default:
+					// Fade plus noise so frame 1 really fails to decode (scaling alone
+					// with zero noise still decodes cleanly).
 					for i := proto.ChirpSamples; i < one && i < len(bad); i++ {
-						bad[i] *= 0.05
+						bad[i] = bad[i]*0.05 + 0.12*float64((i%5)-2)
 					}
 				}
-				feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
+				// 0.3 s lead silence keeps the burst away from absolute sample 0.
+				lead := make([]float64, 3600)
+				feedLive(rx, &now, append(append(lead, bad...), make([]float64, proto.SampleRate)...))
 				want := pay[proto.MaxPayload(send) : 2*proto.MaxPayload(send)]
 				ok := false
 				for _, v := range rx.rxHold {
@@ -290,10 +302,13 @@ func TestFailedThenDecodedKeepsSoftBits(t *testing.T) {
 	tx.setTurn(turnHolder)
 	rx.setTurn(turnListener)
 	tx.session, rx.session = 7, 7
-	tx.Write(payloadN(proto.MaxPayload(5)*2, 5))
+	// Use 3 frames so the burst is still open (no reply yet) when frame 2 decodes
+	// and places frame 1's pending soft bits under seq 1.
+	tx.Write(payloadN(proto.MaxPayload(5)*3, 5))
 	burst := tx.PullTX()
 	one := phy.FrameSamples(5)
-	bad := spoilBody(burst, proto.ChirpSamples, one)
+	// 0.3 s lead silence keeps the burst away from absolute sample 0.
+	bad := append(make([]float64, 3600), spoilBody(burst, proto.ChirpSamples, one)...)
 	saw := false
 	for off := 0; off < len(bad)+24000; off += 360 {
 		c := make([]float64, 360)

@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/e14tech/ionlink/internal/fec"
 	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
 )
@@ -339,10 +340,17 @@ func TestLateEarlierFrameRecovery(t *testing.T) {
 	tx.Write(pay)
 	burst := tx.PullTX()
 	one := phy.FrameSamples(5)
-	// First copy of frame 1 fails alone and is stored; second copy fails alone; frame 2 decodes.
-	bad := spoilBody(burst, proto.ChirpSamples, one)
-	feedLive(rx, now, append(bad, make([]float64, 12000)...))
-	feedLive(rx, now, append(bad, make([]float64, proto.SampleRate)...))
+	// Copy 1: both frames fail so keepNAKSoftBits keeps frame 1's soft bits.
+	// Copy 2: frame 1 fails alone (independent noise, combines with copy 1 to
+	// decode) and frame 2 decodes, recovering frame 1 and delivering both.
+	// 0.3 s lead silence keeps each burst away from absolute sample 0.
+	c1f, c2f := findCombinePair(t, burst[:one], 5)
+	copy1 := append(make([]float64, 3600), spoilBody(burst, one+proto.ChirpSamples, len(burst))...)
+	copy(copy1[3600:], c1f)
+	copy2 := append(make([]float64, 3600), burst...)
+	copy(copy2[3600:], c2f)
+	feedLive(rx, now, append(copy1, make([]float64, 24000)...))
+	feedLive(rx, now, append(copy2, make([]float64, proto.SampleRate)...))
 	got := make([]byte, len(pay)+4)
 	n := rx.Read(got)
 	if rx.HARQCombines == 0 {
@@ -408,9 +416,12 @@ func TestOneFrameGear1Sum(t *testing.T) {
 	pay := payloadN(proto.MaxPayload(1), 1)
 	tx.Write(pay)
 	burst := tx.PullTX()
-	bad := spoilBody(burst, proto.ChirpSamples, len(burst))
-	feedLive(rx, now, append(bad, make([]float64, 24000)...))
-	feedLive(rx, now, append(bad, make([]float64, proto.SampleRate)...))
+	// Two independently noisy copies of the gear 1 frame: each fails alone,
+	// their sum decodes. 0.3 s lead silence keeps each copy away from sample 0,
+	// and 5 s trailing silence lets copy 1 close past longestInBandFrame (gear 0).
+	c1, c2 := findCombinePair(t, burst, 1)
+	feedLive(rx, now, append(append(make([]float64, 3600), c1...), make([]float64, 60000)...))
+	feedLive(rx, now, append(append(make([]float64, 3600), c2...), make([]float64, 60000)...))
 	if rx.HARQCombines == 0 {
 		t.Fatal("gear 1 copies were not summed")
 	}
@@ -691,4 +702,72 @@ func TestListenerHangupRestartsDuringLiveLock(t *testing.T) {
 	if discAt < 6*time.Second || discAt > 8*time.Second {
 		t.Fatalf("DISC %s after the lock ended, want 6 to 8 s", discAt)
 	}
+}
+
+func noiseRangeSigma(pcm []float64, from, to int, sigma float64, seed int64) []float64 {
+	out := append([]float64(nil), pcm...)
+	if to > len(out) {
+		to = len(out)
+	}
+	s := uint64(seed)*6364136223846793005 + 1442695040888963407
+	next := func() float64 {
+		s = s*6364136223846793005 + 1442695040888963407
+		return float64(s>>11) / (1 << 53)
+	}
+	for i := from; i < to; i++ {
+		u := next() + next() + next() + next() + next() + next() - 3.0
+		out[i] += u * 1.41421356 * sigma
+	}
+	return out
+}
+
+func findCombinePair(t *testing.T, frame []float64, gear int) ([]float64, []float64) {
+	t.Helper()
+	code := fec.CodeForN(proto.Gears[gear].LDPCN)
+	sigmas := []float64{0.10, 0.14, 0.18, 0.22, 0.28, 0.35, 0.45, 0.55, 0.70}
+	if gear <= 2 {
+		sigmas = []float64{0.42, 0.48, 0.55, 0.62, 0.70}
+	}
+	for _, sig := range sigmas {
+		var c1 []float64
+		var m1 []float64
+		for seed := int64(1); seed <= 40; seed++ {
+			c := noiseRangeSigma(frame, proto.ChirpSamples, len(frame), sig, seed)
+			d := phy.DecodeDataFrame(c, gear, nil)
+			if d.OK || len(d.LLR) == 0 {
+				continue
+			}
+			// Ensure no timing delta (positive or negative) decodes this copy alone.
+			padded := make([]float64, 24+len(c)+24)
+			copy(padded[24:], c)
+			decodedAlone := false
+			for _, delta := range append([]int{-3, -1, 1, 3}, timingDeltas()...) {
+				if delta == 0 {
+					continue
+				}
+				off := 24 + delta
+				if phy.DecodeDataFrame(padded[off:off+len(frame)], gear, nil).OK {
+					decodedAlone = true
+					break
+				}
+			}
+			if decodedAlone {
+				continue
+			}
+			m := code.MapRVLLR(d.LLR, proto.Rate34(gear), 0)
+			if c1 == nil {
+				c1, m1 = c, m
+				continue
+			}
+			sum := make([]float64, len(m1))
+			for i := range sum {
+				sum[i] = m1[i] + m[i]
+			}
+			if phy.DecodeMother(gear, sum).OK {
+				return c1, c
+			}
+		}
+	}
+	t.Fatalf("could not find a failing-alone / combining-OK pair for gear %d", gear)
+	return nil, nil
 }

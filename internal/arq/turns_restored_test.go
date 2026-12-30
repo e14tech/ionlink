@@ -175,6 +175,8 @@ func TestHostPingSendsStatus(t *testing.T) {
 	if l.e[0].turn != turnHolder {
 		t.Fatal("station 0 should hold the turn")
 	}
+	// Let the post-connect busy hang expire on the sample clock.
+	l.run(0.5)
 	idle := l.e[0].idleHeardSamp
 	if err := l.e[0].Ping(); err != nil {
 		t.Fatal(err)

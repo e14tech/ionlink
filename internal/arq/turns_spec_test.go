@@ -1294,7 +1294,24 @@ func TestSoftCombineGear5LostNAK(t *testing.T) {
 	l.e[0].Write(pay)
 	copies := 0
 	nakLost := false
-	l.hear = noisyHear(1, 1, 15)
+	one := phy.FrameSamples(5)
+	// Impair only frame 2 of each gear 5 burst with independent noise so frame 1
+	// decodes (triggering a real NAK per spec line 138) while frame 2 fails alone
+	// on each copy and recovers via HARQ soft combining.
+	var pair [2][]float64
+	spoilIdx := 0
+	l.spoil = func(from int, pcm []float64) []float64 {
+		if from != 0 || len(pcm) < 2*one || gearFromAudio(pcm) != 5 {
+			return pcm
+		}
+		if pair[0] == nil {
+			pair[0], pair[1] = findCombinePair(t, pcm[one:2*one], 5)
+		}
+		out := append([]float64(nil), pcm...)
+		copy(out[one:2*one], pair[spoilIdx%2])
+		spoilIdx++
+		return out
+	}
 	l.drop = func(k, n int) bool {
 		if k == 1 && !nakLost && len(l.pcm[1]) == phy.ControlSamplesBW(2300) {
 			if cf, ok := phy.DecodeControl(l.pcm[1]); ok && cf.Type == proto.FrameNAK {
