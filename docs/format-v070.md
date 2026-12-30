@@ -1,7 +1,7 @@
 # IonLink v0.7.0 On-Air Format (slow FSK control frames)
 
 Audio: 12,000 Hz mono. All bit fields MSB-first; bit 0 is sent first.
-This document covers the slow FSK control frames. The gear L data frame is specified at the end. Medium and fast control speeds are specified separately.
+This document covers the slow FSK control frames in `internal/phy`. The gear L data frame is specified at the end. Medium and fast control speeds are specified separately.
 
 ## Physical layer
 16-FSK, 16 tones, 384 samples/symbol (32 ms), continuous phase, constant envelope, no postamble.
@@ -53,7 +53,7 @@ Alphabet: 0 space (pad), 1..26 A..Z, 27..36 0..9. Base 1-6 chars, padded right w
 Examples: KE0CPH 0x0002E1B148E; KE0CPH-7 0x0045C9C3A0D; KE0CPH-10 0x0062765DC68; W1AW/P 0x018E04B648C.
 
 ## Streaming receiver events
-The standalone streaming receiver (`NewReceiver`, `Feed`, `Flush`) reports frames without changing the wire format. Sample indices are absolute counts of samples fed since the receiver was created, starting at 0.
+The streaming receiver (`NewFSKCtrlReceiver`, `Feed`, `Flush`) reports frames without changing the wire format. Sample indices are absolute counts of samples fed since the receiver was created, starting at 0.
 
 - `EventArriving`: the 24-symbol start group of a candidate has been seen. Length is tentative. Idle start-group thresholds are 0.1553 (short) and 0.1477 (long). `ExpectedEnd` is `Start` plus 61,440 or 104,448 samples.
 - `EventCancelled`: an arriving candidate did not hold up. A cancelled long candidate can still be reported later by the full-frame idle search. A candidate whose frame was already reported is closed without `EventCancelled`.
@@ -64,17 +64,17 @@ Each physical frame produces at most one of each event. Timed-reply mode (`ArmTi
 Idle search refinement visits every sample in ±32 of a coarse peak, using sliding correlators so repeated windows are not recomputed from scratch. After a successful idle decode the receiver re-encodes the payload and scores the overlapping audio at the current start and at each copy shift (short ±56 symbols; long ±67, ±91, ±134 and ±158 symbols). The decode is dropped when a shifted alignment beats the current one by at least 0.03, or when it overlaps an already reported frame of the same length by more than half a symbol with a lower score. A dropped decode is not recorded as heard. Timed-reply decoding does not apply this copy-alignment check.
 
 ## Calibrated SNR estimate
-SNR is referenced to a 2500 Hz noise bandwidth: `10 log10(mean signal power / noise power in 2500 Hz)`. The estimator uses un-normalized tone energies of the known symbols (sync symbols before decode; all symbols after a successful decode, with data tones regenerated from the payload). Those energies are measured with a periodic Hann window `w[n] = 0.5*(1-cos(2*pi*n/384))` so the 4 ms frequency ramps do not leak into the noise bins. Neighbour tones k-1, k and k+1 are left out of the noise estimate. Tone-bin SNR is converted with a Hann bin bandwidth of 46.875 Hz. Sync scoring and LLR demodulation keep the rectangular window. The estimate stays valid if the audio was filtered narrowly, because noise is measured inside the 16 tone bins. A steady carrier inside the 500 Hz band is counted as noise. Opt-in sweeps: `IONLINK_FSK_SWEEP=1 go test ./internal/fskctrl/ -run Sweep -v -timeout 60m`.
+SNR is referenced to a 2500 Hz noise bandwidth: `10 log10(mean signal power / noise power in 2500 Hz)`. The estimator uses un-normalized tone energies of the known symbols (sync symbols before decode; all symbols after a successful decode, with data tones regenerated from the payload). Those energies are measured with a periodic Hann window `w[n] = 0.5*(1-cos(2*pi*n/384))` so the 4 ms frequency ramps do not leak into the noise bins. Neighbour tones k-1, k and k+1 are left out of the noise estimate. Tone-bin SNR is converted with a Hann bin bandwidth of 46.875 Hz. Sync scoring and LLR demodulation keep the rectangular window. The estimate stays valid if the audio was filtered narrowly, because noise is measured inside the 16 tone bins. A steady carrier inside the 500 Hz band is counted as noise. Opt-in sweeps: `IONLINK_FSK_SWEEP=1 go test ./internal/phy/ -run TestFSKCtrlSweep -v -timeout 60m`.
 
 ## Iterative decoder fallback
-`DecodeAt` still runs the original soft Viterbi decoder first. Only when that CRC fails does it run a receiver-only BICM-ID decoder. A frame recovered this way is returned with `Result.Iterative` set. The wire format, modulator, sync, and thresholds are unchanged.
+`DecodeAtFSKCtrl` still runs the original soft Viterbi decoder first. Only when that CRC fails does it run a receiver-only BICM-ID decoder. A frame recovered this way is returned with `FSKCtrlResult.Iterative` set. The wire format, modulator, sync, and thresholds are unchanged.
 
 Each symbol's 16 tone energies are divided by the hybrid noise estimate already used for LLR weighting: the larger of that symbol's 8-lowest-bin estimate and the frame median. One tone SNR `g` is estimated from the sync symbols as `sum(e_known) / sum(mean of the other tones) - 1`, then clamped to `[0.5, 20]`. Tone log-likelihoods are `log I0(2*sqrt(g*e_k))`. The demapper forms extrinsic bit LLRs by exact log-sum-exp over the Gray-mapped tones, using the a-priori log-probabilities of the other three bits. Those LLRs are deinterleaved and the repeated copies are summed. An exact log-MAP BCJR decoder for the same K=7 code, starting and ending in state 0 with the tail bits forced to 0, returns hard information bits and coded-bit a-posteriori LLRs clipped to `±50`. The prior fed back to one copy of a coded bit is that coded-bit posterior minus the copy's own demapper output, clipped to `±18` and multiplied by `0.75`. Up to 6 passes run, stopping at the first CRC pass.
 
-Each extra pass gives noise another chance to pass CRC-16 (short) or CRC-24 (long). Callers that accept frames from timed search, where CRC is the only gate, must require the expected session ID. This package does not apply that session filter.
+Each extra pass gives noise another chance to pass CRC-16 (short) or CRC-24 (long). Callers that accept frames from timed search, where CRC is the only gate, must require the expected session ID. The slow-control decoder does not apply that session filter.
 
 ## Gear L data frame (wire code 0)
-The standalone `internal/gearl` package implements this frame. There is no outer header; gear L is identified by its sync pattern. Always a single-frame burst.
+`internal/phy` implements this frame. There is no outer header; gear L is identified by its sync pattern. Always a single-frame burst.
 
 ### Physical layer
 32-FSK, 32 tones, 768 samples/symbol (64 ms), 5 bits per symbol, continuous phase, constant envelope, no postamble.
@@ -124,9 +124,9 @@ Batch detection uses a coarse grid of 64 samples and -60..+60 Hz in 2.5 Hz steps
 
 Timed search looks ±0.5 s around an expected start, takes the best candidate without the idle threshold, and lets CRC decide.
 
-`DecodeAt` runs plain soft Viterbi first. Only if that CRC fails does it run the iterative BICM-ID fallback, reusing the rate-1/4 BCJR decoder. Hybrid noise scaling uses the 16 weakest of 32 tones. Feedback is descrambled before the decoder and rescrambled afterwards. There are no repeated copies, so the prior is the extrinsic decoder output for that coded bit, clipped to ±18 and damped by 0.75, for up to 6 passes. A frame recovered this way is returned with `Iterative` set. `Options.DisableIterative` skips the fallback for that call.
+`DecodeAtGearL` runs plain soft Viterbi first. Only if that CRC fails does it run the iterative BICM-ID fallback, reusing the rate-1/4 BCJR decoder. Hybrid noise scaling uses the 16 weakest of 32 tones. Feedback is descrambled before the decoder and rescrambled afterwards. There are no repeated copies, so the prior is the extrinsic decoder output for that coded bit, clipped to ±18 and damped by 0.75, for up to 6 passes. A frame recovered this way is returned with `Iterative` set. `GearLOptions.DisableIterative` skips the fallback for that call.
 
 ### Calibrated SNR estimate
 Same method as the slow control frames, with a periodic Hann window over each 768-sample symbol and a bin bandwidth of 1.5 × 15.625 = 23.4375 Hz, referenced to 2500 Hz. Sync symbols are used before decode; all symbols regenerated from the decoded block are used after a successful decode.
 
-Opt-in sweeps: `IONLINK_FSK_SWEEP=1 go test ./internal/gearl/ -run Sweep -v -timeout 60m`.
+Opt-in sweeps: `IONLINK_FSK_SWEEP=1 go test ./internal/phy/ -run TestGearLSweep -v -timeout 60m`.
