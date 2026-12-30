@@ -1,10 +1,13 @@
 package fskctrl
 
 const (
-	coarseHop      = 8
-	coarseCFOStep  = 10.0
-	detectMinScore = 0.22
-	refineTimeSpan = 16
+	coarseHop              = 32
+	coarseCFOStep          = 5.0
+	detectMinScoreShort    = 0.1202
+	detectMinScoreLong     = 0.1138
+	refineTimeSpan         = 32
+	maxCandidatesPerLength = 8
+	timedSearchHalfWindow  = SampleRate / 2 // 0.5 s
 )
 
 // Detection is a candidate slow-control frame.
@@ -13,7 +16,9 @@ type Detection struct {
 	Start  int
 	FreqHz float64
 	Score  float64
-	SNRDB  float64
+	// SNRDB is an informational estimate from sync-tone energies.
+	// It is not yet calibrated.
+	SNRDB float64
 }
 
 type spectro struct {
@@ -21,6 +26,13 @@ type spectro struct {
 	nwin int
 	cfo  []float64
 	e    [][][NTones]float32
+}
+
+func detectMinScore(length Length) float64 {
+	if length == LengthLong {
+		return detectMinScoreLong
+	}
+	return detectMinScoreShort
 }
 
 func cfoGrid(step float64) []float64 {
@@ -116,6 +128,7 @@ func findPeaks(sp spectro, samples []float64, length Length) []peak {
 	if len(samples) < need || sp.nwin == 0 {
 		return nil
 	}
+	minScore := detectMinScore(length)
 	maxStart := len(samples) - need
 	var peaks []peak
 	for start := 0; start <= maxStart; start += sp.hop {
@@ -128,10 +141,9 @@ func findPeaks(sp spectro, samples []float64, length Length) []peak {
 				bestCFO = ci
 			}
 		}
-		if bestScore < detectMinScore {
+		if bestScore < minScore {
 			continue
 		}
-		// Local maximum in time against neighbouring hop positions.
 		left, right := 0.0, 0.0
 		if start-sp.hop >= 0 {
 			left = syncScore(sp, bestCFO, start-sp.hop, length)
@@ -144,14 +156,17 @@ func findPeaks(sp spectro, samples []float64, length Length) []peak {
 		}
 		peaks = append(peaks, peak{start: start, cfoIdx: bestCFO, score: bestScore})
 	}
-	return nmsPeaks(peaks, length.Samples()/2)
+	peaks = nmsPeaks(peaks, length.Samples()/2)
+	if len(peaks) > maxCandidatesPerLength {
+		peaks = peaks[:maxCandidatesPerLength]
+	}
+	return peaks
 }
 
 func nmsPeaks(peaks []peak, minDist int) []peak {
 	if len(peaks) == 0 {
 		return nil
 	}
-	// Greedy: keep highest scores first.
 	used := make([]bool, len(peaks))
 	var out []peak
 	for {
@@ -201,12 +216,10 @@ func refinePeak(samples []float64, p peak, coarseCFO float64, length Length) Det
 		}
 	}
 
-	// Time refine at the coarse CFO.
 	tab := makeTables(coarseCFO)
 	for ds := -refineTimeSpan; ds <= refineTimeSpan; ds++ {
 		try(p.start+ds, coarseCFO, tab)
 	}
-	// CFO refine at the best time, 1 Hz steps around the coarse estimate.
 	for df := -coarseCFOStep; df <= coarseCFOStep; df++ {
 		cfo := bestCFO + df
 		if cfo < SearchCFOMin-5 || cfo > SearchCFOMax+5 {
@@ -215,14 +228,10 @@ func refinePeak(samples []float64, p peak, coarseCFO float64, length Length) Det
 		tab = makeTables(cfo)
 		try(bestStart, cfo, tab)
 	}
-	// Final 1-sample time nudge at the refined CFO.
 	tab = makeTables(bestCFO)
 	for ds := -2; ds <= 2; ds++ {
 		try(bestStart+ds, bestCFO, tab)
 	}
-	// The sync score is nearly flat across a 1–2 sample plateau because of the
-	// CPFSK ramps. Pick the centre of that plateau so the reported start sits
-	// on the transmitted sample.
 	const plateau = 1e-4
 	lo, hi := bestStart, bestStart
 	for s := bestStart - 3; s <= bestStart+3; s++ {
@@ -252,6 +261,41 @@ func refinePeak(samples []float64, p peak, coarseCFO float64, length Length) Det
 	}
 }
 
+func bestPeakInWindow(samples []float64, length Length, lo, hi int) (peak, []float64, bool) {
+	need := length.Samples()
+	if lo < 0 {
+		lo = 0
+	}
+	maxStart := len(samples) - need
+	if hi > maxStart {
+		hi = maxStart
+	}
+	if lo > hi || maxStart < 0 {
+		return peak{}, nil, false
+	}
+	end := hi + need
+	if end > len(samples) {
+		end = len(samples)
+	}
+	slice := samples[lo:end]
+	cfos := cfoGrid(coarseCFOStep)
+	sp := buildSpectro(slice, coarseHop, cfos)
+	best := peak{score: -1}
+	relHi := hi - lo
+	for rel := 0; rel <= relHi; rel += coarseHop {
+		for ci := range cfos {
+			sc := syncScore(sp, ci, rel, length)
+			if sc > best.score {
+				best = peak{start: lo + rel, cfoIdx: ci, score: sc}
+			}
+		}
+	}
+	if best.score < 0 {
+		return peak{}, nil, false
+	}
+	return best, cfos, true
+}
+
 // Detect searches for short and long slow-control frames independently.
 func Detect(samples []float64) []Detection {
 	if len(samples) < ShortSamples {
@@ -264,14 +308,14 @@ func Detect(samples []float64) []Detection {
 		if len(samples) < length.Samples() {
 			continue
 		}
+		minScore := detectMinScore(length)
 		for _, p := range findPeaks(sp, samples, length) {
 			d := refinePeak(samples, p, sp.cfo[p.cfoIdx], length)
-			if d.Score >= detectMinScore {
+			if d.Score >= minScore {
 				out = append(out, d)
 			}
 		}
 	}
-	// Stable order: start sample, then length.
 	for i := 0; i < len(out); i++ {
 		for j := i + 1; j < len(out); j++ {
 			if out[j].Start < out[i].Start || (out[j].Start == out[i].Start && out[j].Length < out[i].Length) {
@@ -280,4 +324,25 @@ func Detect(samples []float64) []Detection {
 		}
 	}
 	return out
+}
+
+// SearchTimed looks for one frame of the given length near expectedStart.
+// The search window is ±0.5 s, clamped to the available samples. No sync-score
+// threshold is applied; CRC is the only accept/reject decision.
+func SearchTimed(samples []float64, length Length, expectedStart int) (Result, error) {
+	if !length.Valid() {
+		return Result{}, errInvalidLength
+	}
+	need := length.Samples()
+	if len(samples) < need {
+		return Result{}, errTimedWindow
+	}
+	lo := expectedStart - timedSearchHalfWindow
+	hi := expectedStart + timedSearchHalfWindow
+	p, cfos, ok := bestPeakInWindow(samples, length, lo, hi)
+	if !ok {
+		return Result{}, errTimedWindow
+	}
+	d := refinePeak(samples, p, cfos[p.cfoIdx], length)
+	return DecodeAt(samples, d)
 }

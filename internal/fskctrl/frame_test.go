@@ -83,13 +83,13 @@ func TestLongRoundTripAllPurposes(t *testing.T) {
 
 func TestACKIDInnerRoundTrip(t *testing.T) {
 	inners := []AckIDInner{
-		{Type: ShortACK, APP: true, SACK: 0x15, NextExp: 3, Gear: 2, Length: 1, Spare: 7},
+		{Type: ShortACK, APP: true, SACK: 0x15, NextExp: 3, Gear: 2, Length: 1},
 		{Type: ShortNAK, APP: false, SACK: 0x40, NextExp: 8, Gear: 4, Length: 2},
 		{Type: ShortBREAK, APP: true, SACK: 0x01, NextExp: 1, Gear: 1, Length: 0},
-		{Type: ShortOVER, Turn: 9, SNRCode: SNRCodeFromDB(5), Gear: 3, Spare: 11},
+		{Type: ShortOVER, Turn: 9, SNRCode: SNRCodeFromDB(5), Gear: 3},
 		{Type: ShortACKOVER, Turn: 10, SNRCode: SNRCodeFromDB(-2), Gear: 6},
 		{Type: ShortSTATUS, Turn: 11, SNRCode: SNRCodeFromDB(0), Gear: 1},
-		{Type: ShortDISC, Echo: true, NextExp: 4, Gear: 2, Spare: 3},
+		{Type: ShortDISC, Echo: true, NextExp: 4, Gear: 2},
 	}
 	for _, in := range inners {
 		f := LongFrame{
@@ -163,5 +163,17 @@ func TestFieldWidthRejected(t *testing.T) {
 	}
 	if _, err := PackLong(LongFrame{Purpose: PurposeAnswer, Session: 1, To: "W1AW", From: "KE0CPH", FirstGear: 16}); err == nil {
 		t.Fatal("first_gear 16 should be rejected")
+	}
+	if _, err := PackLong(LongFrame{Purpose: PurposeStationID, Session: 1, To: "CQ", From: "KE0CPH", Kind: 2}); err == nil {
+		t.Fatal("station-ID kind 2 should be rejected")
+	}
+	if _, err := PackLong(LongFrame{Purpose: PurposeStationID, Session: 1, To: "CQ", From: "KE0CPH", Kind: 3}); err == nil {
+		t.Fatal("station-ID kind 3 should be rejected")
+	}
+	if _, err := PackLong(LongFrame{
+		Purpose: PurposeStationID, Session: 1, From: "KE0CPH", Kind: IDKindACKID,
+		Inner: AckIDInner{Type: ShortACK, Gear: 1, Spare: 1},
+	}); err == nil {
+		t.Fatal("non-zero ACK_ID spare should be rejected")
 	}
 }

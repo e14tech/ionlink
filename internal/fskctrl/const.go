@@ -65,6 +65,11 @@ func (l Length) String() string {
 	}
 }
 
+// Valid reports whether l is a short or long slow-control length.
+func (l Length) Valid() bool {
+	return l == LengthShort || l == LengthLong
+}
+
 func (l Length) PayloadBits() int {
 	if l == LengthLong {
 		return LongPayloadBits

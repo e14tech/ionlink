@@ -44,17 +44,18 @@ type ShortFrame struct {
 
 // AckIDInner is the 41-bit payload carried in "to" when purpose=3 and kind=1.
 type AckIDInner struct {
-	Type    int
-	APP     bool
-	SACK    int
-	NextExp int
-	Gear    int
-	Length  int
-	Turn    int
-	SNRCode int
-	SNRDB   int
-	Echo    bool
-	Spare   int
+	Type     int
+	APP      bool
+	SACK     int
+	NextExp  int
+	Gear     int
+	Length   int
+	Turn     int
+	SNRCode  int
+	SNRDB    int
+	Echo     bool
+	Spare    int
+	Reserved bool
 }
 
 // LongFrame is a 104-bit slow long control payload.
@@ -75,6 +76,7 @@ type LongFrame struct {
 	Kind         int
 	Final        bool
 	Inner        AckIDInner
+	Reserved     bool
 }
 
 func shortTypeReserved(t int) bool {
@@ -202,14 +204,14 @@ func packInner(in AckIDInner) (uint64, error) {
 		if err := checkWidth("length_code", in.Length, 2); err != nil {
 			return 0, err
 		}
-		if err := checkWidth("spare", in.Spare, 15); err != nil {
-			return 0, err
+		if in.Spare != 0 {
+			return 0, fmt.Errorf("ACK_ID spare must be 0")
 		}
 		putBits(bits, 5, in.SACK, 7)
 		putBits(bits, 12, in.NextExp, 8)
 		putBits(bits, 20, in.Gear, 4)
 		putBits(bits, 24, in.Length, 2)
-		putBits(bits, 26, in.Spare, 15)
+		// spare bits 26..40 stay 0
 	case turnLike(in.Type):
 		if err := checkWidth("turn", in.Turn, 8); err != nil {
 			return 0, err
@@ -221,13 +223,13 @@ func packInner(in AckIDInner) (uint64, error) {
 		if err := checkWidth("gear", in.Gear, 4); err != nil {
 			return 0, err
 		}
-		if err := checkWidth("spare", in.Spare, 15); err != nil {
-			return 0, err
+		if in.Spare != 0 {
+			return 0, fmt.Errorf("ACK_ID spare must be 0")
 		}
 		putBits(bits, 4, in.Turn, 8)
 		putBits(bits, 12, code, 6)
 		putBits(bits, 20, in.Gear, 4)
-		putBits(bits, 26, in.Spare, 15)
+		// spare bits 26..40 stay 0
 	case in.Type == ShortDISC:
 		if err := checkWidth("next_exp", in.NextExp, 8); err != nil {
 			return 0, err
@@ -235,15 +237,15 @@ func packInner(in AckIDInner) (uint64, error) {
 		if err := checkWidth("gear", in.Gear, 4); err != nil {
 			return 0, err
 		}
-		if err := checkWidth("spare", in.Spare, 15); err != nil {
-			return 0, err
+		if in.Spare != 0 {
+			return 0, fmt.Errorf("ACK_ID spare must be 0")
 		}
 		if in.Echo {
 			bits[11] = 1
 		}
 		putBits(bits, 12, in.NextExp, 8)
 		putBits(bits, 20, in.Gear, 4)
-		putBits(bits, 26, in.Spare, 15)
+		// spare bits 26..40 stay 0
 	default:
 		return 0, fmt.Errorf("ACK_ID inner type %d is reserved", in.Type)
 	}
@@ -261,20 +263,18 @@ func unpackInner(raw uint64) (AckIDInner, error) {
 		in.NextExp = getBits(bits, 12, 8)
 		in.Gear = getBits(bits, 20, 4)
 		in.Length = getBits(bits, 24, 2)
-		in.Spare = getBits(bits, 26, 15)
+		// spare bits ignored on receive
 	case turnLike(in.Type):
 		in.Turn = getBits(bits, 4, 8)
 		in.SNRCode = getBits(bits, 12, 6)
 		in.SNRDB = SNRDBFromCode(in.SNRCode)
 		in.Gear = getBits(bits, 20, 4)
-		in.Spare = getBits(bits, 26, 15)
 	case in.Type == ShortDISC:
 		in.Echo = bits[11]&1 != 0
 		in.NextExp = getBits(bits, 12, 8)
 		in.Gear = getBits(bits, 20, 4)
-		in.Spare = getBits(bits, 26, 15)
 	default:
-		return in, fmt.Errorf("ACK_ID inner type %d is reserved", in.Type)
+		in.Reserved = true
 	}
 	return in, nil
 }
@@ -314,6 +314,9 @@ func PackLong(f LongFrame) ([]byte, error) {
 	case PurposeStationID:
 		if err := checkWidth("kind", f.Kind, 2); err != nil {
 			return nil, err
+		}
+		if f.Kind != IDKindStandalone && f.Kind != IDKindACKID {
+			return nil, fmt.Errorf("station-ID kind %d is reserved", f.Kind)
 		}
 		if f.Kind == IDKindACKID {
 			var err error
@@ -446,12 +449,18 @@ func UnpackLong(bits []byte) (LongFrame, error) {
 			return LongFrame{}, err
 		}
 		f.Inner = inner
+		if inner.Reserved {
+			f.Reserved = true
+		}
 	} else {
 		to, err := UnpackCallsign(f.ToRaw)
 		if err != nil {
 			return LongFrame{}, fmt.Errorf("to: %w", err)
 		}
 		f.To = to
+	}
+	if f.Purpose == PurposeStationID && f.Kind != IDKindStandalone && f.Kind != IDKindACKID {
+		f.Reserved = true
 	}
 	return f, nil
 }

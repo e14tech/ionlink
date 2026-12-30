@@ -69,26 +69,27 @@ func TestNoisyDecodeFixedSeed(t *testing.T) {
 		{LengthShort, goldenShortPayload(), 11},
 		{LengthLong, goldenLongPayload(), 13},
 	}
-	for _, p := range payloads {
-		audio, err := Modulate(p.length, p.pay)
+	decodeOK := func(t *testing.T, length Length, pay []byte, snr float64, seed int64) {
+		t.Helper()
+		audio, err := Modulate(length, pay)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, snr := range []float64{5, -8} {
-			rng := rand.New(rand.NewSource(p.seed + int64(snr*10)))
-			noisy := append([]float64(nil), audio...)
-			addAWGN2500(noisy, snr, rng)
-			got := Decode(noisy)
-			ok := false
-			for _, r := range got {
-				if r.Length == p.length && bitsEqual(r.Payload, p.pay) {
-					ok = true
-				}
-			}
-			if !ok {
-				t.Fatalf("%s SNR %.0f dB failed to decode", p.length, snr)
+		rng := rand.New(rand.NewSource(seed))
+		noisy := append([]float64(nil), audio...)
+		addAWGN2500(noisy, snr, rng)
+		got := Decode(noisy)
+		for _, r := range got {
+			if r.Length == length && bitsEqual(r.Payload, pay) {
+				return
 			}
 		}
+		t.Fatalf("%s SNR %.0f dB seed %d failed to decode", length, snr, seed)
+	}
+	for _, p := range payloads {
+		decodeOK(t, p.length, p.pay, 5, p.seed+50)
+		decodeOK(t, p.length, p.pay, -8, p.seed-80)
+		decodeOK(t, p.length, p.pay, -8, p.seed+800)
 	}
 }
 

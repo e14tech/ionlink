@@ -1,18 +1,31 @@
 package fskctrl
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+var (
+	errInvalidLength = errors.New("length must be short or long")
+	errTimedWindow   = errors.New("timed search window is empty")
+)
 
 // Result is a successfully CRC-checked slow-control frame.
 type Result struct {
 	Detection
-	Payload  []byte
-	Short    *ShortFrame
-	Long     *LongFrame
+	Payload []byte
+	Short   *ShortFrame
+	Long    *LongFrame
+	// Reserved is set when a CRC-good frame carries a reserved type,
+	// reserved ACK_ID inner type, or an invalid callsign value.
 	Reserved bool
 }
 
 // DecodeAt demodulates and FEC-decodes one detection.
 func DecodeAt(samples []float64, d Detection) (Result, error) {
+	if !d.Length.Valid() {
+		return Result{}, errInvalidLength
+	}
 	need := d.Length.Samples()
 	if d.Start < 0 || d.Start+need > len(samples) {
 		return Result{}, fmt.Errorf("detection out of range")
@@ -30,9 +43,14 @@ func DecodeAt(samples []float64, d Detection) (Result, error) {
 	if d.Length == LengthLong {
 		fr, err := UnpackLong(payload)
 		if err != nil {
-			return Result{}, err
+			// CRC already passed. Keep the raw payload and flag reserved or
+			// invalid callsign content instead of dropping the frame.
+			res.Reserved = true
+			res.Long = nil
+			return res, nil
 		}
 		res.Long = &fr
+		res.Reserved = fr.Reserved || fr.Inner.Reserved
 		return res, nil
 	}
 	fr, err := UnpackShort(payload)
