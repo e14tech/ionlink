@@ -630,7 +630,7 @@ func (e *Engine) chooseBurstList(seq byte, left int) {
 	whole := alreadyDelivered(e.rxSeq, seq) || held || seqDelta(seq, e.rxFirstExpect) >= proto.MaxBurst
 	if !whole && e.rxFirstLockOK && e.rxBurstGear >= 0 {
 		frame := phy.FrameSamples(e.rxBurstGear)
-		if slot, ok := placeFailedSlot(e.rxDecodeAbs, e.rxFirstLock, frame); ok {
+		if slot, ok := placeFailedSlot(e.rxDecodeAbs, e.rxFirstLock, frame); ok && slot >= 0 {
 			first := seq - byte(slot)
 			missing := e.missingList()
 			// A missing-only resend starts at the first missing frame and
