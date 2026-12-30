@@ -1772,6 +1772,10 @@ func (e *Engine) discardRX(n int) {
 	e.rxPCM = e.rxPCM[n:]
 	e.rxRedetected = false
 	e.rxTriedGears = 0
+	e.rxFailHave = false
+	e.rxFailDec = phy.DecodeResult{}
+	e.rxFailNeed = 0
+	e.rxFailGear = -1
 	// These lengths and the pending offset count from the start of the buffer.
 	e.rxScanLen = max(0, e.rxScanLen-n)
 	if e.rxPendLen > 0 {
