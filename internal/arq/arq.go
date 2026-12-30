@@ -168,39 +168,35 @@ type Engine struct {
 	rxTriedGears uint16 // in-band gears already tried once on the current lock
 	rxRedetected bool   // full-frame redetect already used on the current buffer
 
-	role                role
-	busy                *dsp.BusyDetector
-	rxFilt              *dsp.RXFilter
-	lastBusy            bool // last Busy() value announced as BUSY ON/OFF
-	replyTX             bool
-	lastTXOver          bool
-	incomingG           int // last decoded data gear; -1 until known
-	awaitOver           bool
-	overSent            bool
-	overIdle            int
-	lastTXSamples       int
-	txDone              bool
-	hostQueued          bool
-	fskRx               *phy.FSKCtrlReceiver
-	fskFed              int64
-	fskOffset           int64
-	fskEvents           []phy.FSKCtrlEvent
-	fskHeard            []fskHeard
-	fskLock             bool
-	fskLockStart        int
-	fskLockLen          phy.FSKCtrlLength
-	fskLockUntil        int64
-	fskFrameEnd         int64
-	fskCandLong         bool
-	lastFSKEnd          int64
-	lastReply           ctrlFrame
-	lastReplyOK         bool
-	rxBurstAllDelivered bool
-	statusAnswer        bool
-	rxLockInside        bool
-	timedArmed          bool
-	preBurst            syncx.PreBurstNoise
-	preBurstOK          bool
+	role          role
+	busy          *dsp.BusyDetector
+	rxFilt        *dsp.RXFilter
+	lastBusy      bool // last Busy() value announced as BUSY ON/OFF
+	replyTX       bool
+	lastTXOver    bool
+	incomingG     int // last decoded data gear; -1 until known
+	awaitOver     bool
+	overSent      bool
+	overIdle      int
+	lastTXSamples int
+	txDone        bool
+	hostQueued    bool
+	fskRx         *phy.FSKCtrlReceiver
+	fskFed        int64
+	fskOffset     int64
+	fskEvents     []phy.FSKCtrlEvent
+	fskHeard      []fskHeard
+	fskLock       bool
+	fskLockStart  int
+	fskLockLen    phy.FSKCtrlLength
+	fskLockUntil  int64
+	fskFrameEnd   int64
+	fskCandLong   bool
+	lastFSKEnd    int64
+	rxLockInside  bool
+	timedArmed    bool
+	preBurst      syncx.PreBurstNoise
+	preBurstOK    bool
 
 	turn            turnState
 	turnN           byte
@@ -554,9 +550,6 @@ func (e *Engine) resetSessionFields() {
 	e.peerSNRValid = false
 	e.ctrlSNRValid = false
 	e.clearPeerSig()
-	e.lastReplyOK = false
-	e.rxBurstAllDelivered = false
-	e.statusAnswer = false
 	e.connWaitSamp = 0
 	e.callWait = 0
 	e.discSince = time.Time{}
@@ -1123,17 +1116,7 @@ func (e *Engine) queueControl(c ctrlFrame) {
 		c.Session = e.session
 	}
 	if c.Type == proto.FrameACK || c.Type == proto.FrameNAK || c.Type == proto.FrameBREAK {
-		// Keep the original APP only when this reply repeats the answer to a
-		// burst whose decoded frames were all already delivered or held.
-		repeat := e.lastReplyOK && !e.statusAnswer && e.lastReply.Type != proto.FrameNAK &&
-			e.rxBurstDecoded && e.rxBurstAllDelivered
-		if repeat {
-			c.APP = e.lastReply.APP
-		} else {
-			c.APP = e.appSig
-		}
-		e.lastReply = c
-		e.lastReplyOK = true
+		c.APP = e.appSig
 	}
 	if e.onControl != nil {
 		e.onControl(c)

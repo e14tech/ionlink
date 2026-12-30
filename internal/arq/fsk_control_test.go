@@ -523,90 +523,45 @@ func replyAPP(t *testing.T, rx *Engine, wantType byte) ctrlFrame {
 	return cf
 }
 
-func TestRepeatReplyKeepsOriginalAPP(t *testing.T) {
+func TestRepeatReplyUsesCurrentAPP(t *testing.T) {
 	now := time.Unix(1000, 0)
 	rx := dataListener(&now)
-	p1 := []byte("app-burst-one")
-	f1 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 0}, p1)
+	p := []byte("app-burst-one")
+	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 0}, p)
 	rx.appSig = true
-	if got := feedBurst(rx, &now, f1); string(got) != string(p1) {
+	if got := feedBurst(rx, &now, frame); string(got) != string(p) {
 		t.Fatalf("first burst got %q", got)
 	}
-	first := replyAPP(t, rx, proto.FrameACK)
-	if !first.APP {
-		t.Fatal("original reply APP was off")
+	if cf := replyAPP(t, rx, proto.FrameACK); !cf.APP {
+		t.Fatal("reply with APPSIG on had APP off")
 	}
 
 	rx.txPCM = nil
 	rx.appSig = false
-	if got := feedBurst(rx, &now, f1); len(got) != 0 {
+	if got := feedBurst(rx, &now, frame); len(got) != 0 {
 		t.Fatalf("resent burst delivered again: %q", got)
 	}
-	again := replyAPP(t, rx, proto.FrameACK)
-	if !again.APP {
-		t.Fatal("resent burst reply dropped the original APP")
-	}
-
-	rx.txPCM = nil
-	rx.appSig = false
-	p2 := []byte("app-burst-two")
-	f2 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 2, FramesLeft: 0}, p2)
-	if got := feedBurst(rx, &now, f2); string(got) != string(p2) {
-		t.Fatalf("new burst got %q", got)
-	}
-	fresh := replyAPP(t, rx, proto.FrameACK)
-	if fresh.APP {
-		t.Fatal("new burst reply kept the earlier APP")
-	}
-
-	rx.txPCM = nil
-	rx.appSig = true
-	rx.handleFSKFrame(phy.FSKCtrlEvent{
-		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Start: 4000, Score: 0.2,
-		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortSTATUS, Session: 9, Turn: int(rx.turnN), Gear: 3}},
-	})
-	st := replyAPP(t, rx, proto.FrameACK)
-	if !st.APP {
-		t.Fatal("STATUS answer did not use the current APP")
+	if cf := replyAPP(t, rx, proto.FrameACK); cf.APP {
+		t.Fatal("resent burst kept APP on after APPSIG off")
 	}
 
 	now = time.Unix(2000, 0)
-	nakRX := dataListener(&now)
-	held := []byte("app-nak-held")
-	missing := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 1}, held)
-	nakRX.appSig = true
-	if got := feedBurst(nakRX, &now, missing); string(got) != string(held) {
-		t.Fatalf("partial burst got %q", got)
+	rev := dataListener(&now)
+	rev.appSig = false
+	if got := feedBurst(rev, &now, frame); string(got) != string(p) {
+		t.Fatalf("reverse first burst got %q", got)
 	}
-	nak := replyAPP(t, nakRX, proto.FrameNAK)
-	if !nak.APP {
-		t.Fatal("NAK reply APP was off")
-	}
-	nakRX.txPCM = nil
-	nakRX.appSig = false
-	feedBurst(nakRX, &now, missing)
-	nakAgain := replyAPP(t, nakRX, proto.FrameNAK)
-	if nakAgain.APP {
-		t.Fatal("resend after a NAK kept the original APP")
+	if cf := replyAPP(t, rev, proto.FrameACK); cf.APP {
+		t.Fatal("reply with APPSIG off had APP on")
 	}
 
-	now = time.Unix(3000, 0)
-	turnRX := dataListener(&now)
-	turnRX.appSig = true
-	if got := feedBurst(turnRX, &now, f1); string(got) != string(p1) {
-		t.Fatalf("turn-change setup got %q", got)
+	rev.txPCM = nil
+	rev.appSig = true
+	if got := feedBurst(rev, &now, frame); len(got) != 0 {
+		t.Fatalf("reverse resent burst delivered again: %q", got)
 	}
-	if cf := replyAPP(t, turnRX, proto.FrameACK); !cf.APP {
-		t.Fatal("turn-change setup APP was off")
-	}
-	turnRX.setTurn(turnHolder)
-	turnRX.setTurn(turnListener)
-	turnRX.txPCM = nil
-	turnRX.appSig = false
-	feedBurst(turnRX, &now, f1)
-	afterTurn := replyAPP(t, turnRX, proto.FrameACK)
-	if afterTurn.APP {
-		t.Fatal("resend after a turn change kept the original APP")
+	if cf := replyAPP(t, rev, proto.FrameACK); !cf.APP {
+		t.Fatal("resent burst kept APP off after APPSIG on")
 	}
 }
 

@@ -352,7 +352,6 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	}
 	if fresh {
 		e.noteHostRX()
-		e.rxBurstAllDelivered = false
 	}
 	e.rxBurstKnown = true
 	e.rxBurstDecoded = true
@@ -569,7 +568,6 @@ func (e *Engine) startBurstRX() {
 		return
 	}
 	e.rxBurstActive = true
-	e.rxBurstAllDelivered = true
 	e.rxFirstExpect = e.rxSeq + 1
 	e.rxBurstHeld = map[byte]bool{}
 	for seq := range e.rxHold {
@@ -966,7 +964,6 @@ func (e *Engine) clearBurstRX() {
 	e.rxOpen = false
 	e.rxBurstKnown = false
 	e.rxBurstDecoded = false
-	e.rxBurstAllDelivered = false
 	e.rxBurstActive = false
 	e.rxBurstList = nil
 	e.rxBurstHeld = nil

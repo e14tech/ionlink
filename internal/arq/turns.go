@@ -42,9 +42,6 @@ func (e *Engine) samplesNow() int64 {
 }
 
 func (e *Engine) setTurn(t turnState) {
-	if e.turn != t {
-		e.lastReplyOK = false
-	}
 	e.turn = t
 	switch t {
 	case turnHolder:
@@ -394,12 +391,10 @@ func (e *Engine) answerSTATUS(cf ctrlFrame) {
 	if len(e.txData) > 0 {
 		typ = proto.FrameBREAK
 	}
-	e.statusAnswer = true
 	e.queueTurnaroundReply(ctrlFrame{
 		Type: byte(typ), Session: e.session, Seq: base, SACK: sack,
 		SNR: int(e.snr), Gear: byte(rec),
 	})
-	e.statusAnswer = false
 	e.clearAfterReply()
 }
 
