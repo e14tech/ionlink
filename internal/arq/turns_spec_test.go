@@ -144,24 +144,27 @@ func TestSpec01LoseTurnFrames(t *testing.T) {
 	pay := payloadN(36, 1)
 	l.e[0].Write(pay)
 	waitExact(t, l, 1, pay, 20)
+	// Drop the new holder's first 2 transmissions after OVER (ACK_OVER, then
+	// its 5 s idle STATUS per spec lines 48, 51, 63, 75), then require the
+	// repeated OVER and completed handoff.
 	dropped := 0
 	l.drop = func(from, n int) bool {
-		if from == 1 && dropped < 2 && len(l.pcm[1]) > 0 {
-			if cf, ok := phy.DecodeControl(l.pcm[1]); ok && cf.Type == proto.FrameACKOVER {
-				dropped++
-				return true
-			}
+		if from == 1 && dropped < 2 && countFrom(l, 0, proto.FrameOVER) > 0 && len(l.pcm[1]) > 0 {
+			dropped++
+			return true
 		}
 		return false
 	}
-	waitUntil(t, l, 25, func() bool { return dropped == 2 && countFrom(l, 0, proto.FrameOVER) >= 3 })
+	waitUntil(t, l, 35, func() bool {
+		return dropped == 2 && countFrom(l, 0, proto.FrameOVER) >= 2 && l.e[0].turn == turnListener && l.e[1].turn == turnHolder
+	})
 	if dropped != 2 {
-		t.Fatalf("dropped ACK_OVER %d times, want 2", dropped)
+		t.Fatalf("dropped new holder transmissions %d times, want 2", dropped)
 	}
-	if l.e[0].turn == turnHolder && l.e[1].turn == turnHolder {
-		t.Fatal("both stations hold the turn after the lost ACK_OVER")
+	if l.e[0].turn != turnListener || l.e[1].turn != turnHolder {
+		t.Fatalf("handoff did not finish: turns %v / %v", l.e[0].turn, l.e[1].turn)
 	}
-	if countFrom(l, 0, proto.FrameOVER) < 3 {
+	if countFrom(l, 0, proto.FrameOVER) < 2 {
 		t.Fatal("OVER was not repeated after lost ACK_OVER")
 	}
 
@@ -211,6 +214,13 @@ func TestSpec01LoseTurnFrames(t *testing.T) {
 					}
 					return false
 				}
+				if name == "ACK_OVER" {
+					if from == 1 && countFrom(l3, 0, proto.FrameOVER) > 0 {
+						dropped++
+						return true
+					}
+					return false
+				}
 				if cf.Type == typ {
 					dropped++
 					return true
@@ -224,11 +234,14 @@ func TestSpec01LoseTurnFrames(t *testing.T) {
 			} else {
 				l3.e[0].Write(pay3)
 			}
-			waitUntil(t, l3, 30, func() bool { return dropped == nDrop })
+			waitUntil(t, l3, 35, func() bool { return dropped == nDrop })
 			if dropped != nDrop {
 				t.Fatalf("%s dropped %d, want %d", name, dropped, nDrop)
 			}
 			l3.drop = nil
+			if name == "ACK_OVER" {
+				waitUntil(t, l3, 20, func() bool { return l3.e[0].turn == turnListener && l3.e[1].turn == turnHolder })
+			}
 			if name == "BREAK" {
 				waitExact(t, l3, 0, pay3, 25)
 			}
@@ -339,6 +352,33 @@ func TestSpec04MissedNewHolderDataThenStatus(t *testing.T) {
 	}
 	l.drop = nil
 	waitExact(t, l, 0, pay, 40)
+
+	// Short gear 1 case: repeated OVER counts through handleNoAnswer (steps
+	// down 1 -> 0 per spec line 105, ignores gear carried in OVER, no STATUS).
+	now := time.Unix(1000, 0)
+	e := liveEngine(&now, "KE0BBB", 9, nil)
+	e.cfg.IdleLimit = -1
+	e.state, e.session = StateConnected, 9
+	e.setTurn(turnHolder)
+	e.turnN = 1
+	e.ForceGear(1)
+	e.Write(payloadN(20, 4))
+	_ = e.PullTX()
+	e.NoteTXDone()
+	e.handleNoAnswer() // 1st unanswered try
+	if e.Gear() != 1 {
+		t.Fatalf("gear after 1st try = %d, want 1", e.Gear())
+	}
+	e.handleOVER(phy.ControlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 5, Extra: proto.ProtoVersion})
+	if e.Gear() != 0 {
+		t.Fatalf("gear after repeated OVER on gear 1 = %d, want 0 (must step down, not adopt OVER gear)", e.Gear())
+	}
+	if e.awaitStatus {
+		t.Fatal("gear 1 repeated OVER should step down and resend data, not queue STATUS")
+	}
+	if e.State() != StateConnected || len(e.txPCM) == 0 {
+		t.Fatalf("expected connected resend after gear 1 step-down, state=%s txPCM=%d", e.State(), len(e.txPCM))
+	}
 }
 
 // T13: fails if the last ACK is lost and the next data burst is re-cut, or if gear 0 was never named.
@@ -741,7 +781,19 @@ func TestSpec13IdleHourAndIdleLimit(t *testing.T) {
 		return false
 	}
 	start := l2.now
-	waitUntil(t, l2, 40, func() bool { return l2.e[0].State() == StateDisc })
+	holder1 := false
+	waitUntil(t, l2, 40, func() bool {
+		if l2.e[1].turn == turnHolder {
+			holder1 = true
+		}
+		return l2.e[0].State() == StateDisc
+	})
+	if !holder1 {
+		t.Fatal("station 1 never held the turn before idle hang-up")
+	}
+	if countFrom(l2, 1, proto.FrameDISC) == 0 {
+		t.Fatal("holder (station 1) did not send DISC at its idle limit")
+	}
 	if lostPoll == 0 {
 		t.Fatal("short idle run lost no poll")
 	}
@@ -1274,13 +1326,21 @@ func TestFalseLocksPauseWaitAtMost6s(t *testing.T) {
 		t.Fatal("no burst")
 	}
 	a.NoteTXDone()
+	// Alternate active false locks (~1.2 s) with brief quiet gaps (~0.15 s):
+	// an active lock still blocks sending (fix1 line 12), while the wait pause
+	// is capped at 6 s so the resend fires in a gap once wait + 6 s + jitter elapses.
 	start := now
 	resent := time.Duration(0)
-	for i := 0; i < 500; i++ {
-		a.setRXLock(true)
+	for i := 0; i < 550; i++ {
+		inLock := (i % 45) < 40
+		a.setRXLock(inLock)
 		a.PushRX(make([]float64, 360))
 		now = now.Add(30 * time.Millisecond)
-		if tx := a.PullTX(); len(tx) > 0 {
+		tx := a.PullTX()
+		if inLock && a.rxLockHolding() && len(tx) > 0 {
+			t.Fatalf("transmitted during an active lock at %s", now.Sub(start))
+		}
+		if len(tx) > 0 {
 			resent = now.Sub(start)
 			break
 		}
