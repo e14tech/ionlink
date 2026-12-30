@@ -25,7 +25,13 @@ type Block struct {
 
 // Frame is the set of block readings from one received frame. Failed is
 // set by the caller when the frame did not decode.
+//
+// ExpectedBlocks is optional. Callers set it to the number of blocks the
+// frame would normally produce. When a failed frame has no valid block,
+// the tracker substitutes that many low readings, at least one, subject
+// to the 512-reading burst cap.
 type Frame struct {
-	Failed bool // frame did not decode; set by the caller if the estimator was given no decode result
-	Blocks []Block
+	Failed         bool // frame did not decode; set by the caller if the estimator was given no decode result
+	ExpectedBlocks int  // blocks the frame would normally produce; used when a failed frame has no valid block
+	Blocks         []Block
 }

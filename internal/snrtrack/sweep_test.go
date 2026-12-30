@@ -64,8 +64,8 @@ func sweepHistoryStats(chName string, pct float64, seed int64) (meanB, meanS, lo
 			tr.AddBurst(burstSNR(int64(10+b), true, snr...))
 		}
 		s := tr.Summary(20)
-		trueMean := meanLinearDB(fadeTrue)
-		trueLow := percentileDB(fadeTrue, pct)
+		trueMean := refMeanLinearDB(fadeTrue)
+		trueLow := refPercentileDB(fadeTrue, pct)
 		trueFade := math.Max(0, trueMean-trueLow)
 		meanE = append(meanE, s.MeanDB-trueMean)
 		lowE = append(lowE, s.LowDB-trueLow)
@@ -167,6 +167,50 @@ func sweepRecovery(delta, blend float64) (climb, down float64) {
 		downN += float64(steps)
 	}
 	return climbN / trials, downN / trials
+}
+
+func refPercentileDB(vals []float64, p float64) float64 {
+	n := len(vals)
+	if n == 0 {
+		return 0
+	}
+	cp := append([]float64(nil), vals...)
+	for i := 1; i < n; i++ {
+		x := cp[i]
+		j := i
+		for j > 0 && cp[j-1] > x {
+			cp[j] = cp[j-1]
+			j--
+		}
+		cp[j] = x
+	}
+	if n == 1 {
+		return cp[0]
+	}
+	idx := p * float64(n-1)
+	i := int(idx)
+	var v float64
+	if i >= n-1 {
+		v = cp[n-1]
+	} else {
+		frac := idx - float64(i)
+		v = cp[i]*(1-frac) + cp[i+1]*frac
+	}
+	if n >= 3 && v < cp[1] {
+		return cp[1]
+	}
+	return v
+}
+
+func refMeanLinearDB(vals []float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, db := range vals {
+		sum += math.Pow(10, db/10)
+	}
+	return 10 * math.Log10(sum/float64(len(vals)))
 }
 
 func meanOf(v []float64) float64 {

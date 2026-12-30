@@ -145,13 +145,29 @@ func TestFailedFramesSubstitutionAndMissedBurst(t *testing.T) {
 	}
 	trMiss := mustTracker(t, DefaultConfig())
 	trMiss.AddBurst(burstSNR(10, true, 10, 10, 10, 10))
-	trMiss.AddBurst(Burst{End: 20, Frames: []Frame{{Failed: true}, {Failed: true}}})
+	trMiss.AddBurst(Burst{End: 20, Frames: []Frame{{Failed: true}}})
+	sMiss := trMiss.Summary(20)
+	if sMiss.Substituted != 1 || sMiss.LowDB >= 10 {
+		t.Fatalf("one missed burst in a short window should pull LowDB: %+v", sMiss)
+	}
 	ladder := []Gear{
 		{Name: "slow", MinDB: -5, BW500: true},
 		{Name: "mid", MinDB: 4, BW500: true},
 	}
 	if ch := trMiss.Choose(ladder, 500, "mid", 20); ch.Gear.Name != "slow" {
 		t.Fatalf("fully missed burst should downshift: %+v", ch)
+	}
+
+	trW := mustTracker(t, DefaultConfig())
+	trW.AddBurst(burstSNR(10, true, 11, 11))
+	trW.AddBurst(burstSNR(20, true, 11, 11))
+	trW.AddBurst(Burst{End: 30, Frames: []Frame{{Failed: true}}})
+	sw := trW.Summary(30)
+	if sw.Blocks+sw.Substituted < 3 || sw.Blocks+sw.Substituted > 7 {
+		t.Fatalf("window size %d", sw.Blocks+sw.Substituted)
+	}
+	if sw.LowDB >= 11 {
+		t.Fatalf("substituted lowest reading was clamped away: %+v", sw)
 	}
 
 	tr := mustTracker(t, DefaultConfig())
@@ -281,8 +297,12 @@ func TestRecoveryBlendAndStepDown(t *testing.T) {
 		t.Fatalf("recovery should climb exactly one gear: %+v", ch)
 	}
 	ch2 := tr.Choose(ladder, 2300, "g1", 30)
-	if ch2.Recovery || ch2.Gear.Name != "g1" {
-		t.Fatalf("second Choose climbed again: %+v", ch2)
+	if ch2.Gear.Name != ch.Gear.Name || ch2.Recovery != ch.Recovery {
+		t.Fatalf("second Choose changed the result: first %+v second %+v", ch, ch2)
+	}
+	ch3 := tr.Choose(ladder, 2300, "g2", 30)
+	if ch3.Gear.Name != "g2" {
+		t.Fatalf("fed-back gear changed on repeat Choose: %+v", ch3)
 	}
 
 	// Exact threshold: newest 4 dB, pooled stays near 1 dB, delta default 3.
@@ -396,6 +416,145 @@ func TestRecoveryBlendAndStepDown(t *testing.T) {
 	tr.AddBurst(Burst{End: 30})
 	if tr.Summary(30).Recovery {
 		t.Fatal("empty newer burst should disable recovery")
+	}
+}
+
+func TestExpectedBlocksMissedBurstLowersGear(t *testing.T) {
+	tr := mustTracker(t, DefaultConfig())
+	high := make([]float64, 18)
+	for i := range high {
+		high[i] = 12
+	}
+	tr.AddBurst(burstSNR(10, true, high...))
+	tr.AddBurst(burstSNR(20, true, high...))
+	tr.AddBurst(Burst{
+		End:    30,
+		Frames: []Frame{{Failed: true, ExpectedBlocks: 18}},
+	})
+	s := tr.Summary(30)
+	if s.Substituted != 18 {
+		t.Fatalf("substituted %d want 18", s.Substituted)
+	}
+	ladder := []Gear{
+		{Name: "slow", MinDB: -5, BW2300: true},
+		{Name: "mid", MinDB: 4, BW2300: true},
+	}
+	ch := tr.Choose(ladder, 2300, "mid", 30)
+	if ch.Gear.Name != "slow" {
+		t.Fatalf("18 substituted readings should lower the gear: %+v summary %+v", ch, s)
+	}
+}
+
+func TestRecoveryHoldMultiBurstAndRelease(t *testing.T) {
+	ladder := []Gear{
+		{Name: "g0", MinDB: -8, BW2300: true},
+		{Name: "g1", MinDB: 0, BW2300: true},
+		{Name: "g2", MinDB: 6, BW2300: true},
+		{Name: "g3", MinDB: 12, BW2300: true},
+	}
+	bad := make([]float64, 18)
+	for i := range bad {
+		bad[i] = 1
+	}
+	good := []float64{16, 16}
+
+	tr := mustTracker(t, DefaultConfig())
+	tr.AddBurst(burstSNR(10, true, bad...))
+	tr.AddBurst(burstSNR(20, true, bad...))
+	cur := "g1"
+	tr.AddBurst(burstSNR(30, true, good...))
+	ch := tr.Choose(ladder, 2300, cur, 30)
+	if !ch.Recovery || ch.Gear.Name != "g2" {
+		t.Fatalf("first recovery climb: %+v", ch)
+	}
+	cur = ch.Gear.Name
+	repeat := tr.Choose(ladder, 2300, cur, 30)
+	if repeat.Gear.Name != cur {
+		t.Fatalf("repeat Choose changed held gear: %+v", repeat)
+	}
+
+	tr.AddBurst(burstSNR(40, true, good...))
+	ch = tr.Choose(ladder, 2300, cur, 40)
+	if ch.Gear.Name == "g1" || ch.Gear.Name == "g0" {
+		t.Fatalf("hold released too early, downshifted to %+v summary %+v", ch, tr.Summary(40))
+	}
+	if ch.Gear.Name != "g2" && ch.Gear.Name != "g3" {
+		t.Fatalf("held climb: %+v", ch)
+	}
+	if ch.Recovery && ch.Gear.Name != "g3" {
+		t.Fatalf("second recovery step should be one gear: %+v", ch)
+	}
+	cur = ch.Gear.Name
+	again := tr.Choose(ladder, 2300, cur, 40)
+	if again.Gear.Name != cur {
+		t.Fatalf("same burst climbed twice: %+v", again)
+	}
+
+	// Release: newest unclean.
+	tr.AddBurst(Burst{End: 50, Clean: false, Frames: []Frame{{Failed: true, ExpectedBlocks: 2, Blocks: []Block{{SNRDB: 16, Valid: true}}}}})
+	ch = tr.Choose(ladder, 2300, cur, 50)
+	if ch.Gear.Name == cur && tr.Summary(50).LowDB < 6 {
+		// unclean newest must drop the hold so pooled downshift can apply
+		if ch.Gear.Name != "g0" && ch.Gear.Name != "g1" {
+			t.Fatalf("unclean newest should release hold: %+v summary %+v", ch, tr.Summary(50))
+		}
+	}
+
+	// Release: newest below current MinDB.
+	tr = mustTracker(t, DefaultConfig())
+	tr.AddBurst(burstSNR(10, true, bad...))
+	tr.AddBurst(burstSNR(20, true, bad...))
+	tr.AddBurst(burstSNR(30, true, good...))
+	ch = tr.Choose(ladder, 2300, "g1", 30)
+	cur = ch.Gear.Name
+	tr.AddBurst(burstSNR(40, true, 1, 1))
+	ch = tr.Choose(ladder, 2300, cur, 40)
+	if ch.Gear.Name != "g0" && ch.Gear.Name != "g1" {
+		t.Fatalf("newest below MinDB should release hold: %+v", ch)
+	}
+
+	// Release: pooled LowDB supports the held gear.
+	tr = mustTracker(t, DefaultConfig())
+	tr.AddBurst(burstSNR(10, true, bad...))
+	tr.AddBurst(burstSNR(20, true, bad...))
+	tr.AddBurst(burstSNR(30, true, good...))
+	ch = tr.Choose(ladder, 2300, "g1", 30)
+	cur = ch.Gear.Name
+	for i, end := range []int64{40, 50, 60} {
+		tr.AddBurst(burstSNR(end, true, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16))
+		ch = tr.Choose(ladder, 2300, cur, end)
+		cur = ch.Gear.Name
+		_ = i
+	}
+	if tr.Summary(60).LowDB < 6 {
+		t.Fatalf("pooled LowDB should now support g2: %+v", tr.Summary(60))
+	}
+	if cur != "g2" && cur != "g3" {
+		t.Fatalf("after pooled support gear %s", cur)
+	}
+
+	// Reset clears the hold.
+	tr = mustTracker(t, DefaultConfig())
+	tr.AddBurst(burstSNR(10, true, bad...))
+	tr.AddBurst(burstSNR(20, true, bad...))
+	tr.AddBurst(burstSNR(30, true, good...))
+	_ = tr.Choose(ladder, 2300, "g1", 30)
+	tr.Reset()
+	if tr.holdGear != "" {
+		t.Fatal("reset left hold")
+	}
+
+	// Expiry clears the hold.
+	cfg := DefaultConfig()
+	cfg.MaxAge = 15
+	tr = mustTracker(t, cfg)
+	tr.AddBurst(burstSNR(10, true, bad...))
+	tr.AddBurst(burstSNR(20, true, bad...))
+	tr.AddBurst(burstSNR(30, true, good...))
+	_ = tr.Choose(ladder, 2300, "g1", 30)
+	_ = tr.Summary(50)
+	if tr.holdGear != "" {
+		t.Fatal("expiry left hold")
 	}
 }
 

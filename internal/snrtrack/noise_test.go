@@ -298,6 +298,26 @@ func TestNoiseBandwidthIndependenceCapacityExpiryReset(t *testing.T) {
 	}
 }
 
+func TestNoiseExpireBeforeOutlierCheck(t *testing.T) {
+	rng := rand.New(rand.NewSource(31))
+	n := NewNoiseTracker()
+	var start int64
+	for c := 0; c < 8; c++ {
+		n.AddGap(gaussChunk(rng, 0.05), start, true)
+		start += noiseChunkSamples
+	}
+	late := start + noiseMaxAge + noiseChunkSamples
+	n.AddGap(gaussChunk(rng, 0.4), late, true)
+	got := n.Snapshot(500, late+noiseChunkSamples)
+	if !got.Valid {
+		t.Fatal("expired quiet history should not reject the new chunk")
+	}
+	want := (0.4 * 0.4) / 6000
+	if math.Abs(10*math.Log10(got.Density/want)) > 1.0 {
+		t.Fatalf("stale history affected density %.4g want %.4g", got.Density, want)
+	}
+}
+
 func TestNoiseSustainedIncreaseAndJumpReject(t *testing.T) {
 	rng := rand.New(rand.NewSource(15))
 	n := NewNoiseTracker()

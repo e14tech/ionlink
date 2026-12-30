@@ -172,6 +172,7 @@ func (n *NoiseTracker) finishChunk(samples []float64, start int64) {
 
 func (n *NoiseTracker) tryStore(bwHz int, samples []float64, end int64, power float64) {
 	hist := n.history(bwHz)
+	*hist = expireChunks(*hist, end)
 	if n.jumpReject(*hist, power) {
 		return
 	}

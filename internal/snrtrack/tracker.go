@@ -116,6 +116,10 @@ type Tracker struct {
 	ctrlAt        int64
 	recoveryUsed  bool
 	newestUnclean bool
+	holdGear      string
+	holdMinDB     float64
+	haveChoice    bool
+	lastChoice    Choice
 }
 
 // New builds a tracker. Invalid configs are rejected: window < 1,
@@ -158,6 +162,7 @@ func (t *Tracker) AddBurst(b Burst) {
 		return
 	}
 	t.recoveryUsed = false
+	t.haveChoice = false
 	sb := storeBurst(b)
 	if len(sb.readings) == 0 {
 		t.newestUnclean = true
@@ -233,6 +238,8 @@ func (t *Tracker) Reset() {
 	t.ctrlAt = 0
 	t.recoveryUsed = false
 	t.newestUnclean = false
+	t.clearHold()
+	t.haveChoice = false
 }
 
 // Choose selects a gear from the caller-supplied active ladder. ladder is
@@ -250,6 +257,9 @@ func (t *Tracker) Choose(ladder []Gear, bwHz int, current string, now int64) Cho
 	if len(allowed) == 0 {
 		return Choice{}
 	}
+	if t.haveChoice {
+		return t.lastChoice
+	}
 	sum := t.Summary(now)
 	if !sum.Valid {
 		return Choice{}
@@ -257,28 +267,37 @@ func (t *Tracker) Choose(ladder []Gear, bwHz int, current string, now int64) Cho
 	direct := pickDirect(allowed, sum.LowDB)
 	curIdx := indexGear(allowed, current)
 	if current == "" || curIdx < 0 {
-		return Choice{Valid: true, Gear: direct, Candidate: direct}
+		out := Choice{Valid: true, Gear: direct, Candidate: direct}
+		t.rememberChoice(out)
+		return out
 	}
 	cur := allowed[curIdx]
+	holding := t.holdActive(allowed, cur, now)
 	normal := cur
 	if gearIndex(allowed, direct.Name) > curIdx {
 		normal = pickUpshift(allowed, curIdx, sum.LowDB, t.cfg.HysteresisDB)
 	} else if gearIndex(allowed, direct.Name) < curIdx {
-		if t.allowDownshift(cur, now) {
+		if holding {
+			normal = cur
+		} else if t.allowDownshift(cur, now) {
 			normal = direct
 		}
 	}
 	out := Choice{Valid: true, Gear: normal, Candidate: direct}
 	if gearIndex(allowed, normal.Name) < curIdx {
+		t.rememberChoice(out)
 		return out
 	}
 	if gearIndex(allowed, normal.Name) > curIdx {
+		t.rememberChoice(out)
 		return out
 	}
 	if t.recoveryUsed || !sum.Recovery {
+		t.rememberChoice(out)
 		return out
 	}
 	if curIdx+1 >= len(allowed) {
+		t.rememberChoice(out)
 		return out
 	}
 	next := allowed[curIdx+1]
@@ -286,8 +305,52 @@ func (t *Tracker) Choose(ladder []Gear, bwHz int, current string, now int64) Cho
 		out.Gear = next
 		out.Recovery = true
 		t.recoveryUsed = true
+		t.holdGear = next.Name
+		t.holdMinDB = next.MinDB
 	}
+	t.rememberChoice(out)
 	return out
+}
+
+func (t *Tracker) rememberChoice(c Choice) {
+	t.lastChoice = c
+	t.haveChoice = true
+}
+
+func (t *Tracker) clearHold() {
+	t.holdGear = ""
+	t.holdMinDB = 0
+}
+
+func (t *Tracker) holdActive(allowed []Gear, cur Gear, now int64) bool {
+	if t.holdGear == "" {
+		return false
+	}
+	t.expire(now)
+	if t.newestUnclean || len(t.bursts) == 0 {
+		t.clearHold()
+		return false
+	}
+	newest := t.bursts[len(t.bursts)-1]
+	if !newest.clean || newest.substituted > 0 || newest.fallback || len(newest.valid) < 1 {
+		t.clearHold()
+		return false
+	}
+	ns := summarizeReadings([]storedBurst{newest}, t.cfg.Percentile, false, 0, 0)
+	if !ns.Valid || ns.LowDB < cur.MinDB {
+		t.clearHold()
+		return false
+	}
+	pool := summarizeReadings(t.bursts, t.cfg.Percentile, false, 0, 0)
+	if pool.Valid && pool.LowDB >= t.holdMinDB {
+		t.clearHold()
+		return false
+	}
+	if indexGear(allowed, t.holdGear) < 0 {
+		t.clearHold()
+		return false
+	}
+	return true
 }
 
 func (t *Tracker) expire(now int64) {
@@ -303,10 +366,14 @@ func (t *Tracker) expire(now int64) {
 	}
 	if len(kept) == 0 {
 		t.bursts = nil
+		t.clearHold()
+		t.haveChoice = false
 		return
 	}
 	if len(kept) != len(t.bursts) {
 		t.bursts = append([]storedBurst(nil), kept...)
+		t.clearHold()
+		t.haveChoice = false
 	}
 }
 
@@ -372,7 +439,7 @@ func storeBurst(b Burst) storedBurst {
 		}
 		if remain == 0 && i > 0 {
 			for j := 0; j < i; j++ {
-				capped[j] = Frame{Failed: frames[j].Failed}
+				capped[j] = Frame{Failed: frames[j].Failed, ExpectedBlocks: frames[j].ExpectedBlocks}
 			}
 			break
 		}
@@ -398,8 +465,28 @@ func storeBurst(b Burst) storedBurst {
 			if b.ThresholdValid && finite(b.ThresholdDB) {
 				db = clampSNR(b.ThresholdDB - substMarginDB)
 			}
-			sb.readings = append(sb.readings, reading{db: db, substituted: true})
-			sb.substituted++
+			n := f.ExpectedBlocks
+			if n < 1 {
+				n = 1
+			}
+			for i := 0; i < n; i++ {
+				sb.readings = append(sb.readings, reading{db: db, substituted: true})
+				sb.substituted++
+			}
+		}
+	}
+	if len(sb.readings) > maxBlocksPerBurst {
+		sb.readings = append([]reading(nil), sb.readings[len(sb.readings)-maxBlocksPerBurst:]...)
+		sb.valid = sb.valid[:0]
+		sb.substituted = 0
+		for _, r := range sb.readings {
+			if r.substituted {
+				sb.substituted++
+				continue
+			}
+			if !r.fallback {
+				sb.valid = append(sb.valid, r.db)
+			}
 		}
 	}
 	if anyFailed {
@@ -426,7 +513,7 @@ func copyFrames(in []Frame) []Frame {
 	}
 	out := make([]Frame, len(in))
 	for i, f := range in {
-		out[i] = Frame{Failed: f.Failed}
+		out[i] = Frame{Failed: f.Failed, ExpectedBlocks: f.ExpectedBlocks}
 		if f.Blocks != nil {
 			out[i].Blocks = append([]Block(nil), f.Blocks...)
 		}
@@ -435,13 +522,15 @@ func copyFrames(in []Frame) []Frame {
 }
 
 func summarizeReadings(bursts []storedBurst, percentile float64, recovery bool, newestLow, blend float64) Summary {
-	var gear []float64
+	var gear []reading
+	var gearDB []float64
 	var valid []float64
 	subst := 0
 	blocks := 0
 	for _, b := range bursts {
 		for _, r := range b.readings {
-			gear = append(gear, r.db)
+			gear = append(gear, r)
+			gearDB = append(gearDB, r.db)
 			if r.substituted {
 				subst++
 				continue
@@ -456,12 +545,12 @@ func summarizeReadings(bursts []storedBurst, percentile float64, recovery bool, 
 	if len(gear) == 0 {
 		return Summary{}
 	}
-	low := percentileDB(gear, percentile)
+	low := percentileReadings(gear, percentile)
 	meanSrc := valid
 	if len(meanSrc) == 0 {
 		// No decoded block remains: fall back to the gear readings so a
 		// substituted or fallback-only burst can still be reported.
-		meanSrc = gear
+		meanSrc = gearDB
 	}
 	mean := meanLinearDB(meanSrc)
 	fadeSrc := valid
@@ -492,23 +581,40 @@ func summarizeReadings(bursts []storedBurst, percentile float64, recovery bool, 
 }
 
 func percentileDB(vals []float64, p float64) float64 {
+	rs := make([]reading, len(vals))
+	for i, db := range vals {
+		rs[i] = reading{db: db}
+	}
+	return percentileReadings(rs, p)
+}
+
+func percentileReadings(vals []reading, p float64) float64 {
 	n := len(vals)
 	if n == 0 {
 		return 0
 	}
-	cp := append([]float64(nil), vals...)
-	sort.Float64s(cp)
+	cp := append([]reading(nil), vals...)
+	sort.Slice(cp, func(i, j int) bool { return cp[i].db < cp[j].db })
+	sorted := make([]float64, n)
+	for i, r := range cp {
+		sorted[i] = r.db
+	}
 	if n == 1 {
-		return cp[0]
+		return sorted[0]
 	}
 	idx := p * float64(n-1)
 	i := int(idx)
+	var v float64
 	if i >= n-1 {
-		return clampSmallN(cp, cp[n-1])
+		v = sorted[n-1]
+	} else {
+		frac := idx - float64(i)
+		v = sorted[i]*(1-frac) + sorted[i+1]*frac
 	}
-	frac := idx - float64(i)
-	v := cp[i]*(1-frac) + cp[i+1]*frac
-	return clampSmallN(cp, v)
+	if cp[0].substituted {
+		return v
+	}
+	return clampSmallN(sorted, v)
 }
 
 func clampSmallN(sorted []float64, v float64) float64 {
