@@ -3,6 +3,7 @@ package sync
 import (
 	"math"
 	"sort"
+	"sync"
 
 	"github.com/e14tech/ionlink/internal/dsp"
 	"github.com/e14tech/ionlink/internal/proto"
@@ -351,7 +352,13 @@ func snrCarrierGuard(sp snrSpectrum, bins []int) (noise float64, carriers []snrH
 	if leak < 1 {
 		leak = 1
 	}
+	// Widen only from the original peaks. Inserting neighbors into the
+	// same map while ranging over it can spread the exclusion further.
+	peaks := make([]int, 0, len(marked))
 	for k := range marked {
+		peaks = append(peaks, k)
+	}
+	for _, k := range peaks {
 		for d := -leak; d <= leak; d++ {
 			nb := k + d
 			if !alive[nb] {
@@ -452,7 +459,54 @@ func snrSavedRanges(saved PreBurstNoise) (blocks, carriers []snrHzRange) {
 	return blocks, carriers
 }
 
-func snrIntegrateSignal(sp snrSpectrum, bw int, blocks []snrHzRange, carriers []snrHzRange, noiseDens float64) (signal float64, ok bool) {
+type snrChirpKey struct {
+	bw, span, n int
+	cfoDeci     int
+}
+
+var (
+	snrChirpMu    sync.Mutex
+	snrChirpCache = map[snrChirpKey]snrSpectrum{}
+)
+
+func snrReferenceChirp(bw, span, nfft int, cfo float64) snrSpectrum {
+	key := snrChirpKey{bw: bw, span: span, n: nfft, cfoDeci: int(math.Round(cfo * 10))}
+	snrChirpMu.Lock()
+	if sp, ok := snrChirpCache[key]; ok {
+		snrChirpMu.Unlock()
+		return sp
+	}
+	snrChirpMu.Unlock()
+	var chirp []float64
+	if span >= proto.CtrlChirpSamples {
+		chirp = DoublePreambleBW(1, bw)
+	} else {
+		chirp = PreambleBW(1, bw)
+	}
+	if cfo != 0 {
+		chirp = ApplyCFOCorrection(chirp, cfo)
+	}
+	if len(chirp) > span {
+		chirp = chirp[:span]
+	}
+	sp := snrOneSidedDensity(chirp)
+	snrChirpMu.Lock()
+	snrChirpCache[key] = sp
+	snrChirpMu.Unlock()
+	return sp
+}
+
+func snrChirpEnergy(sp snrSpectrum, bins []int) float64 {
+	var e float64
+	for _, k := range bins {
+		if k >= 0 && k < len(sp.density) {
+			e += sp.density[k] * sp.binHz
+		}
+	}
+	return e
+}
+
+func snrIntegrateSignal(sp snrSpectrum, bw, span int, cfo float64, blocks []snrHzRange, carriers []snrHzRange, noiseDens float64) (signal float64, ok bool, usable bool) {
 	sigLo, sigHi := snrSignalBand(bw)
 	var cand []int
 	if len(blocks) == 0 {
@@ -473,7 +527,7 @@ func snrIntegrateSignal(sp snrSpectrum, bw int, blocks []snrHzRange, carriers []
 		}
 	}
 	if len(cand) == 0 {
-		return 0, false
+		return 0, false, true
 	}
 	var kept []int
 	for _, k := range cand {
@@ -484,19 +538,33 @@ func snrIntegrateSignal(sp snrSpectrum, bw int, blocks []snrHzRange, carriers []
 		kept = append(kept, k)
 	}
 	if len(kept) == 0 {
-		return 0, false
+		return 0, false, true
 	}
 	var power float64
 	for _, k := range kept {
 		power += sp.density[k] * sp.binHz
 	}
 	bwMeas := float64(len(kept)) * sp.binHz
-	bwBefore := float64(len(cand)) * sp.binHz
 	signal = power - noiseDens*bwMeas
-	if len(kept) < len(cand) && bwMeas > 0 {
-		signal *= bwBefore / bwMeas
+	if len(kept) < len(cand) {
+		if bw == 500 {
+			// Hann weighting concentrates 500 Hz chirp energy mid-band, so
+			// restore the excluded energy from a CFO-shifted reference chirp.
+			ref := snrReferenceChirp(bw, span, sp.n, cfo)
+			before := snrChirpEnergy(ref, cand)
+			remain := snrChirpEnergy(ref, kept)
+			if before <= 0 || remain/before < 0.5 {
+				return 0, false, false
+			}
+			signal /= remain / before
+		} else {
+			bwBefore := float64(len(cand)) * sp.binHz
+			if bwMeas > 0 {
+				signal *= bwBefore / bwMeas
+			}
+		}
 	}
-	return signal, true
+	return signal, true, true
 }
 
 func snrFinish(signal, noiseDens float64, signalOK bool) (float64, bool) {
@@ -545,7 +613,7 @@ func snrSidebandNoise(pre snrSpectrum, refBoost float64, haveBoost bool) (noise 
 
 // snrFromPreambleSpectrum estimates SNR from a bandpassed buffer.
 // samples must already have passed through dsp.RXBandpass.
-func snrFromPreambleSpectrum(samples, raw []float64, start, bw, span int, opt snrOpts) snrEstimate {
+func snrFromPreambleSpectrum(samples, raw []float64, start, bw, span int, cfo float64, opt snrOpts) snrEstimate {
 	out := snrEstimate{db: snrFloorDB}
 	if span <= 0 {
 		span = proto.ChirpSamples
@@ -642,7 +710,12 @@ func snrFromPreambleSpectrum(samples, raw []float64, start, bw, span int, opt sn
 		if haveInBand {
 			_, carriers = snrSavedRanges(inBandNoise)
 		}
-		sig, ok := snrIntegrateSignal(pre, bw, nil, carriers, sideNoise)
+		sig, ok, usable := snrIntegrateSignal(pre, bw, span, cfo, nil, carriers, sideNoise)
+		if !usable {
+			out.db = snrFloorDB
+			out.valid = false
+			return out
+		}
 		out.db, out.valid = snrFinish(sig, sideNoise, ok)
 		return out
 	}
@@ -655,7 +728,12 @@ func snrFromPreambleSpectrum(samples, raw []float64, start, bw, span int, opt sn
 		return out
 	}
 	blocks, carriers := snrSavedRanges(inBandNoise)
-	sig, ok := snrIntegrateSignal(pre, bw, blocks, carriers, inBandNoise.density)
+	sig, ok, usable := snrIntegrateSignal(pre, bw, span, cfo, blocks, carriers, inBandNoise.density)
+	if !usable {
+		out.db = snrFloorDB
+		out.valid = false
+		return out
+	}
 	out.db, out.valid = snrFinish(sig, inBandNoise.density, ok)
 	if !out.valid && inBandNoise.density*snrRefHz <= 0 {
 		out.db = snrFloorDB
@@ -668,7 +746,7 @@ func snrCompatibilityFallback(pre snrSpectrum, bw int) (float64, bool) {
 	if filtered || noise <= 0 {
 		return snrFloorDB, false
 	}
-	sig, ok := snrIntegrateSignal(pre, bw, nil, nil, noise)
+	sig, ok, _ := snrIntegrateSignal(pre, bw, proto.ChirpSamples, 0, nil, nil, noise)
 	db, valid := snrFinish(sig, noise, ok)
 	if !valid {
 		return snrFloorDB, false
@@ -684,7 +762,7 @@ func applySNR(r *Result, samples, raw []float64, opt snrOpts) {
 	if r.Double {
 		span = proto.CtrlChirpSamples
 	}
-	est := snrFromPreambleSpectrum(samples, raw, r.Offset, r.BW, span, opt)
+	est := snrFromPreambleSpectrum(samples, raw, r.Offset, r.BW, span, r.CFOHz, opt)
 	r.SNRDb = est.db
 	r.SNRValid = est.valid
 	r.PreBurstNoise = est.saved

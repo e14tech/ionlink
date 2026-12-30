@@ -217,7 +217,7 @@ func TestSNRNoFalseFilteringAWGN(t *testing.T) {
 		if !r.Found {
 			t.Fatalf("seed %d: not detected", seed)
 		}
-		est := snrFromPreambleSpectrum(bp, buf, r.Offset, 2300, proto.ChirpSamples, snrOpts{})
+		est := snrFromPreambleSpectrum(bp, buf, r.Offset, 2300, proto.ChirpSamples, r.CFOHz, snrOpts{})
 		if est.droppedBlocks != 0 {
 			t.Fatalf("seed %d: filter guard dropped %d blocks on AWGN", seed, est.droppedBlocks)
 		}
@@ -264,6 +264,94 @@ func TestSNRCarrierGuard(t *testing.T) {
 	run("filtered together", true, tones)
 }
 
+func TestSNR500InBandCarrierPositions(t *testing.T) {
+	lead := snrLeadSamples()
+	clean, start, span := makeChirpBuf(500, false, lead, 600)
+	p := chirpMeanPower(clean, start, span)
+	for _, hz := range []float64{1280, 1400, 1500, 1600, 1720} {
+		buf := append([]float64(nil), clean...)
+		addAWGN2500(buf, p, 10, rand.New(rand.NewSource(int64(hz))))
+		addCarriers(buf, []float64{hz}, 0.08)
+		r := Detect(buf, 0.10)
+		if !r.Found {
+			t.Fatalf("carrier %.0f Hz: not detected", hz)
+		}
+		if !r.SNRValid {
+			t.Fatalf("carrier %.0f Hz: SNR invalid est %.2f", hz, r.SNRDb)
+		}
+		if math.Abs(r.SNRDb-10) > 3 {
+			t.Fatalf("carrier %.0f Hz: estimate %.2f", hz, r.SNRDb)
+		}
+	}
+}
+
+func TestSNRCarrierExclusionWidthAndRepeatable(t *testing.T) {
+	lead := snrLeadSamples()
+	clean, start, span := makeChirpBuf(500, false, lead, 600)
+	p := chirpMeanPower(clean, start, span)
+	buf := append([]float64(nil), clean...)
+	addAWGN2500(buf, p, 12, rand.New(rand.NewSource(7)))
+	addCarriers(buf, []float64{1600}, 0.10)
+	bp := dsp.RXBandpass(buf)
+	gap, ok := snrGapSlice(bp, buf, start, span)
+	if !ok {
+		t.Fatal("pre-burst gap unavailable")
+	}
+	sp := snrOneSidedDensity(gap)
+	lo, hi := snrSignalBand(500)
+	blocks := snrBlockMedians(sp, lo, hi, snrInbandBlockHz)
+	meds := make([]float64, len(blocks))
+	for i, b := range blocks {
+		meds[i] = b.median
+	}
+	kept, _ := snrDropFiltered(blocks, snrMedian(meds))
+	if len(kept) == 0 {
+		kept = blocks
+	}
+	bins := snrBinsOf(kept)
+	_, carriers1, _ := snrCarrierGuard(sp, bins)
+	_, carriers2, _ := snrCarrierGuard(sp, bins)
+	if len(carriers1) == 0 {
+		t.Fatal("expected the 1600 Hz carrier to be marked")
+	}
+	if len(carriers1) != len(carriers2) {
+		t.Fatalf("carrier ranges changed across calls: %+v vs %+v", carriers1, carriers2)
+	}
+	for i := range carriers1 {
+		if carriers1[i] != carriers2[i] {
+			t.Fatalf("carrier range %d changed: %+v vs %+v", i, carriers1[i], carriers2[i])
+		}
+	}
+	vals := make([]float64, len(bins))
+	for i, k := range bins {
+		vals[i] = sp.density[k]
+	}
+	M := snrMedian(vals)
+	var peaks []float64
+	for _, k := range bins {
+		if M > 0 && sp.density[k] > snrCarrierRatio*M {
+			peaks = append(peaks, float64(k)*sp.binHz)
+		}
+	}
+	if len(peaks) == 0 {
+		t.Fatal("no original carrier peaks")
+	}
+	for _, r := range carriers1 {
+		for f := r.lo; f <= r.hi+1e-9; f += sp.binHz / 2 {
+			near := false
+			for _, pk := range peaks {
+				if math.Abs(f-pk) <= snrCarrierLeakHz+0.5*sp.binHz+1e-6 {
+					near = true
+					break
+				}
+			}
+			if !near {
+				t.Fatalf("excluded %.1f Hz is more than 25 Hz from original peaks %v (range [%.1f, %.1f])", f, peaks, r.lo, r.hi)
+			}
+		}
+	}
+}
+
 func itoaHz(f float64) string {
 	return string(rune('0'+int(f)/1000)) + string(rune('0'+(int(f)/100)%10)) + string(rune('0'+(int(f)/10)%10)) + string(rune('0'+int(f)%10))
 }
@@ -281,7 +369,7 @@ func TestSNRExactBoundaries(t *testing.T) {
 		t.Fatal("1080-sample lead: not detected")
 	}
 	bp := dsp.RXBandpass(okBuf)
-	est := snrFromPreambleSpectrum(bp, okBuf, snrNeedBefore, 500, proto.ChirpSamples, snrOpts{})
+	est := snrFromPreambleSpectrum(bp, okBuf, snrNeedBefore, 500, proto.ChirpSamples, 0, snrOpts{})
 	if !est.valid {
 		t.Fatalf("1080-sample lead: estimator at the chirp start should be valid, est %.2f", est.db)
 	}
@@ -295,7 +383,7 @@ func TestSNRExactBoundaries(t *testing.T) {
 		t.Fatal("1079-sample lead: detection should still succeed")
 	}
 	bpShort := dsp.RXBandpass(short)
-	estShort := snrFromPreambleSpectrum(bpShort, short, snrNeedBefore-1, 500, proto.ChirpSamples, snrOpts{})
+	estShort := snrFromPreambleSpectrum(bpShort, short, snrNeedBefore-1, 500, proto.ChirpSamples, 0, snrOpts{})
 	if estShort.valid {
 		t.Fatalf("1079-sample lead: 500 Hz in-band SNR should be unavailable, est %.2f", estShort.db)
 	}
@@ -437,7 +525,7 @@ func TestSNRScaleInvariantAndZeroLead(t *testing.T) {
 	p := chirpMeanPower(buf, start, span)
 	addAWGN2500(buf, p, 10, rand.New(rand.NewSource(101)))
 	bp := dsp.RXBandpass(buf)
-	base := snrFromPreambleSpectrum(bp, buf, start, 500, span, snrOpts{})
+	base := snrFromPreambleSpectrum(bp, buf, start, 500, span, 0, snrOpts{})
 	if !base.valid {
 		t.Fatalf("reference estimate invalid: %.2f", base.db)
 	}
@@ -446,7 +534,7 @@ func TestSNRScaleInvariantAndZeroLead(t *testing.T) {
 		scaled[i] = v * 0.03162277660168379 // −30 dB
 	}
 	bpScaled := dsp.RXBandpass(scaled)
-	got := snrFromPreambleSpectrum(bpScaled, scaled, start, 500, span, snrOpts{})
+	got := snrFromPreambleSpectrum(bpScaled, scaled, start, 500, span, 0, snrOpts{})
 	if !got.valid {
 		t.Fatalf("scaled estimate invalid: %.2f", got.db)
 	}
@@ -465,7 +553,7 @@ func TestSNRScaleInvariantAndZeroLead(t *testing.T) {
 		zeroLead[i] += rng.NormFloat64() * sigma
 	}
 	bpZero := dsp.RXBandpass(zeroLead)
-	est := snrFromPreambleSpectrum(bpZero, zeroLead, lead, 500, len(pre), snrOpts{})
+	est := snrFromPreambleSpectrum(bpZero, zeroLead, lead, 500, len(pre), 0, snrOpts{})
 	if est.valid {
 		t.Fatalf("zero-padded lead should be unavailable, est %.2f", est.db)
 	}

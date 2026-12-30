@@ -122,8 +122,9 @@ func snrRunLevelCase(t *testing.T, id string, bw int, double bool, gear int, chN
 	t.Helper()
 	frame := snrMakeFrame(bw, double, gear)
 	var pool []float64
-	t.Logf("%s", id)
-	t.Logf("%6s %6s %6s %8s %8s %8s", "snr", "det", "inv", "medErr", "mae", "miss")
+	var table strings.Builder
+	fmt.Fprintf(&table, "%s\n", id)
+	fmt.Fprintf(&table, "%-34s %6s %6s %6s %8s %8s %8s\n", "case", "snr", "det", "inv", "medErr", "mae", "miss")
 	for _, snr := range levels {
 		var signed, absErr []float64
 		detected, invalid, miss := 0, 0, 0
@@ -148,7 +149,7 @@ func snrRunLevelCase(t *testing.T, id string, bw int, double bool, gear int, chN
 			}
 		}
 		med := snrMedian(signed)
-		t.Logf("%6.1f %6d %6d %8.2f %8.2f %8d", snr, detected, invalid, med, snrMedian(absErr), miss)
+		fmt.Fprintf(&table, "%-34s %6.1f %6d %6d %8.2f %8.2f %8d\n", id, snr, detected, invalid, med, snrMedian(absErr), miss)
 		checked := snr+1e-9 >= -8.3
 		if checked && detected >= minDet {
 			if invalid*2 > detected {
@@ -168,7 +169,8 @@ func snrRunLevelCase(t *testing.T, id string, bw int, double bool, gear int, chN
 	if chName != "awgn" {
 		lim = 2.5
 	}
-	t.Logf("%s pooled MAE %.2f n=%d", id, mae, len(pool))
+	fmt.Fprintf(&table, "%s pooled MAE %.2f n=%d", id, mae, len(pool))
+	t.Logf("\n%s", table.String())
 	if len(pool) == 0 {
 		t.Errorf("%s pooled set is empty", id)
 		return
@@ -186,8 +188,9 @@ func snrRunBurstCase(t *testing.T, id string, bw int, chName string, levels []fl
 	}
 	frame := snrMakeFrame(bw, false, gear)
 	var pool []float64
-	t.Logf("%s", id)
-	t.Logf("%6s %6s %6s %8s %8s", "snr", "det", "inv", "medErr", "miss")
+	var table strings.Builder
+	fmt.Fprintf(&table, "%s\n", id)
+	fmt.Fprintf(&table, "%-34s %6s %6s %6s %8s %8s\n", "case", "snr", "det", "inv", "medErr", "miss")
 	for _, snr := range levels {
 		var signed []float64
 		detected, invalid, miss := 0, 0, 0
@@ -207,7 +210,7 @@ func snrRunBurstCase(t *testing.T, id string, bw int, chName string, levels []fl
 			pool = append(pool, err)
 		}
 		med := snrMedian(signed)
-		t.Logf("%6.1f %6d %6d %8.2f %8d", snr, detected, invalid, med, miss)
+		fmt.Fprintf(&table, "%-34s %6.1f %6d %6d %8.2f %8d\n", id, snr, detected, invalid, med, miss)
 		if detected > 0 && invalid*2 > detected {
 			t.Errorf("%s snr %.1f: most detections invalid (%d/%d)", id, snr, invalid, detected)
 		}
@@ -221,7 +224,8 @@ func snrRunBurstCase(t *testing.T, id string, bw int, chName string, levels []fl
 	if chName != "awgn" {
 		lim = 3.0
 	}
-	t.Logf("%s pooled median error %.2f n=%d", id, med, len(pool))
+	fmt.Fprintf(&table, "%s pooled median error %.2f n=%d", id, med, len(pool))
+	t.Logf("\n%s", table.String())
 	if math.Abs(med) > lim {
 		t.Errorf("%s median error %.2f exceeds ±%.0f dB", id, med, lim)
 	}
@@ -263,15 +267,11 @@ func snrAcceptTrial(frame []float64, double bool, chName string, snr float64, tr
 	if chName == "good" || chName == "poor" {
 		faded = channel.Apply(clean, channel.Config{ITU: chName, NoAWGN: true, Seed: seed})
 	}
-	refSrc := faded
-	if imp == "one-sideband" || imp == "both-sidebands" {
-		refSrc = snrApplyFilter(append([]float64(nil), faded...), imp)
-	}
 	end := lead + len(frame) + 120
-	if end > len(refSrc) {
-		end = len(refSrc)
+	if end > len(faded) {
+		end = len(faded)
 	}
-	p := snrMeanPower(refSrc[lead:end])
+	p := snrMeanPower(faded[lead:end])
 	trueSNR = snr
 	noisy := append([]float64(nil), faded...)
 	snrAddAWGN(noisy, p, snr, rand.New(rand.NewSource(seed+17)))
@@ -330,15 +330,19 @@ func snrAcceptBurstSecond(frame []float64, bw int, chName string, snr float64, t
 	if base < 0 {
 		base = 0
 	}
-	cands := syncx.DetectCandidatesInsideBurst(noisy[base:], 0.18, 4, first.PreBurstNoise)
-	if len(cands) == 0 || !cands[0].Found {
-		return 0, trueSNR, false, false
+	// DetectCandidates examines only the newest 2 s, and a 500 Hz frame is
+	// longer than that, so end the slice shortly after the second preamble.
+	end := second + proto.ChirpSamples + 2400
+	if end > len(noisy) {
+		end = len(noisy)
 	}
-	off := cands[0].Offset + base
-	if absIntSyncTest(off-second) > 48 {
-		return 0, trueSNR, false, false
+	cands := syncx.DetectCandidatesInsideBurst(noisy[base:end], 0.18, 4, first.PreBurstNoise)
+	for _, c := range cands {
+		if c.Found && absIntSyncTest(c.Offset+base-second) <= 48 {
+			return c.SNRDb, trueSNR, c.SNRValid, true
+		}
 	}
-	return cands[0].SNRDb, trueSNR, cands[0].SNRValid, true
+	return 0, trueSNR, false, false
 }
 
 func snrSeed(kind, chName, imp string, snr float64, trial, extra int) int64 {
