@@ -106,6 +106,11 @@ func TestPairedTrialIdentity(t *testing.T) {
 	}
 	raw4 := placeAWGNClip(a4, clipMargin)
 	raw8 := placeAWGNClip(a8, clipMargin)
+	if len(raw8) > len(raw4) {
+		pad := make([]float64, len(raw8))
+		copy(pad, raw4)
+		raw4 = pad
+	}
 	ltA := channel.NewLongTraceITU(fadingSeed("poor", 1, 0), channel.ITUPoor)
 	ltB := channel.NewLongTraceITU(fadingSeed("poor", 1, 1), channel.ITUPoor)
 	off := 2500
@@ -134,7 +139,79 @@ func TestPairedTrialIdentity(t *testing.T) {
 	if !tracesDiffer(f4[:len(raw4)], other[:len(raw4)]) {
 		t.Fatal("different traces produced identical fading")
 	}
+	probe := make([]float64, len(raw4))
+	for i := range probe {
+		probe[i] = 0.15
+	}
+	pA, err := ltA.FadeAt(probe, off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pB, err := ltB.FadeAt(probe, off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envA := gainEnvelope(probe, pA[:len(probe)], 96)
+	envB := gainEnvelope(probe, pB[:len(probe)], 96)
+	if len(envA) == 0 || len(envA) != len(envB) {
+		t.Fatalf("probe envelopes lengths %d and %d", len(envA), len(envB))
+	}
+	if !envelopeDiffer(envA, envB) {
+		t.Fatal("different traces produced the same probe gain envelope")
+	}
+	// F4 and F8 use different tone grids, so their faded waveforms are not
+	// comparable sample by sample. The shared realization is the probe
+	// envelope from the same trace and offset used for both candidates.
+	env4 := gainEnvelope(raw4, f4[:len(raw4)], 96)
+	env8 := gainEnvelope(raw8, f8[:len(raw8)], 96)
+	if len(env4) == 0 || len(env8) == 0 {
+		t.Fatal("empty F4/F8 gain envelopes")
+	}
+	pA2, err := ltA.FadeAt(probe, off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if envelopeDiffer(envA, gainEnvelope(probe, pA2[:len(probe)], 96)) {
+		t.Fatal("shared fading realization was not repeatable")
+	}
 	_ = cfg
+}
+
+func gainEnvelope(orig, faded []float64, hop int) []float64 {
+	n := len(orig)
+	if len(faded) < n {
+		n = len(faded)
+	}
+	if hop < 1 {
+		hop = 1
+	}
+	var out []float64
+	for start := 0; start+hop <= n; start += hop {
+		var po, pf float64
+		for i := 0; i < hop; i++ {
+			po += orig[start+i] * orig[start+i]
+			pf += faded[start+i] * faded[start+i]
+		}
+		if po < 1e-10 {
+			out = append(out, 0)
+			continue
+		}
+		out = append(out, math.Sqrt(pf/po))
+	}
+	return out
+}
+
+func envelopeDiffer(a, b []float64) bool {
+	var d float64
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		x := a[i] - b[i]
+		d += x * x
+	}
+	return d > 1e-8
 }
 
 func TestDecodeTypesFromDetectedMatches(t *testing.T) {
@@ -245,6 +322,75 @@ func tracesDiffer(a, b []float64) bool {
 		d += x * x
 	}
 	return d > 1e-12
+}
+
+func TestMixupPlacementsAndTimedStart(t *testing.T) {
+	for _, sent := range []string{"F4", "F8"} {
+		typ := TypeF4
+		if sent == "F8" {
+			typ = TypeF8
+		}
+		need := mixupPadLen(sent)
+		starts := mixupFrameStarts(need, Samples(typ))
+		for trial := 0; trial < 3; trial++ {
+			clip, start, pay, _, err := impairMixup(sent, "awgn", nil, 30, trial, defaultSweep())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if start != starts[trial%3] {
+				t.Fatalf("%s trial %d start %d, want %d", sent, trial, start, starts[trial%3])
+			}
+			if start < clipMargin || start+Samples(typ)+clipMargin > len(clip) {
+				t.Fatalf("%s trial %d start %d lacks 1 s margins in clip len %d", sent, trial, start, len(clip))
+			}
+			got, err := SearchTimed(clip, typ, start)
+			if err != nil {
+				t.Fatalf("%s trial %d timed search at returned start: %v", sent, trial, err)
+			}
+			if !bitsEqual(got.Payload, pay) {
+				t.Fatalf("%s trial %d timed payload mismatch", sent, trial)
+			}
+		}
+	}
+}
+
+func TestAutoExtensionDirections(t *testing.T) {
+	levels := []float64{-8, -6, -4}
+	downPts := []ratePoint{{-8, 0.95}, {-6, 0.97}, {-4, 0.99}}
+	upPts := []ratePoint{{-8, 0.10}, {-6, 0.20}, {-4, 0.40}}
+	cross := map[Type]map[string][]ratePoint{
+		TypeF4: {"awgn": downPts},
+	}
+	down, up := extensionDirs([]Type{TypeF4}, cross, "awgn", levels)
+	if !down || up {
+		t.Fatalf("downward case down=%v up=%v", down, up)
+	}
+	next, run := applyExtension(levels, down, up)
+	if len(run) != 1 || run[0] != -10 {
+		t.Fatalf("downward run %v, want [-10]", run)
+	}
+	if len(next) != 4 || next[0] != -10 || next[1] != -8 {
+		t.Fatalf("downward levels %v", next)
+	}
+
+	cross[TypeF4]["awgn"] = upPts
+	down, up = extensionDirs([]Type{TypeF4}, cross, "awgn", levels)
+	if down || !up {
+		t.Fatalf("upward case down=%v up=%v", down, up)
+	}
+	next, run = applyExtension(levels, down, up)
+	if len(run) != 1 || run[0] != -2 {
+		t.Fatalf("upward run %v, want [-2]", run)
+	}
+	if next[len(next)-1] != -2 {
+		t.Fatalf("upward levels %v", next)
+	}
+
+	pts := insertRatePoint([]ratePoint{{-4, 0.4}, {-8, 0.1}}, ratePoint{-6, 0.2})
+	pts = insertRatePoint(pts, ratePoint{-6, 0.25})
+	if len(pts) != 3 || pts[0].snr != -8 || pts[1].snr != -6 || pts[2].snr != -4 || pts[1].rate != 0.25 {
+		t.Fatalf("sorted unique points %+v", pts)
+	}
 }
 
 func TestPairedUnitNoiseStream(t *testing.T) {

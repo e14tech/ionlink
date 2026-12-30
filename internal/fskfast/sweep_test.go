@@ -631,7 +631,68 @@ func mixupPadLen(sent string) int {
 	}
 }
 
-func impairMixup(sent, chName string, traces map[string]pairedTrace, snr float64, trial int, cfg sweepConfig) (clip []float64, start int, pay []byte, session int, err error) {
+func mixupFrameStarts(need, frameSamp int) [3]int {
+	return [3]int{
+		clipMargin,
+		(need - frameSamp) / 2,
+		need - frameSamp - clipMargin,
+	}
+}
+
+func traceSlot(trial int) (traceIdx, slot int) {
+	return trial % nFadingTraces, trial / nFadingTraces
+}
+
+func fadePrefix(lt *channel.LongTrace, raw []float64, offset int) ([]float64, error) {
+	if lt == nil {
+		return nil, fmt.Errorf("nil long trace")
+	}
+	faded, err := lt.FadeAt(raw, offset)
+	if err != nil {
+		return nil, err
+	}
+	if len(faded) < len(raw) {
+		return nil, fmt.Errorf("FadeAt prefix %d shorter than clip %d", len(faded), len(raw))
+	}
+	return append([]float64(nil), faded[:len(raw)]...), nil
+}
+
+func buildLongTraces(t *testing.T, ch string, sweep int) []*channel.LongTrace {
+	t.Helper()
+	out := make([]*channel.LongTrace, nFadingTraces)
+	for i := 0; i < nFadingTraces; i++ {
+		seed := fadingSeed(ch, sweep, i)
+		t.Logf("long trace %s sweep %d index %d seed %d", ch, sweep, i, seed)
+		lt := channel.NewLongTraceITU(seed, ituPreset(ch))
+		if lt == nil {
+			t.Fatalf("nil long trace for %s seed %d", ch, seed)
+		}
+		out[i] = lt
+	}
+	return out
+}
+
+func mixupSectionLen(sent string, delay int) int {
+	n := Samples(TypeF8)
+	switch sent {
+	case "F4", "F8":
+		n = Samples(TypeF8)
+	case "M-A":
+		n = fskmedium.Samples(fskmedium.TypeMA)
+	case "ML-B":
+		n = fskmedium.Samples(fskmedium.TypeMLB)
+	case "slow-short":
+		n = phy.FSKCtrlShortSamples
+	case "slow-long":
+		n = phy.FSKCtrlLongSamples
+	case "gear-L":
+		n = phy.GearLSamples
+	}
+	return clipMargin + n + clipMargin + delay + sampleRate
+}
+
+func impairMixup(sent, chName string, traces []*channel.LongTrace, snr float64, trial int, cfg sweepConfig) (clip []float64, start int, pay []byte, session int, err error) {
+	_ = cfg
 	session = 1 + trial%255
 	margin := clipMargin
 	if sent == "F4" || sent == "F8" {
@@ -647,26 +708,27 @@ func impairMixup(sent, chName string, traces map[string]pairedTrace, snr float64
 		}
 		raw := placeAWGNClip(audio, margin)
 		if chName != "awgn" {
-			seed := fadingSeed(chName, 5, trial%nFadingTraces)
-			lt := channel.NewLongTraceITU(seed, ituPreset(chName))
-			if lt == nil {
-				return nil, 0, nil, 0, fmt.Errorf("nil mixup trace")
+			if len(traces) != nFadingTraces {
+				return nil, 0, nil, 0, fmt.Errorf("mixup fading traces missing")
 			}
-			faded, ferr := lt.FadeAt(raw, trial*1700)
-			if ferr != nil {
-				return nil, 0, nil, 0, ferr
+			ti, slot := traceSlot(trial)
+			lt := traces[ti]
+			off := slot * mixupSectionLen(sent, lt.DelaySamples())
+			clip, err = fadePrefix(lt, raw, off)
+			if err != nil {
+				return nil, 0, nil, 0, err
 			}
-			clip = append([]float64(nil), faded[:len(raw)]...)
 		} else {
 			clip = raw
 		}
-		start = margin
-		_ = traces
 		need := mixupPadLen(sent)
-		off := []int{margin, (need - Samples(typ)) / 2, need - Samples(typ) - margin}[trial%3]
+		frameAt := mixupFrameStarts(need, Samples(typ))[trial%3]
+		if frameAt < margin || frameAt+Samples(typ)+margin > need {
+			return nil, 0, nil, 0, fmt.Errorf("mixup placement %d lacks 1 s margins", frameAt)
+		}
 		padded := make([]float64, need)
-		copy(padded[off:], clip)
-		start = off + start
+		copy(padded[frameAt-margin:], clip)
+		start = frameAt
 		clip = padded
 		unit := unitNoise(rand.New(rand.NewSource(noiseSeed(5, chName, trial))), len(clip))
 		addUnitNoise(clip, unit, snr)
@@ -702,18 +764,17 @@ func impairMixup(sent, chName string, traces map[string]pairedTrace, snr float64
 		audio = shiftClipCFO(audio, cfo)
 	}
 	if chName != "awgn" {
-		seed := fadingSeed(chName, 50+sentID(sent), trial%nFadingTraces)
-		lt := channel.NewLongTraceITU(seed, ituPreset(chName))
-		if lt == nil {
-			return nil, 0, nil, 0, fmt.Errorf("nil mixup trace")
+		if len(traces) != nFadingTraces {
+			return nil, 0, nil, 0, fmt.Errorf("mixup fading traces missing")
 		}
-		buf := make([]float64, margin+len(audio)+margin+lt.DelaySamples())
-		copy(buf[margin:], audio)
-		faded, ferr := lt.FadeAt(buf[:margin+len(audio)+margin], 0)
-		if ferr != nil {
-			return nil, 0, nil, 0, ferr
+		ti, slot := traceSlot(trial)
+		lt := traces[ti]
+		raw := placeAWGNClip(audio, margin)
+		off := slot * mixupSectionLen(sent, lt.DelaySamples())
+		clip, err = fadePrefix(lt, raw, off)
+		if err != nil {
+			return nil, 0, nil, 0, err
 		}
-		clip = append([]float64(nil), faded[:margin+len(audio)+margin]...)
 	} else {
 		clip = placeAWGNClip(audio, margin)
 	}
@@ -723,25 +784,6 @@ func impairMixup(sent, chName string, traces map[string]pairedTrace, snr float64
 	unit := unitNoise(rand.New(rand.NewSource(noiseSeed(5, chName, trial))), len(clip))
 	addUnitNoise(clip, unit, snr)
 	return clip, start, pay, session, nil
-}
-
-func sentID(sent string) int {
-	switch sent {
-	case "F4":
-		return 1
-	case "F8":
-		return 2
-	case "M-A":
-		return 3
-	case "ML-B":
-		return 4
-	case "slow-short":
-		return 5
-	case "slow-long":
-		return 6
-	default:
-		return 7
-	}
 }
 
 func mixupLongPayload(trial, session int) []byte {
@@ -879,6 +921,64 @@ func defaultSNRGrid(ch string, awgnMin, awgnMax, fadeMin, fadeMax, step float64)
 type ratePoint struct {
 	snr  float64
 	rate float64
+}
+
+func uniqueSortedPoints(pts []ratePoint) []ratePoint {
+	if len(pts) == 0 {
+		return nil
+	}
+	cp := append([]ratePoint(nil), pts...)
+	for i := 0; i < len(cp); i++ {
+		for j := i + 1; j < len(cp); j++ {
+			if cp[j].snr < cp[i].snr {
+				cp[i], cp[j] = cp[j], cp[i]
+			}
+		}
+	}
+	out := []ratePoint{cp[0]}
+	for _, p := range cp[1:] {
+		if math.Abs(p.snr-out[len(out)-1].snr) < 1e-9 {
+			out[len(out)-1] = p
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func insertRatePoint(pts []ratePoint, p ratePoint) []ratePoint {
+	return uniqueSortedPoints(append(pts, p))
+}
+
+func extensionDirs(types []Type, cross map[Type]map[string][]ratePoint, ch string, levels []float64) (down, up bool) {
+	if len(levels) == 0 {
+		return false, false
+	}
+	for _, typ := range types {
+		_, note := crossingRate(uniqueSortedPoints(cross[typ][ch]), 0.90)
+		if note == "below range" && levels[0] > -20 {
+			down = true
+		}
+		if note == "above range" && levels[len(levels)-1] < 16 {
+			up = true
+		}
+	}
+	return down, up
+}
+
+func applyExtension(levels []float64, down, up bool) (next, run []float64) {
+	next = append([]float64(nil), levels...)
+	if down && len(next) > 0 && next[0] > -20 {
+		v := next[0] - 2
+		next = append([]float64{v}, next...)
+		run = append(run, v)
+	}
+	if up && len(next) > 0 && next[len(next)-1] < 16 {
+		v := next[len(next)-1] + 2
+		next = append(next, v)
+		run = append(run, v)
+	}
+	return next, run
 }
 
 func crossingRate(pts []ratePoint, target float64) (float64, string) {
@@ -1102,26 +1202,23 @@ func runRateSweep(t *testing.T, kind string, cfg sweepConfig, timed, blind bool)
 			return defaultSNRGrid(ch, -14, -2, -14, 6, 2)
 		}
 		levels := levelsFor()
-		extend := !cfg.snrSet
-		for {
-			needExtend := false
-			for _, snr := range levels {
-				runOneRatePoint(t, kind, cfg, ch, tr, snr, timed, blind, cross)
-			}
-			if extend {
+		for _, snr := range levels {
+			runOneRatePoint(t, kind, cfg, ch, tr, snr, timed, blind, cross)
+		}
+		if !cfg.snrSet {
+			for {
 				for _, typ := range cfg.types {
-					pts := cross[typ][ch]
-					if _, note := crossingRate(pts, 0.90); note == "above range" && levels[len(levels)-1] < 16 {
-						levels = append(levels, levels[len(levels)-1]+2)
-						needExtend = true
-					} else if _, note := crossingRate(pts, 0.90); note == "below range" && levels[0] > -20 {
-						levels = append([]float64{levels[0] - 2}, levels...)
-						needExtend = true
-					}
+					cross[typ][ch] = uniqueSortedPoints(cross[typ][ch])
 				}
-			}
-			if !needExtend {
-				break
+				down, up := extensionDirs(cfg.types, cross, ch, levels)
+				if !down && !up {
+					break
+				}
+				var run []float64
+				levels, run = applyExtension(levels, down, up)
+				for _, snr := range run {
+					runOneRatePoint(t, kind, cfg, ch, tr, snr, timed, blind, cross)
+				}
 			}
 		}
 		for _, typ := range cfg.types {
@@ -1166,6 +1263,10 @@ func runOneRatePoint(t *testing.T, kind string, cfg sweepConfig, ch string, tr p
 		dt, df map[Type]float64
 		snrErr map[Type]float64
 		snrOK  map[Type]bool
+		start  map[Type]int
+		freq   map[Type]float64
+		score  map[Type]float64
+		have   map[Type]bool
 		err    error
 	}
 	res := make([]trialOut, n)
@@ -1174,6 +1275,8 @@ func runOneRatePoint(t *testing.T, kind string, cfg sweepConfig, ch string, tr p
 			ok: map[Type]bool{}, wrong: map[Type]bool{}, iter: map[Type]bool{},
 			sync: map[Type]bool{}, capHit: map[Type]bool{}, dt: map[Type]float64{},
 			df: map[Type]float64{}, snrErr: map[Type]float64{}, snrOK: map[Type]bool{},
+			start: map[Type]int{}, freq: map[Type]float64{}, score: map[Type]float64{},
+			have: map[Type]bool{},
 		}
 		for _, typ := range cfg.types {
 			var clip []float64
@@ -1200,6 +1303,12 @@ func runOneRatePoint(t *testing.T, kind string, cfg sweepConfig, ch string, tr p
 				if ferr == nil && !bitsEqual(got.Payload, pay) {
 					out.wrong[typ] = true
 				}
+				if ferr == nil || got.Start != 0 || got.Score != 0 {
+					out.start[typ] = got.Start
+					out.freq[typ] = got.FreqHz
+					out.score[typ] = got.Score
+					out.have[typ] = true
+				}
 				if out.ok[typ] {
 					out.dt[typ] = math.Abs(float64(got.Start - start))
 					out.df[typ] = math.Abs(got.FreqHz - cfo)
@@ -1212,6 +1321,18 @@ func runOneRatePoint(t *testing.T, kind string, cfg sweepConfig, ch string, tr p
 			} else if blind {
 				dets := DetectType(clip, typ)
 				out.capHit[typ] = len(dets) >= maxCandidates
+				if len(dets) > 0 {
+					best := dets[0]
+					for _, d := range dets[1:] {
+						if d.Score > best.Score {
+							best = d
+						}
+					}
+					out.start[typ] = best.Start
+					out.freq[typ] = best.FreqHz
+					out.score[typ] = best.Score
+					out.have[typ] = true
+				}
 				for _, d := range dets {
 					if absInt(d.Start-start) <= specOf(typ).symSamp {
 						out.sync[typ] = true
@@ -1233,6 +1354,9 @@ func runOneRatePoint(t *testing.T, kind string, cfg sweepConfig, ch string, tr p
 			} else {
 				d := Detection{Type: typ, Start: start, FreqHz: cfo}
 				got, ferr := DecodeAt(clip, d)
+				out.start[typ] = start
+				out.freq[typ] = cfo
+				out.have[typ] = true
 				out.ok[typ] = ferr == nil && bitsEqual(got.Payload, pay)
 				if ferr == nil && !bitsEqual(got.Payload, pay) {
 					out.wrong[typ] = true
@@ -1271,8 +1395,8 @@ func runOneRatePoint(t *testing.T, kind string, cfg sweepConfig, ch string, tr p
 		for _, typ := range cfg.types {
 			if r.ok[typ] {
 				okN[typ]++
-				if ch != "awgn" {
-					perTrace[typ][trial%nFadingTraces]++
+				if ch != "awgn" && trial < len(tr.traceOf) {
+					perTrace[typ][tr.traceOf[trial]]++
 				}
 			}
 			if r.wrong[typ] {
@@ -1303,7 +1427,20 @@ func runOneRatePoint(t *testing.T, kind string, cfg sweepConfig, ch string, tr p
 			} else if r.wrong[typ] {
 				outcome = "wrong"
 			}
-			csvRows = append(csvRows, []string{kind, ch, strconv.Itoa(trial), strconv.Itoa(trial % nFadingTraces), "0", typ.String(), fmt.Sprintf("%.1f", snr), typ.String(), outcome, "", "", "", strconv.FormatBool(r.iter[typ])})
+			traceIdx, traceOff := "0", "0"
+			if ch != "awgn" && trial < len(tr.traceOf) {
+				traceIdx = strconv.Itoa(tr.traceOf[trial])
+				traceOff = strconv.Itoa(tr.start[trial])
+			}
+			startStr, freqStr, scoreStr := "", "", ""
+			if r.have[typ] {
+				startStr = strconv.Itoa(r.start[typ])
+				freqStr = fmt.Sprintf("%.2f", r.freq[typ])
+				if r.score[typ] != 0 || timed || blind {
+					scoreStr = fmt.Sprintf("%.4f", r.score[typ])
+				}
+			}
+			csvRows = append(csvRows, []string{kind, ch, strconv.Itoa(trial), traceIdx, traceOff, typ.String(), fmt.Sprintf("%.1f", snr), typ.String(), outcome, startStr, freqStr, scoreStr, strconv.FormatBool(r.iter[typ])})
 		}
 		if containsType(cfg.types, TypeF4) && containsType(cfg.types, TypeF8) {
 			switch {
@@ -1321,7 +1458,7 @@ func runOneRatePoint(t *testing.T, kind string, cfg sweepConfig, ch string, tr p
 	writeCSV(t, cfg, fmt.Sprintf("%s_%s_%.0f", kind, ch, snr), csvRows)
 	for _, typ := range cfg.types {
 		rate := float64(okN[typ]) / float64(n)
-		cross[typ][ch] = append(cross[typ][ch], ratePoint{snr, rate})
+		cross[typ][ch] = insertRatePoint(cross[typ][ch], ratePoint{snr, rate})
 		label := ""
 		if blind {
 			label = " single-type detection"
@@ -1362,12 +1499,12 @@ func TestSweepFastMixup(t *testing.T) {
 	}
 	levels := mixupLevels(cfg)
 	t.Logf("mix-up: IONLINK_FAST_TYPES selects the sent types; every receiver still listens. 10 gear L trials per point is only a screen. Wrong timed decodes at +10 dB are reported separately.")
-	traces := map[string]pairedTrace{}
+	traces := map[string][]*channel.LongTrace{}
 	for _, ch := range cfg.channels {
 		if ch == "awgn" {
 			continue
 		}
-		traces[ch] = buildPairedTraces(t, ch, 5, nFadingTraces, sweepConfig{trials: 50})
+		traces[ch] = buildLongTraces(t, ch, 5)
 	}
 	for _, ch := range cfg.channels {
 		for _, snr := range levels {
@@ -1395,7 +1532,7 @@ func TestSweepFastMixup(t *testing.T) {
 				}
 				res := make([]trialOut, n)
 				runParallel(n, func(trial int) {
-					clip, _, pay, session, err := impairMixup(snt, ch, traces, snr, trial, cfg)
+					clip, trueStart, pay, session, err := impairMixup(snt, ch, traces[ch], snr, trial, cfg)
 					out := trialOut{caps: map[string]bool{}, cells: map[string]string{}}
 					if err != nil {
 						out.err = err
@@ -1404,6 +1541,8 @@ func TestSweepFastMixup(t *testing.T) {
 					}
 					fastDet := detectFastTypes(clip)
 					fastGot := decodeTypesFromDetected(clip, AllTypes, fastDet, Options{})
+					medMA := fskmedium.DetectType(clip, fskmedium.TypeMA)
+					medMLB := fskmedium.DetectType(clip, fskmedium.TypeMLB)
 					medGot := fskmedium.DecodeTypes(clip, []fskmedium.Type{fskmedium.TypeMA, fskmedium.TypeMLB}, fskmedium.Options{})
 					slowGot := phy.DecodeFSKCtrl(clip)
 					var gearGot []phy.GearLResult
@@ -1413,6 +1552,8 @@ func TestSweepFastMixup(t *testing.T) {
 					}
 					out.caps["F4"] = len(fastDet[TypeF4]) >= maxCandidates
 					out.caps["F8"] = len(fastDet[TypeF8]) >= maxCandidates
+					out.caps["M-A"] = len(medMA) >= 8
+					out.caps["ML-B"] = len(medMLB) >= 8
 					heard := false
 					markWrong := func(recv string) {
 						out.wrong = true
@@ -1456,6 +1597,12 @@ func TestSweepFastMixup(t *testing.T) {
 							out.cells[name] = "ok"
 						} else {
 							markWrong(name)
+							if r.Length == phy.FSKCtrlLengthShort && len(r.Payload) >= 12 && getBits(r.Payload, 4, 8) == session {
+								out.sessWrong = true
+							}
+							if r.Length == phy.FSKCtrlLengthLong && len(r.Payload) >= 14 && getBits(r.Payload, 6, 8) == session {
+								out.sessWrong = true
+							}
 						}
 					}
 					if skipGear {
@@ -1474,7 +1621,7 @@ func TestSweepFastMixup(t *testing.T) {
 					out.lost = !heard
 					if math.Abs(snr-10) < 1e-9 {
 						for _, typ := range AllTypes {
-							got := SearchTimedTypes(clip, []Type{typ}, clipMargin, Options{})
+							got := SearchTimedTypes(clip, []Type{typ}, trueStart, Options{})
 							for _, r := range got {
 								if !(snt == typ.String() && bitsEqual(r.Payload, pay)) {
 									out.timedWrong = true
@@ -1528,9 +1675,9 @@ func TestSweepFastRamp(t *testing.T) {
 			if ch != "awgn" && ch != "poor" {
 				continue
 			}
-			var tr pairedTrace
+			var lts []*channel.LongTrace
 			if ch != "awgn" {
-				tr = buildPairedTraces(t, ch, 6, nFadingTraces, cfg)
+				lts = buildLongTraces(t, ch, 6)
 			}
 			var levels []float64
 			if cfg.snrSet {
@@ -1566,34 +1713,37 @@ func TestSweepFastRamp(t *testing.T) {
 					clip4 := append([]float64(nil), a4...)
 					clip2 := append([]float64(nil), a2...)
 					if ch != "awgn" {
-						ti, st, _, _, ok := tr.trial(trial)
-						if !ok {
-							res[trial] = trialOut{err: fmt.Errorf("missing ramp fading trial")}
+						if len(lts) != nFadingTraces {
+							res[trial] = trialOut{err: fmt.Errorf("missing ramp fading traces")}
 							return
 						}
-						_ = ti
-						_ = st
-						seed := fadingSeed(ch, 6, trial%nFadingTraces)
-						lt := channel.NewLongTraceITU(seed, ituPreset(ch))
-						f4, err := lt.FadeAt(a4, trial*1000)
-						if err != nil {
-							res[trial] = trialOut{err: err}
+						ti, slot := traceSlot(trial)
+						lt := lts[ti]
+						section := Samples(typ) + lt.DelaySamples() + sampleRate
+						off := slot * section
+						var ferr error
+						clip4, ferr = fadePrefix(lt, a4, off)
+						if ferr != nil {
+							res[trial] = trialOut{err: ferr}
 							return
 						}
-						f2, err := lt.FadeAt(a2, trial*1000)
-						if err != nil {
-							res[trial] = trialOut{err: err}
+						clip2, ferr = fadePrefix(lt, a2, off)
+						if ferr != nil {
+							res[trial] = trialOut{err: ferr}
 							return
 						}
-						clip4 = append([]float64(nil), f4[:len(a4)]...)
-						clip2 = append([]float64(nil), f2[:len(a2)]...)
 					}
 					unit := unitNoise(rand.New(rand.NewSource(noiseSeed(6, ch, trial))), len(clip4))
 					addUnitNoise(clip4, unit, snr)
 					addUnitNoise(clip2, unit, snr)
-					_, e4 := DecodeAt(clip4, Detection{Type: typ, Start: 0, FreqHz: cfo})
-					_, e2 := DecodeAt(clip2, Detection{Type: typ, Start: 0, FreqHz: cfo})
-					res[trial] = trialOut{ok4: e4 == nil, ok2: e2 == nil, frac4: outOfBandFraction(a4), frac2: outOfBandFraction(a2)}
+					r4, e4 := DecodeAt(clip4, Detection{Type: typ, Start: 0, FreqHz: cfo})
+					r2, e2 := DecodeAt(clip2, Detection{Type: typ, Start: 0, FreqHz: cfo})
+					res[trial] = trialOut{
+						ok4:   e4 == nil && bitsEqual(r4.Payload, pay),
+						ok2:   e2 == nil && bitsEqual(r2.Payload, pay),
+						frac4: outOfBandFraction(a4),
+						frac2: outOfBandFraction(a2),
+					}
 				})
 				for _, r := range res {
 					if r.err != nil {
