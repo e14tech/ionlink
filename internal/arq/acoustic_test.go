@@ -262,6 +262,14 @@ func TestHFMultipathStreamingControl(t *testing.T) {
 		}
 		toA = pushChunk(a, toA, chunk)
 		toB = pushChunk(b, toB, chunk)
+		// Live sample clock: when nothing is on the air, keep feeding silence so
+		// the delayed CONACK (ReplyWait 4 s) can go out.
+		if len(toA) == 0 {
+			a.PushRX(make([]float64, chunk))
+		}
+		if len(toB) == 0 {
+			b.PushRX(make([]float64, chunk))
+		}
 		if a.State() == StateConnected && b.State() == StateConnected {
 			return
 		}

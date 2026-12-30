@@ -1064,7 +1064,11 @@ func TestSpec21LeftoverListenerFrameNotDecodedLater(t *testing.T) {
 	if len(burst) < 2*one {
 		t.Fatal("expected two frames")
 	}
+	// Frame 2 must be partly in the listener's buffer when the reply goes
+	// out, so feed its first part right after frame 1. Pushing all of frame 2
+	// only after the reply is a new arrival, not a leftover.
 	rx.PushRX(burst[:one])
+	rx.PushRX(burst[one : one+1500])
 	for i := 0; i < 40 && rx.RxAvailable() == 0; i++ {
 		rx.PushRX(make([]float64, 360))
 		now = now.Add(30 * time.Millisecond)
@@ -1080,7 +1084,7 @@ func TestSpec21LeftoverListenerFrameNotDecodedLater(t *testing.T) {
 		t.Fatalf("listener kept %d receive samples after reply", len(rx.rxPCM))
 	}
 	before := rx.RxAvailable()
-	rx.PushRX(burst[one:])
+	rx.PushRX(burst[one+1500:])
 	rx.PushRX(make([]float64, proto.SampleRate/5))
 	if rx.RxAvailable() != before {
 		t.Fatal("leftover second frame decoded after the reply cleared the buffer")
@@ -1448,7 +1452,11 @@ func TestQuietListenerHangupDelay(t *testing.T) {
 	if l.e[1].turn == turnListener {
 		listener = 1
 	}
-	runChecked(t, l, 0.2)
+	// Let the holder's idle STATUS and its answer finish first. If the
+	// listener hangs up while that STATUS is arriving, it sends DISC in the
+	// reply slot after the other station's burst (spec section 8), which is
+	// not the quiet-link delay this test measures.
+	runChecked(t, l, 2.5)
 	if l.e[listener].turn != turnListener {
 		t.Fatal("no listener")
 	}

@@ -54,6 +54,10 @@ func lateTransfer(seed int64, c lateCfg) string {
 		}
 		caller.handleControl(cf)
 		tx.role, rx.role = roleISS, roleIRS
+		// Turn-taking: the station sending data must hold the turn. On a
+		// reverse session the caller is the receiver, so hand the turn over.
+		tx.setTurn(turnHolder)
+		rx.setTurn(turnListener)
 		tx.gear, tx.txGear, rx.gear = 3, 3, 3
 		payload := make([]byte, c.n)
 		rng.Read(payload)
