@@ -178,6 +178,90 @@ func TestCopyAlignmentRejectsShiftedDecode(t *testing.T) {
 	}
 }
 
+func feedThrough(rx *Receiver, samples []float64) {
+	const chunk = 360
+	for i := 0; i < len(samples); i += chunk {
+		j := i + chunk
+		if j > len(samples) {
+			j = len(samples)
+		}
+		rx.Feed(samples[i:j])
+	}
+}
+
+func longResult(start int, pay []byte) Result {
+	return Result{
+		Detection: Detection{Length: LengthLong, Start: start, FreqHz: 0, Score: 0.2},
+		Payload:   pay,
+	}
+}
+
+func TestReceiverCopyAlignmentLateLongFrame(t *testing.T) {
+	pay := goldenLongPayload()
+	audio, err := Modulate(LengthLong, pay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trueStart := 16 * SampleRate
+	if trueStart <= 15*SampleRate {
+		t.Fatal("true start must be more than 15 s into the stream")
+	}
+	need := LengthLong.Samples()
+
+	check := func(t *testing.T, decodeStart int, wantReject bool) {
+		t.Helper()
+		// Feed only through this decode so the 12 s retain window still
+		// holds the frame. The true-frame audio that overlaps it is already
+		// in the buffer.
+		end := decodeStart + need
+		buf := make([]float64, end)
+		if trueStart < end {
+			n := len(audio)
+			if trueStart+n > end {
+				n = end - trueStart
+			}
+			if n > 0 {
+				copy(buf[trueStart:], audio[:n])
+			}
+		}
+		rx := NewReceiver()
+		feedThrough(rx, buf)
+		got := rx.copyAlignmentRejects(longResult(decodeStart, pay))
+		if got != wantReject {
+			t.Fatalf("start %d reject=%v, want %v", decodeStart, got, wantReject)
+		}
+	}
+
+	check(t, trueStart, false)
+	for _, shift := range copyShiftSymbols(LengthLong) {
+		ghost := trueStart - shift*SymSamp
+		if ghost < 0 {
+			t.Fatalf("shift %d produced a negative ghost start", shift)
+		}
+		check(t, ghost, true)
+	}
+
+	// A decode near the start of the stream has negative copy-shift starts.
+	// Those shifts must still be scored from the overlapping audio.
+	earlyStart := 8000
+	earlyBuf := make([]float64, earlyStart+need+158*SymSamp)
+	copy(earlyBuf[earlyStart:], audio)
+	rx := NewReceiver()
+	feedThrough(rx, earlyBuf[:earlyStart+need])
+	if rx.copyAlignmentRejects(longResult(earlyStart, pay)) {
+		t.Fatal("true long alignment near sample 0 was rejected")
+	}
+	if earlyStart-158*SymSamp >= 0 {
+		t.Fatal("expected a negative shifted start for the early true frame")
+	}
+	negGhost := earlyStart + 158*SymSamp
+	rx = NewReceiver()
+	feedThrough(rx, earlyBuf[:negGhost+need])
+	if !rx.copyAlignmentRejects(longResult(negGhost, pay)) {
+		t.Fatalf("ghost at %d with negative shift back to %d was kept", negGhost, earlyStart)
+	}
+}
+
 func TestCopyAlignmentKeepsWeakRealFrames(t *testing.T) {
 	maxAdv := -1.0
 	for _, length := range []Length{LengthShort, LengthLong} {

@@ -56,37 +56,19 @@ func (r *Receiver) copyAlignmentRejects(res Result) bool {
 		return false
 	}
 	need := res.Length.Samples()
-	lo := res.Start
-	hi := res.Start + need
-	for _, shift := range copyShiftSymbols(res.Length) {
-		other := res.Start + shift*SymSamp
-		if other < 0 {
-			continue
-		}
-		if other < lo {
-			lo = other
-		}
-		if other+need > hi {
-			hi = other + need
-		}
-	}
-	if hi > r.nfed {
-		hi = r.nfed
-	}
-	if lo < 0 || res.Start+need > r.nfed || hi-lo < SymSamp {
+	if res.Start < 0 || res.Start+need > r.nfed {
 		return false
 	}
-	buf := r.linearize(lo, hi-lo)
+	// The overlap of the decoded alignment and any copy-shifted alignment
+	// lies inside the decoded frame, so only that frame's audio is loaded.
+	buf := r.linearize(res.Start, need)
 	if buf == nil {
 		return false
 	}
 	cache := newToneWindowCache(buf, res.FreqHz)
 	for _, shift := range copyShiftSymbols(res.Length) {
-		other := res.Start + shift*SymSamp
-		if other < 0 {
-			continue
-		}
-		cur, alt, ok := overlapAlignScoresCached(cache, res.Start-lo, other-lo, tones)
+		other := shift * SymSamp
+		cur, alt, ok := overlapAlignScoresCached(cache, 0, other, tones)
 		if !ok {
 			continue
 		}
@@ -111,7 +93,7 @@ func copyAlignmentAdvantage(samples []float64, start int, cfo float64, length Le
 	cache := newToneWindowCache(samples, cfo)
 	for _, shift := range copyShiftSymbols(length) {
 		other := start + shift*SymSamp
-		if other < 0 || start < 0 || start+need > len(samples) {
+		if start < 0 || start+need > len(samples) {
 			continue
 		}
 		cur, alt, ok := overlapAlignScoresCached(cache, start, other, tones)
@@ -164,7 +146,7 @@ func overlapAlignScores(samples []float64, startA, startB int, cfo float64, tone
 func overlapAlignScoresCached(cache *toneWindowCache, startA, startB int, tones []int) (float64, float64, bool) {
 	samples := cache.samples
 	need := len(tones) * SymSamp
-	if startA < 0 || startB < 0 || startA+need > len(samples) {
+	if startA < 0 || startA+need > len(samples) {
 		return 0, 0, false
 	}
 	lo := startA
