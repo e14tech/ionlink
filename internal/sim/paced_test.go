@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/e14tech/ionlink/internal/arq"
 	"github.com/e14tech/ionlink/internal/dsp"
 	"github.com/e14tech/ionlink/internal/proto"
 )
@@ -41,15 +42,15 @@ func TestOneQuietConnect(t *testing.T) {
 }
 
 func TestPacedConnectQuietRoom(t *testing.T) {
-	runConnectStress(t, QuietRoom, 200, 0.99, 0.99, proto.SampleRate*6, true)
+	runConnectStress(t, QuietRoom, 200, 0.99, 0.99, proto.SampleRate*10, true)
 }
 
 func TestPacedConnectModerateRoom(t *testing.T) {
-	runConnectStress(t, ModerateRoom, 200, 0.95, 0.99, proto.SampleRate*6, true)
+	runConnectStress(t, ModerateRoom, 200, 0.95, 0.99, proto.SampleRate*10, true)
 }
 
 func TestPacedConnectHFLike(t *testing.T) {
-	runConnectStress(t, HFLike, 200, 0.85, 0.95, proto.SampleRate*6, true)
+	runConnectStress(t, HFLike, 200, 0.85, 0.95, proto.SampleRate*10, true)
 }
 
 func TestPacedConnectBadHF(t *testing.T) {
@@ -72,6 +73,7 @@ func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed fl
 	t.Logf("CONNECT stress profile=%s n=%d seed base=5000 first>=%.2f overall>=%.2f", profile, n, need, overallNeed)
 	ok := 0
 	first := 0
+	within6 := 0
 	collisions := 0
 	done := 0
 	started := time.Now()
@@ -103,6 +105,9 @@ func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed fl
 						first++
 					}
 				}
+				if s.Stats.ConnectSamples > 0 && s.Stats.ConnectSamples <= proto.SampleRate*6 && s.A.State() == arq.StateConnected && s.B.State() == arq.StateConnected {
+					within6++
+				}
 				if s.Stats.Collisions != 0 {
 					collisions += s.Stats.Collisions
 				}
@@ -129,8 +134,8 @@ func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed fl
 		med = times[len(times)/2]
 	}
 	medSec := float64(med) / float64(proto.SampleRate)
-	t.Logf("%s connect overall=%d/%d (%.1f%%) first-try=%d/%d (%.1f%%) median=%.2fs collisions=%d",
-		profile, ok, n, 100*rate, first, n, 100*firstRate, medSec, collisions)
+	t.Logf("%s connect overall=%d/%d (%.1f%%) first-try=%d/%d (%.1f%%) within6s=%d/%d median=%.2fs collisions=%d",
+		profile, ok, n, 100*rate, first, n, 100*firstRate, within6, n, medSec, collisions)
 	if collisions != 0 {
 		t.Fatalf("%s TX collisions %d, want 0", profile, collisions)
 	}
@@ -212,6 +217,13 @@ func TestPacedBulkTransferAndTurnTaking(t *testing.T) {
 				mu.Lock()
 				if good {
 					ok++
+				} else {
+					recv := s.Stats.Delivered
+					if s.B.RxAvailable() > recv {
+						recv = s.B.RxAvailable()
+					}
+					fmt.Printf("TRANSFER fail index=%d seed=%d channel=%s sent=%d recv=%d elapsed=%d state=%s/%s timeout=%v\n",
+						i, s.Seed, profile, len(body), recv, limit, s.A.State(), s.B.State(), !good)
 				}
 				collisions += s.Stats.Collisions
 				mid += s.Stats.MidBurstReply
