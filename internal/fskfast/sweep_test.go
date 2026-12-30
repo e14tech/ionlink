@@ -148,6 +148,8 @@ func parseTypeList(s string) ([]Type, error) {
 			typ = TypeF4
 		case "F8", "f8":
 			typ = TypeF8
+		case "FL8", "fl8":
+			typ = TypeFL8
 		default:
 			return nil, fmt.Errorf("IONLINK_FAST_TYPES has invalid type %q", part)
 		}
@@ -177,6 +179,8 @@ func parseMixupSentList(s string) ([]string, error) {
 			name = "F4"
 		case "F8", "f8":
 			name = "F8"
+		case "FL8", "fl8":
+			name = "FL8"
 		case "M-A", "MA", "m-a", "ma":
 			name = "M-A"
 		case "ML-B", "MLB", "ml-b", "mlb":
@@ -624,7 +628,7 @@ func padClip(clip []float64, need int) []float64 {
 
 func mixupPadLen(sent string) int {
 	switch sent {
-	case "F4", "F8":
+	case "F4", "F8", "FL8":
 		return clipMargin + phy.FSKCtrlLongSamples + clipMargin
 	default:
 		return clipMargin + phy.GearLSamples + clipMargin
@@ -677,6 +681,8 @@ func mixupSectionLen(sent string, delay int) int {
 	switch sent {
 	case "F4", "F8":
 		n = Samples(TypeF8)
+	case "FL8":
+		n = Samples(TypeFL8)
 	case "M-A":
 		n = fskmedium.Samples(fskmedium.TypeMA)
 	case "ML-B":
@@ -695,12 +701,19 @@ func impairMixup(sent, chName string, traces []*channel.LongTrace, snr float64, 
 	_ = cfg
 	session = 1 + trial%255
 	margin := clipMargin
-	if sent == "F4" || sent == "F8" {
+	if sent == "F4" || sent == "F8" || sent == "FL8" {
 		typ := TypeF4
 		if sent == "F8" {
 			typ = TypeF8
 		}
-		pay = distinctPayload(5, trial, session)
+		if sent == "FL8" {
+			typ = TypeFL8
+		}
+		if typ == TypeFL8 {
+			pay = distinctLongPayload(5, trial, session)
+		} else {
+			pay = distinctPayload(5, trial, session)
+		}
 		cfo := distinctCFO(5, trial)
 		audio, err := ModulateCFO(typ, pay, cfo)
 		if err != nil {
@@ -793,6 +806,19 @@ func mixupLongPayload(trial, session int) []byte {
 		bits[i] = byte(rng.Intn(2))
 	}
 	putBits(bits, 6, session, 8)
+	return bits
+}
+
+func distinctLongPayload(sweep, trial, session int) []byte {
+	rng := rand.New(rand.NewSource(payloadSeed(sweep, trial)))
+	bits := make([]byte, longPayloadBits)
+	for i := range bits {
+		bits[i] = byte(rng.Intn(2))
+	}
+	if session >= 0 {
+		putBits(bits, 0, 9, 4)
+		putBits(bits, longSessionBitOff, session, sessionBitLen)
+	}
 	return bits
 }
 

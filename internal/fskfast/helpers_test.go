@@ -58,8 +58,29 @@ func goldenShort() []byte {
 	return bits
 }
 
+func goldenLong() []byte {
+	bits := make([]byte, longPayloadBits)
+	putBits(bits, 0, 9, 4)
+	putBits(bits, 4, 0, 2)
+	putBits(bits, 6, 0x2A, 8)
+	for i := 14; i < 55; i++ {
+		if i%3 == 0 {
+			bits[i] = 1
+		}
+	}
+	for i := 55; i < 96; i++ {
+		if i%5 == 0 {
+			bits[i] = 1
+		}
+	}
+	putBits(bits, 96, 0x5A, 8)
+	return bits
+}
+
 func payloadFor(t Type) []byte {
-	_ = t
+	if t == TypeFL8 {
+		return goldenLong()
+	}
 	return goldenShort()
 }
 

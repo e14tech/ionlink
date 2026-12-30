@@ -249,7 +249,10 @@ func decodeIterative(s *spec, raw [][]float64) ([]byte, []byte, int, bool) {
 	return nil, nil, iterMaxPasses, false
 }
 
-func crcError() error {
+func crcError(s *spec) error {
+	if s != nil && s.typ == TypeFL8 {
+		return fmt.Errorf("CRC-24 mismatch")
+	}
 	return fmt.Errorf("CRC-16 mismatch")
 }
 
@@ -282,18 +285,18 @@ func decodeAt(samples []float64, d Detection, opt Options) (Result, decodeTrace,
 	}
 	if payload == nil {
 		if opt.DisableIterative {
-			return Result{Detection: d}, tr, crcError()
+			return Result{Detection: d}, tr, crcError(s)
 		}
 		var ok bool
 		var iterInfo []byte
 		payload, iterInfo, tr.passes, ok = decodeIterative(s, raw)
 		_ = iterInfo
 		if !ok {
-			return Result{Detection: d}, tr, crcError()
+			return Result{Detection: d}, tr, crcError(s)
 		}
 		tr.iterative = true
 	}
-	if !sessionAllowed(opt, payload) {
+	if !sessionAllowed(opt, d.Type, payload) {
 		return Result{Detection: d}, tr, fmt.Errorf("session mismatch")
 	}
 	res := finishResult(samples, d, payload, tr.iterative)

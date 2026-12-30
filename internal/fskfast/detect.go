@@ -440,9 +440,9 @@ func searchTimedDetection(samples []float64, t Type, expectedStart int, opt Opti
 	return d, nil
 }
 
-func sessionAllowed(opt Options, payload []byte) bool {
+func sessionAllowed(opt Options, t Type, payload []byte) bool {
 	if !opt.FilterSession {
 		return true
 	}
-	return payloadSession(payload) == opt.Session
+	return payloadSessionFor(t, payload) == opt.Session
 }
