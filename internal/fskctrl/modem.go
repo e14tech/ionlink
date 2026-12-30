@@ -88,7 +88,13 @@ type toneTables struct {
 	sin [NTones][SymSamp]float64
 }
 
+var tableCache = map[int]*toneTables{}
+
 func makeTables(cfoHz float64) *toneTables {
+	key := int(math.Round(cfoHz * 1000))
+	if t, ok := tableCache[key]; ok {
+		return t
+	}
 	t := &toneTables{}
 	for k := 0; k < NTones; k++ {
 		w := 2 * math.Pi * ToneHz(k, cfoHz) / float64(SampleRate)
@@ -97,6 +103,9 @@ func makeTables(cfoHz float64) *toneTables {
 			t.cos[k][n] = math.Cos(ang)
 			t.sin[k][n] = math.Sin(ang)
 		}
+	}
+	if len(tableCache) < 512 {
+		tableCache[key] = t
 	}
 	return t
 }
@@ -166,6 +175,15 @@ func hardTone(norm *[NTones]float64) int {
 
 // DemodSymbolEnergies returns per-symbol normalized 16-tone energies.
 func DemodSymbolEnergies(samples []float64, start int, nsym int, cfoHz float64) [][NTones]float64 {
+	raw := DemodSymbolEnergiesRaw(samples, start, nsym, cfoHz)
+	for s := range raw {
+		normalizeEnergies(&raw[s])
+	}
+	return raw
+}
+
+// DemodSymbolEnergiesRaw returns per-symbol un-normalized 16-tone energies.
+func DemodSymbolEnergiesRaw(samples []float64, start int, nsym int, cfoHz float64) [][NTones]float64 {
 	tab := makeTables(cfoHz)
 	out := make([][NTones]float64, nsym)
 	for s := 0; s < nsym; s++ {
@@ -175,7 +193,6 @@ func DemodSymbolEnergies(samples []float64, start int, nsym int, cfoHz float64) 
 		}
 		var e [NTones]float64
 		toneEnergies(samples[off:off+SymSamp], tab, &e)
-		normalizeEnergies(&e)
 		out[s] = e
 	}
 	return out
@@ -189,37 +206,4 @@ func dataSoftFromEnergies(length Length, energies [][NTones]float64) []float64 {
 		copy(soft[i*4:], llr[:])
 	}
 	return soft
-}
-
-func estimateSNR(length Length, energies [][NTones]float64) float64 {
-	var acc float64
-	n := 0
-	for _, g := range syncGroups(length) {
-		for i, tone := range g.tones {
-			e := energies[g.pos+i]
-			sig := e[tone]
-			noise := 0.0
-			for k := 0; k < NTones; k++ {
-				if k != tone {
-					noise += e[k]
-				}
-			}
-			noise /= 15
-			if noise < 1e-12 {
-				noise = 1e-12
-			}
-			acc += sig / noise
-			n++
-		}
-	}
-	if n == 0 {
-		return 0
-	}
-	toneSNR := acc / float64(n)
-	// Scale tone-bin SNR to a 2500 Hz noise bandwidth.
-	snr2500 := toneSNR * (ToneSpace / 2500.0)
-	if snr2500 < 1e-12 {
-		snr2500 = 1e-12
-	}
-	return 10 * math.Log10(snr2500)
 }

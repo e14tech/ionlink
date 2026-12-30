@@ -31,6 +31,8 @@ func TestInterleaverPermutationAndInverse(t *testing.T) {
 	check(LongCodedBits, LongIlvS)
 }
 
+// The golden vectors below were cross-checked against an independent
+// reference implementation of the v0.7.0 slow-control coding chain.
 func TestGoldenShortChain(t *testing.T) {
 	payload := goldenShortPayload()
 	if bitsString(payload) != "0010101001011101010100111100010010" {

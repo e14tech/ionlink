@@ -51,3 +51,15 @@ Reserved types 0, 1, 4, 6, 10, 12..15 are ignored. Type 5 DISC is used only insi
 ## Callsign packing (41 bits)
 Alphabet: 0 space (pad), 1..26 A..Z, 27..36 0..9. Base 1-6 chars, padded right with spaces to 6, read as base-37. Suffix code: 0 none, 1..15 -1..-15, 16..25 /0../9, 26..51 /A../Z, 52 /MM, 53 /AM, 54 /QRP. raw = suffix_code * 37^6 + base_val. 0x1FFFFFFFFFF = CQ. Values >= 512 * 37^6 (other than CQ) and 0 are reserved.
 Examples: KE0CPH 0x0002E1B148E; KE0CPH-7 0x0045C9C3A0D; KE0CPH-10 0x0062765DC68; W1AW/P 0x018E04B648C.
+
+## Streaming receiver events
+The standalone streaming receiver (`NewReceiver`, `Feed`, `Flush`) reports frames without changing the wire format. Sample indices are absolute counts of samples fed since the receiver was created, starting at 0.
+
+- `EventArriving`: the 24-symbol start group of a candidate has been seen. Length is tentative. Idle start-group thresholds are 0.1553 (short) and 0.1477 (long). `ExpectedEnd` is `Start` plus 61,440 or 104,448 samples.
+- `EventCancelled`: an arriving candidate did not hold up. A cancelled long candidate can still be reported later by the full-frame idle search.
+- `EventFrame`: a CRC-good frame decoded. `SNRDB` is the calibrated estimate below.
+
+Each physical frame produces at most one of each event. Timed-reply mode (`ArmTimedReply`) searches ±0.5 s around an expected start for both lengths; CRC decides, with no sync-score threshold.
+
+## Calibrated SNR estimate
+SNR is referenced to a 2500 Hz noise bandwidth: `10 log10(mean signal power / noise power in 2500 Hz)`. The estimator uses un-normalized tone energies of the known symbols (sync symbols before decode; all symbols after a successful decode, with data tones regenerated from the payload). Neighbour tones are left out of the noise bins. Tone-bin SNR is converted with a 31.25 Hz bin bandwidth. The estimate stays valid if the audio was filtered narrowly, because noise is measured inside the 16 tone bins. A steady carrier inside the 500 Hz band is counted as noise.

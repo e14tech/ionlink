@@ -7,7 +7,8 @@ const (
 	detectMinScoreLong     = 0.1138
 	refineTimeSpan         = 32
 	maxCandidatesPerLength = 8
-	timedSearchHalfWindow  = SampleRate / 2 // 0.5 s
+	detectCapWindow        = 30 * SampleRate // cap applies per 30 s of audio
+	timedSearchHalfWindow  = SampleRate / 2  // 0.5 s
 )
 
 // Detection is a candidate slow-control frame.
@@ -16,9 +17,11 @@ type Detection struct {
 	Start  int
 	FreqHz float64
 	Score  float64
-	// SNRDB is an informational estimate from sync-tone energies.
-	// It is not yet calibrated.
-	SNRDB float64
+	// SNRDB is a calibrated estimate referenced to a 2500 Hz noise bandwidth.
+	// Before decode it uses the sync symbols only. SNRValid is false when the
+	// estimate was not computed.
+	SNRDB    float64
+	SNRValid bool
 }
 
 type spectro struct {
@@ -157,9 +160,6 @@ func findPeaks(sp spectro, samples []float64, length Length) []peak {
 		peaks = append(peaks, peak{start: start, cfoIdx: bestCFO, score: bestScore})
 	}
 	peaks = nmsPeaks(peaks, length.Samples()/2)
-	if len(peaks) > maxCandidatesPerLength {
-		peaks = peaks[:maxCandidatesPerLength]
-	}
 	return peaks
 }
 
@@ -199,16 +199,47 @@ func nmsPeaks(peaks []peak, minDist int) []peak {
 }
 
 func refinePeak(samples []float64, p peak, coarseCFO float64, length Length) Detection {
-	bestStart := p.start
-	bestCFO := coarseCFO
-	bestScore := p.score
-	need := length.Samples()
+	return refinePeakWindow(samples, p, coarseCFO, length, 0, len(samples)-length.Samples())
+}
 
+func refinePeakWindow(samples []float64, p peak, coarseCFO float64, length Length, startLo, startHi int) Detection {
+	need := length.Samples()
+	if startLo < 0 {
+		startLo = 0
+	}
+	maxStart := len(samples) - need
+	if startHi > maxStart {
+		startHi = maxStart
+	}
+	scoreFn := func(start int, tab *toneTables) float64 {
+		return scoreExact(samples, start, 0, length, tab)
+	}
+	bestStart, bestCFO, bestScore := refineGeneric(samples, p.start, coarseCFO, p.score, need, startLo, startHi, scoreFn)
+	raw := DemodSymbolEnergiesRaw(samples, bestStart, length.TotalSyms(), bestCFO)
+	snr, valid := estimateSNR(length, raw, nil)
+	return Detection{
+		Length:   length,
+		Start:    bestStart,
+		FreqHz:   bestCFO,
+		Score:    bestScore,
+		SNRDB:    snr,
+		SNRValid: valid,
+	}
+}
+
+func refineGeneric(samples []float64, start0 int, coarseCFO, score0 float64, need, startLo, startHi int, scoreFn func(start int, tab *toneTables) float64) (int, float64, float64) {
+	bestStart := start0
+	bestCFO := coarseCFO
+	bestScore := score0
+
+	inWindow := func(start int) bool {
+		return start >= startLo && start <= startHi && start >= 0 && start+need <= len(samples)
+	}
 	try := func(start int, cfo float64, tab *toneTables) {
-		if start < 0 || start+need > len(samples) {
+		if !inWindow(start) {
 			return
 		}
-		sc := scoreExact(samples, start, cfo, length, tab)
+		sc := scoreFn(start, tab)
 		if sc > bestScore {
 			bestScore = sc
 			bestStart = start
@@ -218,10 +249,10 @@ func refinePeak(samples []float64, p peak, coarseCFO float64, length Length) Det
 
 	tab := makeTables(coarseCFO)
 	for ds := -refineTimeSpan; ds <= refineTimeSpan; ds++ {
-		try(p.start+ds, coarseCFO, tab)
+		try(start0+ds, coarseCFO, tab)
 	}
 	for df := -coarseCFOStep; df <= coarseCFOStep; df++ {
-		cfo := bestCFO + df
+		cfo := coarseCFO + df
 		if cfo < SearchCFOMin-5 || cfo > SearchCFOMax+5 {
 			continue
 		}
@@ -235,10 +266,10 @@ func refinePeak(samples []float64, p peak, coarseCFO float64, length Length) Det
 	const plateau = 1e-4
 	lo, hi := bestStart, bestStart
 	for s := bestStart - 3; s <= bestStart+3; s++ {
-		if s < 0 || s+need > len(samples) {
+		if !inWindow(s) {
 			continue
 		}
-		sc := scoreExact(samples, s, bestCFO, length, tab)
+		sc := scoreFn(s, tab)
 		if sc+plateau >= bestScore {
 			if s < lo {
 				lo = s
@@ -249,16 +280,14 @@ func refinePeak(samples []float64, p peak, coarseCFO float64, length Length) Det
 		}
 	}
 	bestStart = (lo + hi) / 2
-	bestScore = scoreExact(samples, bestStart, bestCFO, length, tab)
-
-	energies := DemodSymbolEnergies(samples, bestStart, length.TotalSyms(), bestCFO)
-	return Detection{
-		Length: length,
-		Start:  bestStart,
-		FreqHz: bestCFO,
-		Score:  bestScore,
-		SNRDB:  estimateSNR(length, energies),
+	if bestStart < startLo {
+		bestStart = startLo
 	}
+	if bestStart > startHi {
+		bestStart = startHi
+	}
+	bestScore = scoreFn(bestStart, tab)
+	return bestStart, bestCFO, bestScore
 }
 
 func bestPeakInWindow(samples []float64, length Length, lo, hi int) (peak, []float64, bool) {
@@ -297,6 +326,8 @@ func bestPeakInWindow(samples []float64, length Length, lo, hi int) (peak, []flo
 }
 
 // Detect searches for short and long slow-control frames independently.
+// At most 8 candidates per length are kept in each 30 s of audio, so a long
+// recording does not lose later frames to a whole-buffer cap.
 func Detect(samples []float64) []Detection {
 	if len(samples) < ShortSamples {
 		return nil
@@ -309,12 +340,14 @@ func Detect(samples []float64) []Detection {
 			continue
 		}
 		minScore := detectMinScore(length)
+		var refined []Detection
 		for _, p := range findPeaks(sp, samples, length) {
 			d := refinePeak(samples, p, sp.cfo[p.cfoIdx], length)
 			if d.Score >= minScore {
-				out = append(out, d)
+				refined = append(refined, d)
 			}
 		}
+		out = append(out, capDetectionsPerWindow(refined)...)
 	}
 	for i := 0; i < len(out); i++ {
 		for j := i + 1; j < len(out); j++ {
@@ -343,6 +376,53 @@ func SearchTimed(samples []float64, length Length, expectedStart int) (Result, e
 	if !ok {
 		return Result{}, errTimedWindow
 	}
-	d := refinePeak(samples, p, cfos[p.cfoIdx], length)
+	d := refinePeakWindow(samples, p, cfos[p.cfoIdx], length, lo, hi)
 	return DecodeAt(samples, d)
+}
+
+func capDetectionsPerWindow(dets []Detection) []Detection {
+	if len(dets) <= maxCandidatesPerLength {
+		return dets
+	}
+	type item struct {
+		d Detection
+		i int
+	}
+	bins := map[int][]item{}
+	order := make([]int, 0)
+	for i, d := range dets {
+		bin := 0
+		if d.Start > 0 {
+			bin = d.Start / detectCapWindow
+		}
+		if _, ok := bins[bin]; !ok {
+			order = append(order, bin)
+		}
+		bins[bin] = append(bins[bin], item{d: d, i: i})
+	}
+	keep := make([]bool, len(dets))
+	for _, bin := range order {
+		items := bins[bin]
+		for i := 0; i < len(items); i++ {
+			for j := i + 1; j < len(items); j++ {
+				if items[j].d.Score > items[i].d.Score {
+					items[i], items[j] = items[j], items[i]
+				}
+			}
+		}
+		n := maxCandidatesPerLength
+		if n > len(items) {
+			n = len(items)
+		}
+		for k := 0; k < n; k++ {
+			keep[items[k].i] = true
+		}
+	}
+	out := make([]Detection, 0, len(dets))
+	for i, d := range dets {
+		if keep[i] {
+			out = append(out, d)
+		}
+	}
+	return out
 }
