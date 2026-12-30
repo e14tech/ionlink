@@ -24,25 +24,21 @@ func liveEngine(now *time.Time, call string, sess byte, lines *[]string) *Engine
 
 // audioLink runs two engines over encoded audio, half duplex, in 30 ms steps.
 type audioLink struct {
-	now  time.Time
-	e    [2]*Engine
-	pcm  [2][]float64
-	pos  [2]int
-	mute [2]bool
-	n    [2]int
-	// drop, when set, silences the nth transmission from station from.
-	drop func(from, n int) bool
-	// spoil, when set, changes the audio that goes on the air.
-	spoil func(from int, pcm []float64) []float64
-	// hear, when set, impairs audio arriving at station to.
-	hear func(to int, pcm []float64) []float64
-	// sent records each transmission so tests can decode what went on the air.
+	now         time.Time
+	e           [2]*Engine
+	pcm         [2][]float64
+	pos         [2]int
+	mute        [2]bool
+	n           [2]int
+	drop        func(from, n int) bool
+	spoil       func(from int, pcm []float64) []float64
+	hear        func(to int, pcm []float64) []float64
 	sent        [][]float64
 	from        []int
 	sentType    []byte
 	sentGear    []int
 	sentAt      []time.Time
-	sentCtrl    []phy.ControlFrame
+	sentCtrl    []ctrlFrame
 	sentCtrlOK  []bool
 	dataTX      [2]bool
 	hearControl bool
@@ -64,9 +60,8 @@ func (l *audioLink) run(sec float64) {
 		for k := range l.e {
 			if l.pcm[k] == nil {
 				if tx := l.e[k].PullTX(); len(tx) > 0 {
-					// Classify before spoiling so a spoiled first frame still counts as data.
 					typ, gear := byte(0), -1
-					cf, ctrlOK := phy.DecodeControl(tx)
+					cf, ctrlOK := decodeCtrlPCM(tx)
 					if ctrlOK {
 						typ = cf.Type
 					} else {
@@ -127,7 +122,7 @@ func (l *audioLink) run(sec float64) {
 func (l *audioLink) connect(t *testing.T) {
 	t.Helper()
 	l.e[0].Connect("KE0AAA", "KE0BBB")
-	for i := 0; i < 400; i++ {
+	for i := 0; i < 1200; i++ {
 		l.run(0.03)
 		if l.e[0].State() == StateConnected && l.e[1].State() == StateConnected {
 			return
@@ -136,13 +131,13 @@ func (l *audioLink) connect(t *testing.T) {
 	t.Fatalf("not connected: %s / %s", l.e[0].State(), l.e[1].State())
 }
 
-// holdSNR: SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 func holdSNR(e *Engine, snr float64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.holdSNR = snr
 	e.holdSNROn = true
 	e.snr = snr
+	e.snrValid = true
 }
 
 func gearFromAudio(pcm []float64) int {
@@ -186,17 +181,89 @@ func (l *audioLink) bothIdle(limit float64) bool {
 func countDISC(sent [][]float64) int {
 	n := 0
 	for _, pcm := range sent {
-		if cf, ok := phy.DecodeControl(pcm); ok && cf.Type == proto.FrameDISC {
+		if cf, ok := decodeCtrlPCM(pcm); ok && cf.Type == proto.FrameDISC {
 			n++
 		}
 	}
 	return n
 }
 
-// wireControl packs and unpacks a control frame through the real encoder.
-func wireControl(c phy.ControlFrame) (phy.ControlFrame, bool) {
-	if c.Extra == 0 {
-		c.Extra = proto.ProtoVersion
+func decodeCtrlPCM(pcm []float64) (ctrlFrame, bool) {
+	rx := phy.NewFSKCtrlReceiver()
+	ev := rx.Feed(pcm)
+	ev = append(ev, rx.Flush()...)
+	for _, e := range ev {
+		if e.Kind != phy.FSKCtrlEventFrame {
+			continue
+		}
+		cf, ok := decodeFSKEvent(e)
+		if ok {
+			return cf, true
+		}
 	}
-	return phy.DecodeControl(phy.EncodeControlBW(c, 2300))
+	return ctrlFrame{}, false
+}
+
+func encodeCtrlPCM(c ctrlFrame) []float64 {
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300})
+	switch c.Type {
+	case proto.FrameCONNECT:
+		if c.From == "" {
+			c.From = "KE0AAA"
+		}
+		if c.To == "" {
+			c.To = "KE0BBB"
+		}
+		c.Long = true
+		c.Version = proto.ProtoVersion
+	case proto.FrameCONACK, ctrlRefuse:
+		if c.From == "" {
+			c.From = "KE0BBB"
+		}
+		if c.To == "" {
+			c.To = "KE0AAA"
+		}
+		c.Long = true
+		c.Version = proto.ProtoVersion
+	case proto.FrameDISC:
+		if c.From == "" {
+			c.From = "KE0AAA"
+		}
+		c.Long = true
+	}
+	if c.From != "" {
+		e.cfg.MyCall = c.From
+	}
+	if c.Session == 0 {
+		c.Session = 9
+	}
+	pcm, err := e.packAndModulate(c)
+	if err != nil {
+		return nil
+	}
+	return pcm
+}
+
+func wireControl(c ctrlFrame) (ctrlFrame, bool) {
+	pcm := encodeCtrlPCM(c)
+	if len(pcm) == 0 {
+		return ctrlFrame{}, false
+	}
+	return decodeCtrlPCM(pcm)
+}
+
+func testCONNECT(session byte, from, to string) ctrlFrame {
+	return ctrlFrame{Type: proto.FrameCONNECT, Session: session, From: from, To: to, Version: proto.ProtoVersion, Long: true, Bandwidth: bwCode2300}
+}
+
+func testCONACK(session byte, from, to string, gear int) ctrlFrame {
+	return ctrlFrame{Type: proto.FrameCONACK, Session: session, From: from, To: to, Version: proto.ProtoVersion, Long: true, Gear: byte(gear), FirstGear: gear}
+}
+
+func injectCONNECT(e *Engine, session byte, from string) {
+	e.handleControl(testCONNECT(session, from, e.cfg.MyCall))
+}
+
+func injectCONACK(e *Engine, session byte, from string) {
+	e.handleControl(testCONACK(session, from, e.cfg.MyCall, e.gear))
 }

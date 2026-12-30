@@ -1,18 +1,17 @@
 package arq
 
 import (
-	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
-func (e *Engine) progressSince(cf phy.ControlFrame, prevSeq byte, prevSACK byte) bool {
-	if cf.Seq&15 != prevSeq&15 {
+func (e *Engine) progressSince(cf ctrlFrame, prevSeq byte, prevSACK byte) bool {
+	if cf.Seq != prevSeq {
 		return true
 	}
 	return cf.SACK&^prevSACK != 0
 }
 
-func (e *Engine) handleAnswer(cf phy.ControlFrame) {
+func (e *Engine) handleAnswer(cf ctrlFrame) {
 	if e.state != StateConnected || cf.Session != e.session {
 		return
 	}
@@ -110,7 +109,7 @@ func (e *Engine) handleAnswer(cf phy.ControlFrame) {
 	e.emit("GEAR " + itoa(e.gear))
 }
 
-func (e *Engine) handleStatusAnswer(cf phy.ControlFrame, named int, progress bool) {
+func (e *Engine) handleStatusAnswer(cf ctrlFrame, named int, progress bool) {
 	idle := e.statusIdle
 	limit := e.statusLimit
 	gearBefore := e.gear
@@ -165,7 +164,7 @@ func (e *Engine) handleStatusAnswer(cf phy.ControlFrame, named int, progress boo
 	e.maybeSendData()
 }
 
-func (e *Engine) followLowerGear(next int, cf phy.ControlFrame) {
+func (e *Engine) followLowerGear(next int, cf ctrlFrame) {
 	if next < 0 {
 		next = 0
 	}
@@ -224,13 +223,10 @@ func (e *Engine) nextExpectedFromBurst() byte {
 	return e.seq + 1
 }
 
-func (e *Engine) applySACKAllowEmpty(cf phy.ControlFrame) bool {
-	if cf.SACK&1 != 0 {
-		return false
-	}
+func (e *Engine) applySACKAllowEmpty(cf ctrlFrame) bool {
 	if len(e.burst) == 0 {
 		want := e.seq + 1
-		return cf.Seq == want || cf.Seq == want&15
+		return cf.Seq == want
 	}
 	return e.applySACK(cf)
 }

@@ -72,8 +72,8 @@ func waitExact(t *testing.T, l *audioLink, who int, want []byte, limit float64) 
 	t.Fatalf("station %d did not receive %d bytes", who, len(want))
 }
 
-func sentControls(l *audioLink, from int, typ byte) []phy.ControlFrame {
-	var out []phy.ControlFrame
+func sentControls(l *audioLink, from int, typ byte) []ctrlFrame {
+	var out []ctrlFrame
 	for i, pcm := range l.sent {
 		if l.from[i] != from {
 			continue
@@ -197,7 +197,7 @@ func TestSpec01LoseTurnFrames(t *testing.T) {
 				if len(l3.pcm[from]) == 0 {
 					return false
 				}
-				cf, ok := phy.DecodeControl(l3.pcm[from])
+				cf, ok := decodeCtrlPCM(l3.pcm[from])
 				if !ok {
 					return false
 				}
@@ -291,7 +291,7 @@ func TestSpec03OldOverAndOldData(t *testing.T) {
 		recv = 0
 	}
 	beforeTurn, beforeN := l.e[recv].turn, l.e[recv].turnN
-	old := phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3, Extra: proto.ProtoVersion}, 2300)
+	old := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3})
 	l.e[recv].PushRX(old)
 	runChecked(t, l, 0.5)
 	if l.e[recv].turn != beforeTurn || l.e[recv].turnN != beforeN {
@@ -338,7 +338,7 @@ func TestSpec04MissedNewHolderDataThenStatus(t *testing.T) {
 			if l.from[i] != 1 {
 				continue
 			}
-			if cf, ok := phy.DecodeControl(l.sent[i]); ok && firstHeard == 0 {
+			if cf, ok := decodeCtrlPCM(l.sent[i]); ok && firstHeard == 0 {
 				firstHeard = cf.Type
 			}
 		}
@@ -369,7 +369,7 @@ func TestSpec04MissedNewHolderDataThenStatus(t *testing.T) {
 	if e.Gear() != 1 {
 		t.Fatalf("gear after 1st try = %d, want 1", e.Gear())
 	}
-	e.handleOVER(phy.ControlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 5, Extra: proto.ProtoVersion})
+	e.handleOVER(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 5})
 	if e.Gear() != 0 {
 		t.Fatalf("gear after repeated OVER on gear 1 = %d, want 0 (must step down, not adopt OVER gear)", e.Gear())
 	}
@@ -393,8 +393,8 @@ func TestSpec05Gear3ToGear0NoRecutIfLastAckLost(t *testing.T) {
 	lost := false
 	var firstAir int
 	l.drop = func(k, n int) bool {
-		if k == 1 && !lost && len(l.pcm[1]) == phy.ControlSamplesBW(2300) {
-			if cf, ok := phy.DecodeControl(l.pcm[1]); ok && cf.Type == proto.FrameACK {
+		if k == 1 && !lost && len(l.pcm[1]) == phy.FSKCtrlShortSamples {
+			if cf, ok := decodeCtrlPCM(l.pcm[1]); ok && cf.Type == proto.FrameACK {
 				lost = true
 				return true
 			}
@@ -467,7 +467,7 @@ func TestSpec06StatusAnswerLostWithRecut(t *testing.T) {
 			return false
 		}
 		// Spec line 119: STATUS is answered with ACK (or BREAK), not NAK.
-		if cf, ok := phy.DecodeControl(l.pcm[1]); ok && (cf.Type == proto.FrameACK || cf.Type == proto.FrameNAK || cf.Type == proto.FrameBREAK) && status > 0 {
+		if cf, ok := decodeCtrlPCM(l.pcm[1]); ok && (cf.Type == proto.FrameACK || cf.Type == proto.FrameNAK || cf.Type == proto.FrameBREAK) && status > 0 {
 			lost++
 			return true
 		}
@@ -584,7 +584,7 @@ func TestSpec08EndlessNAKHighSNREnds(t *testing.T) {
 			low = l.e[0].gear
 		}
 		if bursts > 0 && l.e[0].awaitAck {
-			nak := phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, Gear: 2, SNR: 20}, 2300)
+			nak := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, Gear: 2, SNR: 20})
 			l.e[0].PushRX(nak)
 		}
 		return low < 3 && l.e[0].State() != StateConnected
@@ -607,7 +607,7 @@ func TestSpec09OnlyRepliesLostNoRecut(t *testing.T) {
 	l.e[0].Write(pay)
 	lost := 0
 	l.drop = func(k, n int) bool {
-		if k == 1 && lost < 2 && len(l.pcm[1]) == phy.ControlSamplesBW(2300) {
+		if k == 1 && lost < 2 && len(l.pcm[1]) == phy.FSKCtrlShortSamples {
 			lost++
 			return true
 		}
@@ -778,7 +778,7 @@ func TestSpec13IdleHourAndIdleLimit(t *testing.T) {
 	lostPoll := 0
 	l2.drop = func(k, n int) bool {
 		if lostPoll == 0 && len(l2.pcm[k]) > 0 {
-			if cf, ok := phy.DecodeControl(l2.pcm[k]); ok && cf.Type == proto.FrameSTATUS {
+			if cf, ok := decodeCtrlPCM(l2.pcm[k]); ok && cf.Type == proto.FrameSTATUS {
 				lostPoll++
 				return true
 			}
@@ -823,7 +823,7 @@ func TestSpec13IdleHourAndIdleLimit(t *testing.T) {
 		lostPolls := 0
 		l3.drop = func(k, n int) bool {
 			if k == holder && lostPolls < 2 && len(l3.pcm[k]) > 0 {
-				if cf, ok := phy.DecodeControl(l3.pcm[k]); ok && cf.Type == proto.FrameSTATUS {
+				if cf, ok := decodeCtrlPCM(l3.pcm[k]); ok && cf.Type == proto.FrameSTATUS {
 					lostPolls++
 					return true
 				}
@@ -994,14 +994,14 @@ func hasCount(lines []string) bool {
 // T18: fails if the turn never wraps, or CONNECT is answered after data.
 func TestSpec16TurnWrapAndRepeatedCONNECT(t *testing.T) {
 	l := specLink(t)
-	cf, ok := wireControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 9, Gear: 3, Extra: proto.ProtoVersion})
+	cf, ok := wireControl(ctrlFrame{Type: proto.FrameCONNECT, Session: 9, Gear: 3})
 	if !ok {
 		t.Fatal("CONNECT did not decode")
 	}
 	before := countFrom(l, 1, proto.FrameCONACK)
 	l.e[1].txPCM = nil
 	l.e[1].handleControl(cf)
-	if cf2, ok := phy.DecodeControl(l.e[1].txPCM); !ok || cf2.Type != proto.FrameCONACK {
+	if cf2, ok := decodeCtrlPCM(l.e[1].txPCM); !ok || cf2.Type != proto.FrameCONACK {
 		t.Fatal("CONNECT before data did not repeat CONACK")
 	}
 	l.e[1].txPCM = nil
@@ -1032,14 +1032,14 @@ func TestSpec17NAKCancelledByOverOrStatus(t *testing.T) {
 		b.setTurn(turnListener)
 		b.rxOpen, b.rxBurstKnown, b.rxBurstDecoded, b.rxLastLeft = true, true, true, 1
 		b.closeRXBurst()
-		if cf, ok := phy.DecodeControl(b.txPCM); !ok || cf.Type != proto.FrameNAK {
+		if cf, ok := decodeCtrlPCM(b.txPCM); !ok || cf.Type != proto.FrameNAK {
 			t.Fatal("expected a NAK waiting")
 		}
 		seq := byte(1)
 		if typ == proto.FrameSTATUS {
 			seq = 0
 		}
-		in, ok := wireControl(phy.ControlFrame{Type: typ, Session: 9, Seq: seq, Gear: 3, Extra: proto.ProtoVersion})
+		in, ok := wireControl(ctrlFrame{Type: typ, Session: 9, Seq: seq, Gear: 3})
 		if !ok {
 			t.Fatal("control did not decode")
 		}
@@ -1047,7 +1047,7 @@ func TestSpec17NAKCancelledByOverOrStatus(t *testing.T) {
 		if len(b.txPCM) == 0 {
 			t.Fatalf("no replacement answer after type 0x%02x", typ)
 		}
-		got, ok := phy.DecodeControl(b.txPCM)
+		got, ok := decodeCtrlPCM(b.txPCM)
 		if !ok || (got.Type != proto.FrameACKOVER && got.Type != proto.FrameACK && got.Type != proto.FrameBREAK) {
 			t.Fatalf("replacement was not ACK_OVER or ACK: %+v", got)
 		}
@@ -1110,7 +1110,7 @@ func TestSpec19CompressibleDropToGear0to2OneFrame(t *testing.T) {
 		e.txData = payloadN(2000, 1)
 		e.fillBurst()
 		e.awaitAck = true
-		nak, ok := wireControl(phy.ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: e.burst[0].seq, Gear: byte(g), SNR: -14})
+		nak, ok := wireControl(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: e.burst[0].seq, Gear: byte(g), SNR: -14})
 		if !ok {
 			t.Fatal("NAK did not decode")
 		}
@@ -1131,7 +1131,7 @@ func TestSpec20FirstNAKGear1FollowedAtOnce(t *testing.T) {
 	e.Write(payloadN(40, 20))
 	e.fillBurst()
 	e.awaitAck = true
-	nak, ok := wireControl(phy.ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: e.burst[0].seq, Gear: 1, SNR: -8})
+	nak, ok := wireControl(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: e.burst[0].seq, Gear: 1, SNR: -8})
 	if !ok {
 		t.Fatal("NAK did not decode")
 	}
@@ -1271,7 +1271,7 @@ func TestSpec23DeepFadeThenNewDataUsesPollGear(t *testing.T) {
 			if l.from[i] != answerer {
 				continue
 			}
-			if cf, ok := phy.DecodeControl(l.sent[i]); ok && (cf.Type == proto.FrameACK || cf.Type == proto.FrameBREAK) {
+			if cf, ok := decodeCtrlPCM(l.sent[i]); ok && (cf.Type == proto.FrameACK || cf.Type == proto.FrameBREAK) {
 				named = int(cf.Gear)
 				return true
 			}
@@ -1405,8 +1405,8 @@ func TestSoftCombineGear5LostNAK(t *testing.T) {
 		return out
 	}
 	l.drop = func(k, n int) bool {
-		if k == 1 && !nakLost && len(l.pcm[1]) == phy.ControlSamplesBW(2300) {
-			if cf, ok := phy.DecodeControl(l.pcm[1]); ok && cf.Type == proto.FrameNAK {
+		if k == 1 && !nakLost && len(l.pcm[1]) == phy.FSKCtrlShortSamples {
+			if cf, ok := decodeCtrlPCM(l.pcm[1]); ok && cf.Type == proto.FrameNAK {
 				nakLost = true
 				return true
 			}
@@ -1438,7 +1438,7 @@ func TestRepeatedBurstFirstFrameLost(t *testing.T) {
 	l.e[0].Write(pay)
 	acks := 0
 	l.drop = func(k, n int) bool {
-		if k == 1 && len(l.pcm[1]) == phy.ControlSamplesBW(2300) {
+		if k == 1 && len(l.pcm[1]) == phy.FSKCtrlShortSamples {
 			acks++
 			return acks == 1
 		}
@@ -1502,7 +1502,7 @@ func TestSecondCallConnectSpacing(t *testing.T) {
 	dropped := false
 	l.drop = func(k, n int) bool {
 		if k == 0 && !dropped && len(l.pcm[0]) > 0 {
-			if cf, ok := phy.DecodeControl(l.pcm[0]); ok && cf.Type == proto.FrameCONNECT {
+			if cf, ok := decodeCtrlPCM(l.pcm[0]); ok && cf.Type == proto.FrameCONNECT {
 				dropped = true
 				return true
 			}
@@ -1512,7 +1512,7 @@ func TestSecondCallConnectSpacing(t *testing.T) {
 	if err := l.e[0].Connect("KE0AAA", "KE0BBB"); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, l, 8, func() bool { return dropped })
+	waitUntil(t, l, 20, func() bool { return dropped })
 	if !dropped {
 		t.Fatal("first CONNECT was not dropped")
 	}
@@ -1797,8 +1797,8 @@ func TestTimingLostNAKRepeatsWholeBurst(t *testing.T) {
 	}
 	lost := false
 	l.drop = func(k, n int) bool {
-		if k == 1 && !lost && len(l.pcm[1]) == phy.ControlSamples() {
-			if cf, ok := phy.DecodeControl(l.pcm[1]); ok && cf.Type == proto.FrameNAK {
+		if k == 1 && !lost && len(l.pcm[1]) == phy.FSKCtrlShortSamples {
+			if cf, ok := decodeCtrlPCM(l.pcm[1]); ok && cf.Type == proto.FrameNAK {
 				lost = true
 				return true
 			}

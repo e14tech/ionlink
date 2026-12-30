@@ -40,6 +40,10 @@ type FSKCtrlEvent struct {
 	SNRDB       float64
 	SNRValid    bool
 	Result      FSKCtrlResult
+	// Duplicate is set when this CRC-good frame shares a start with an
+	// earlier opposite-length decode. The engine ignores a duplicate only
+	// after the earlier frame passed session and callsign checks.
+	Duplicate bool
 }
 
 type fskCtrlSpecRow struct {
@@ -155,6 +159,20 @@ func (r *FSKCtrlReceiver) Feed(chunk []float64) []FSKCtrlEvent {
 	for _, x := range chunk {
 		r.push(x)
 	}
+	r.trimHeard()
+	return r.takeEvents()
+}
+
+// DecideBuffered finishes idle-search peaks whose full frame is already in
+// the buffer. Unlike Flush, it does not cancel open candidates or run the
+// timed-reply search, so a streaming engine can call it after every chunk.
+func (r *FSKCtrlReceiver) DecideBuffered() []FSKCtrlEvent {
+	r.events = r.events[:0]
+	r.flush = true
+	r.maybeStartNotices()
+	r.maybeIdleSearch()
+	r.maybeCandidates()
+	r.flush = false
 	r.trimHeard()
 	return r.takeEvents()
 }
@@ -588,7 +606,13 @@ func (r *FSKCtrlReceiver) considerIdlePeak(start int, length FSKCtrlLength, minS
 		return
 	}
 	for _, h := range r.heard {
-		if fskCtrlAbsInt(h.start-start) <= length.Samples()/2 {
+		if h.length == length && fskCtrlAbsInt(h.start-start) <= length.Samples()/2 {
+			return
+		}
+		// Opposite length at the same start is the both-CRC case and is
+		// reported separately. A nearby opposite-length frame that is not
+		// the same start still suppresses this peak.
+		if h.length != length && fskCtrlAbsInt(h.start-start) > fskCtrlSameFrameSamples && fskCtrlAbsInt(h.start-start) <= length.Samples()/2 {
 			return
 		}
 	}
@@ -883,11 +907,13 @@ func (r *FSKCtrlReceiver) emitFrame(res FSKCtrlResult) {
 	if r.alreadyFramed(res.Length, res.Start) {
 		return
 	}
-	// Same physical frame: opposite length within 192 samples.
-	for _, h := range r.heard {
-		if fskCtrlAbsInt(h.start-res.Start) <= fskCtrlSameFrameSamples {
-			return
-		}
+	dup := false
+	if _, ok := r.oppositeHeard(res.Length, res.Start); ok {
+		// Both lengths passed CRC at the same start. Never delay a short
+		// frame to wait for a long decode. The later frame is reported as
+		// a duplicate so a false earlier decode cannot hide a valid later
+		// one; the engine applies session, callsign, and score-ratio checks.
+		dup = true
 	}
 	r.heard = append(r.heard, fskCtrlHeardFrame{length: res.Length, start: res.Start, score: res.Score})
 	r.closeCandidatesForFrame(res.Start)
@@ -901,6 +927,7 @@ func (r *FSKCtrlReceiver) emitFrame(res FSKCtrlResult) {
 		SNRDB:       res.SNRDB,
 		SNRValid:    res.SNRValid,
 		Result:      res,
+		Duplicate:   dup,
 	})
 }
 
@@ -909,11 +936,25 @@ func (r *FSKCtrlReceiver) alreadyFramed(length FSKCtrlLength, start int) bool {
 		if h.length == length && fskCtrlAbsInt(h.start-start) <= fskCtrlSameFrameSamples {
 			return true
 		}
-		if h.length != length && fskCtrlAbsInt(h.start-start) <= fskCtrlSameFrameSamples {
-			return true
-		}
 	}
 	return false
+}
+
+func fskCtrlScoreRatio(score float64, length FSKCtrlLength) float64 {
+	th := fskCtrlDetectMinScore(length)
+	if th <= 0 {
+		return 0
+	}
+	return score / th
+}
+
+func (r *FSKCtrlReceiver) oppositeHeard(length FSKCtrlLength, start int) (fskCtrlHeardFrame, bool) {
+	for _, h := range r.heard {
+		if h.length != length && fskCtrlAbsInt(h.start-start) <= fskCtrlSameFrameSamples {
+			return h, true
+		}
+	}
+	return fskCtrlHeardFrame{}, false
 }
 
 func (r *FSKCtrlReceiver) maybeTimed() {

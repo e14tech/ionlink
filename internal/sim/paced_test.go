@@ -34,7 +34,7 @@ func TestBusyDetectorVoiceAndAWGN(t *testing.T) {
 
 func TestOneQuietConnect(t *testing.T) {
 	s := NewSession(42, QuietRoom, 3)
-	ok := s.RunConnect(proto.SampleRate * 6)
+	ok := s.RunConnect(proto.SampleRate * 25)
 	t.Logf("ok=%v state=%s/%s samples=%d", ok, s.A.State(), s.B.State(), s.Stats.ConnectSamples)
 	if !ok {
 		t.Fatal("quiet connect failed")
@@ -42,20 +42,20 @@ func TestOneQuietConnect(t *testing.T) {
 }
 
 func TestPacedConnectQuietRoom(t *testing.T) {
-	runConnectStress(t, QuietRoom, 200, 0.99, 0.99, proto.SampleRate*10, true)
+	runConnectStress(t, QuietRoom, 200, 0.99, 0.99, proto.SampleRate*25, true)
 }
 
 func TestPacedConnectModerateRoom(t *testing.T) {
-	runConnectStress(t, ModerateRoom, 200, 0.95, 0.99, proto.SampleRate*10, true)
+	runConnectStress(t, ModerateRoom, 200, 0.95, 0.99, proto.SampleRate*25, true)
 }
 
 func TestPacedConnectHFLike(t *testing.T) {
-	runConnectStress(t, HFLike, 200, 0.85, 0.95, proto.SampleRate*10, true)
+	runConnectStress(t, HFLike, 200, 0.85, 0.95, proto.SampleRate*25, true)
 }
 
 func TestPacedConnectBadHF(t *testing.T) {
 	// v0.6.0 floor from the MacBook Pro run: 77.5% first-try, 97.0% overall, 0 collisions.
-	runConnectStress(t, BadHF, 200, 0.70, 0.90, proto.SampleRate*10, false)
+	runConnectStress(t, BadHF, 200, 0.70, 0.90, proto.SampleRate*25, false)
 }
 
 func TestPacedConnectWeakGoodHF(t *testing.T) {
@@ -65,7 +65,7 @@ func TestPacedConnectWeakGoodHF(t *testing.T) {
 	// chance. On 800 fresh seeds v0.6.0 connected 47 first-try and 96 overall,
 	// and this engine 45 and 93 (no clear difference, exact McNemar p = 0.87
 	// and 0.80), so the seed count goes up and the limits stay.
-	runConnectStress(t, WeakGoodHF, 1000, 0.05, 0.10, proto.SampleRate*10, false)
+	runConnectStress(t, WeakGoodHF, 1000, 0.05, 0.10, proto.SampleRate*25, false)
 }
 
 func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed float64, window int, checkMedian bool) {
@@ -153,7 +153,7 @@ func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed fl
 func TestOneQuietTransfer(t *testing.T) {
 	payload := bytes.Repeat([]byte("IonLink-paced-"), 20)
 	s := NewSession(77, QuietRoom, 3)
-	ok := s.Transfer(payload, false, proto.SampleRate*12)
+	ok := s.Transfer(payload, false, proto.SampleRate*90)
 	t.Logf("ok=%v delivered=%d/%d collisions=%d", ok, s.B.RxAvailable()+s.Stats.Delivered, len(payload), s.Stats.Collisions)
 	if !ok {
 		t.Fatal("quiet transfer failed")

@@ -25,7 +25,9 @@ const (
 	waitLong
 )
 
-const maxPauseSamples = 6 * proto.SampleRate
+// maxPauseSamples is long enough for a long control lock hold (9.204 s) and
+// the longest in-band data frame plus RXLockSlackMs.
+const maxPauseSamples = 20 * proto.SampleRate
 
 func msSamples(ms int) int64 {
 	return int64(ms) * int64(proto.SampleRate) / 1000
@@ -83,20 +85,21 @@ func (e *Engine) queueOVER() {
 	e.setRXLock(false)
 	e.rxOpen = false
 	e.rxBurstKnown = false
-	e.queueControl(phy.ControlFrame{
+	e.queueControl(ctrlFrame{
 		Type: proto.FrameOVER, Session: e.session, Seq: e.overTurn,
-		SNR: int(e.snr), Gear: e.overGear, Extra: proto.ProtoVersion,
+		SNR: int(e.snr), Gear: e.overGear,
 	})
 	e.overSent = true
 	e.awaitOver = true
 	e.setTurn(turnHanding)
 	e.clearBurstRX()
+	e.clearPreBurst()
 }
 
 func (e *Engine) queueACKOVER(turn byte) {
-	e.queueTurnaroundReply(phy.ControlFrame{
+	e.queueTurnaroundReply(ctrlFrame{
 		Type: proto.FrameACKOVER, Session: e.session, Seq: turn,
-		SNR: int(e.snr), Gear: byte(e.recommendGear()), Extra: proto.ProtoVersion,
+		SNR: int(e.snr), Gear: byte(e.recommendGear()),
 	})
 	e.clearAfterReply()
 }
@@ -111,9 +114,9 @@ func (e *Engine) queueSTATUS(limit int, idle bool) {
 	if limit > proto.MaxGear {
 		limit = proto.MaxGear
 	}
-	e.queueControl(phy.ControlFrame{
+	e.queueControl(ctrlFrame{
 		Type: proto.FrameSTATUS, Session: e.session, Seq: e.turnN,
-		SNR: int(e.snr), Gear: byte(limit), Extra: proto.ProtoVersion,
+		SNR: int(e.snr), Gear: byte(limit),
 	})
 	e.awaitStatus = true
 	e.statusLimit = limit
@@ -129,11 +132,12 @@ func (e *Engine) armWait(k waitKind) {
 	e.waitLastSamp = e.samplesNow()
 	e.jitterLeft = 0
 	if k == waitShort {
-		ctrl := phy.ControlSamplesBW(e.cfg.Bandwidth)
-		e.waitNeed = int64(ctrl) + msSamples(proto.ShortWaitExtraMs)
+		e.waitNeed = int64(shortCtrlSamples()) + msSamples(proto.ShortWaitExtraMs)
+		e.armTimedReply()
 		return
 	}
 	e.waitNeed = msSamples(proto.LongWaitMs)
+	e.armTimedReply()
 }
 
 func (e *Engine) advanceWait() {
@@ -201,6 +205,7 @@ func (e *Engine) endWait() {
 	e.waitPaused = 0
 	e.jitterLeft = 0
 	e.waitArmed = false
+	e.disarmTimedReply()
 }
 
 func (e *Engine) cancelQueuedReply() {
@@ -226,6 +231,8 @@ func (e *Engine) becomeListener() {
 	e.turnN = e.overTurn
 	e.setTurn(turnListener)
 	e.clearBurstRX()
+	e.clearPreBurst()
+	e.clearPeerSig()
 	e.awaitOver = false
 	e.overSent = false
 	e.awaitAck = false
@@ -248,6 +255,7 @@ func (e *Engine) becomeHolder(turn byte) {
 	e.endWait()
 	e.pollGear = -1
 	e.clearBurstRX()
+	e.clearPreBurst()
 }
 
 func (e *Engine) firstBurstSamples(gear int) int {
@@ -258,7 +266,7 @@ func (e *Engine) firstBurstSamples(gear int) int {
 	return n * phy.FrameSamples(gear)
 }
 
-func (e *Engine) takeOVERAsHolder(cf phy.ControlFrame) {
+func (e *Engine) takeOVERAsHolder(cf ctrlFrame) {
 	e.cancelQueuedReply()
 	e.becomeHolder(cf.Seq)
 	if cf.Gear <= proto.MaxGear {
@@ -281,7 +289,7 @@ func (e *Engine) takeOVERAsHolder(cf phy.ControlFrame) {
 	e.queueACKOVER(e.turnN)
 }
 
-func (e *Engine) handleOVER(cf phy.ControlFrame) {
+func (e *Engine) handleOVER(cf ctrlFrame) {
 	if e.state != StateConnected || cf.Session != e.session {
 		return
 	}
@@ -326,7 +334,7 @@ func (e *Engine) handleOVER(cf phy.ControlFrame) {
 	}
 }
 
-func (e *Engine) handleACKOVER(cf phy.ControlFrame) {
+func (e *Engine) handleACKOVER(cf ctrlFrame) {
 	if e.state != StateConnected || cf.Session != e.session {
 		return
 	}
@@ -337,7 +345,7 @@ func (e *Engine) handleACKOVER(cf phy.ControlFrame) {
 	e.becomeListener()
 }
 
-func (e *Engine) handleSTATUS(cf phy.ControlFrame) {
+func (e *Engine) handleSTATUS(cf ctrlFrame) {
 	if e.state != StateConnected || cf.Session != e.session {
 		return
 	}
@@ -355,7 +363,7 @@ func (e *Engine) handleSTATUS(cf phy.ControlFrame) {
 	e.answerSTATUS(cf)
 }
 
-func (e *Engine) answerSTATUS(cf phy.ControlFrame) {
+func (e *Engine) answerSTATUS(cf ctrlFrame) {
 	if e.discWanted {
 		e.sendDISC()
 		return
@@ -383,8 +391,8 @@ func (e *Engine) answerSTATUS(cf phy.ControlFrame) {
 	if len(e.txData) > 0 {
 		typ = proto.FrameBREAK
 	}
-	e.queueTurnaroundReply(phy.ControlFrame{
-		Type: byte(typ), Session: e.session, Seq: base, SACK: sack, Extra: base & 15,
+	e.queueTurnaroundReply(ctrlFrame{
+		Type: byte(typ), Session: e.session, Seq: base, SACK: sack,
 		SNR: int(e.snr), Gear: byte(rec),
 	})
 	e.clearAfterReply()
@@ -440,15 +448,7 @@ func (e *Engine) maybeIdleStatus() {
 		return
 	}
 	idleFor := e.samplesNow() - e.idleSinceSamp
-	need := msSamples(proto.IdleStatusFirstMs)
-	switch e.idleStatusN {
-	case 1:
-		need = msSamples(proto.IdleStatusSecondMs)
-	default:
-		if e.idleStatusN >= 2 {
-			need = msSamples(proto.IdleStatusPeriodMs)
-		}
-	}
+	need := msSamples(proto.IdleStatusPeriodMs)
 	if !e.live() {
 		e.overIdle++
 		if e.overIdle < 8 {
@@ -500,9 +500,9 @@ func (e *Engine) maybeRepeatTurn() {
 			return
 		}
 		e.clearRXPCM()
-		e.queueControl(phy.ControlFrame{
+		e.queueControl(ctrlFrame{
 			Type: proto.FrameOVER, Session: e.session, Seq: e.overTurn,
-			SNR: int(e.snr), Gear: e.overGear, Extra: proto.ProtoVersion,
+			SNR: int(e.snr), Gear: e.overGear,
 		})
 		return
 	}
@@ -532,7 +532,7 @@ func (e *Engine) maybeListenerDISC() {
 	// The 7 s quiet wait applies only before the random delay starts. Once the
 	// delay is running, discQuietSamp marks its start, so checking 7 s again
 	// here would double the wait.
-	if !e.discJitterOn && e.samplesNow()-e.discQuietSamp < msSamples(proto.LongWaitMs) {
+	if !e.discJitterOn && e.samplesNow()-e.discQuietSamp < msSamples(proto.ListenerNoLockMs) {
 		return
 	}
 	if !e.discJitterOn {
@@ -565,10 +565,8 @@ func (e *Engine) sendDISC() {
 	e.statusHost = false
 	e.connWaitSamp = e.samplesNow()
 	e.clearBurstRX()
-	e.queueControl(phy.ControlFrame{
-		Type: proto.FrameDISC, Session: e.session, Seq: 0,
-		SNR: int(e.snr), Gear: byte(e.gear), BurstLen: (e.rxSeq + 1) & 15,
-	})
+	e.queueDISC(false)
+	e.armTimedReply()
 }
 
 func (e *Engine) confirmHandoffFromData(seq byte) bool {

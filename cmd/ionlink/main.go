@@ -243,9 +243,16 @@ func decodeFile(samples []float64) bool {
 	if r.CFOHz > 0.5 || r.CFOHz < -0.5 {
 		aligned = sync.ApplyCFOCorrection(aligned, r.CFOHz)
 	}
-	if cf, ok := phy.DecodeControl(aligned); ok {
-		fmt.Printf("CONTROL type=0x%02x session=%d seq=%d snr=%d gear=%s\n", cf.Type, cf.Session, cf.Seq, cf.SNR, proto.GearLabel(int(cf.Gear)))
-		return true
+	if frames := phy.DecodeFSKCtrl(samples); len(frames) > 0 {
+		res := frames[0]
+		if res.Short != nil {
+			fmt.Printf("CONTROL short type=%d session=%d\n", res.Short.Type, res.Short.Session)
+			return true
+		}
+		if res.Long != nil {
+			fmt.Printf("CONTROL long purpose=%d session=%d from=%s to=%s\n", res.Long.Purpose, res.Long.Session, res.Long.From, res.Long.To)
+			return true
+		}
 	}
 	for g := 0; g <= proto.MaxGear; g++ {
 		need := phy.FrameSamples(g)

@@ -120,7 +120,7 @@ func TestCancelQueuedReplyClearsBurst(t *testing.T) {
 	e.rxBurstList = []byte{1}
 	e.rxBurstGear = 5
 	e.rxBurstDecoded = true
-	e.handleControl(phy.ControlFrame{Type: proto.FrameSTATUS, Session: 9, Seq: 0, Gear: 5, Extra: proto.ProtoVersion})
+	e.handleControl(ctrlFrame{Type: proto.FrameSTATUS, Session: 9, Seq: 0, Gear: 5})
 	if e.rxBurstActive || len(e.rxPendSoft) != 0 || len(e.rxBurstList) != 0 || e.rxBurstGear != -1 || e.rxBurstDecoded {
 		t.Fatalf("burst leftover active=%v pend=%d list=%d gear=%d decoded=%v", e.rxBurstActive, len(e.rxPendSoft), len(e.rxBurstList), e.rxBurstGear, e.rxBurstDecoded)
 	}
@@ -353,7 +353,7 @@ func TestListenerHangupWaitsAfterLock(t *testing.T) {
 	for now.Sub(ended) < 9*time.Second {
 		b.PushRX(make([]float64, 360))
 		if tx := b.PullTX(); len(tx) > 0 {
-			if cf, ok := phy.DecodeControl(tx); ok && cf.Type == proto.FrameDISC {
+			if cf, ok := decodeCtrlPCM(tx); ok && cf.Type == proto.FrameDISC {
 				sent = true
 				break
 			}
@@ -372,7 +372,7 @@ func TestListenerHangupWaitsAfterLock(t *testing.T) {
 func TestNewSessionResetsBurstGear(t *testing.T) {
 	e := New(Config{MyCall: "B", Listen: true, Session: 9, StartGear: 3})
 	e.rxBurstGear = 5
-	e.handleControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 9, Gear: 3, Extra: proto.ProtoVersion})
+	e.handleControl(testCONNECT(9, "KE0AAA", e.cfg.MyCall))
 	if e.rxBurstGear != -1 {
 		t.Fatalf("rxBurstGear %d after a new session", e.rxBurstGear)
 	}
@@ -383,11 +383,11 @@ func TestPingFailsWhenAudioQueued(t *testing.T) {
 	e := New(Config{MyCall: "A", Session: 9, StartGear: 3})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnHolder)
-	e.queueControl(phy.ControlFrame{Type: proto.FrameACKOVER, Session: 9, Seq: 1, Extra: proto.ProtoVersion})
+	e.queueControl(ctrlFrame{Type: proto.FrameACKOVER, Session: 9, Seq: 1})
 	if err := e.Ping(); err == nil {
 		t.Fatal("Ping succeeded with audio queued")
 	}
-	if cf, ok := phy.DecodeControl(e.txPCM); ok && cf.Type == proto.FrameSTATUS {
+	if cf, ok := decodeCtrlPCM(e.txPCM); ok && cf.Type == proto.FrameSTATUS {
 		t.Fatal("STATUS was added")
 	}
 }

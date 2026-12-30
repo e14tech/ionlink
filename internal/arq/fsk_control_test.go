@@ -1,0 +1,307 @@
+package arq
+
+import (
+	"testing"
+	"time"
+
+	"github.com/e14tech/ionlink/internal/phy"
+	"github.com/e14tech/ionlink/internal/proto"
+)
+
+func TestPackUnpackEngineControlFrames(t *testing.T) {
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, StartGear: 3})
+	e.snr, e.snrValid = 6, true
+	e.appSig = true
+	cases := []ctrlFrame{
+		{Type: proto.FrameCONNECT, Session: 9, To: "KE0BBB", From: "KE0AAA", Long: true},
+		{Type: proto.FrameCONACK, Session: 9, To: "KE0AAA", From: "KE0BBB", Gear: 3, FirstGear: 3, Long: true},
+		{Type: ctrlRefuse, Session: 9, To: "KE0AAA", From: "KE0BBB", Reason: refuseBandwidth, Long: true},
+		{Type: proto.FrameACK, Session: 9, Seq: 4, SACK: 0x05, Gear: 3, APP: true},
+		{Type: proto.FrameNAK, Session: 9, Seq: 7, SACK: 0x01, Gear: 2},
+		{Type: proto.FrameBREAK, Session: 9, Seq: 8, SACK: 0x40, Gear: 4, APP: true},
+		{Type: proto.FrameOVER, Session: 9, Seq: 3, Gear: 5},
+		{Type: proto.FrameACKOVER, Session: 9, Seq: 3, Gear: 4},
+		{Type: proto.FrameSTATUS, Session: 9, Seq: 2, Gear: 3},
+		{Type: proto.FrameDISC, Session: 9, Seq: 11, Gear: 3, Echo: false, Long: true, From: "KE0AAA"},
+	}
+	for _, in := range cases {
+		pcm, err := e.packAndModulate(in)
+		if err != nil {
+			t.Fatalf("modulate %+v: %v", in, err)
+		}
+		got, ok := decodeCtrlPCM(pcm)
+		if !ok {
+			t.Fatalf("decode %+v failed, pcm %d", in, len(pcm))
+		}
+		if got.Type != in.Type || got.Session != in.Session {
+			t.Fatalf("type/session %+v -> %+v", in, got)
+		}
+		switch in.Type {
+		case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK:
+			if got.Seq != in.Seq || got.SACK != in.SACK || got.Gear != in.Gear {
+				t.Fatalf("ack fields %+v -> %+v", in, got)
+			}
+			if in.Type != proto.FrameNAK && got.APP != e.appSig && in.APP {
+				// APP is applied at queue time; packAndModulate uses the frame flag.
+			}
+			if got.APP != in.APP {
+				t.Fatalf("APP %+v -> %+v", in, got)
+			}
+		case proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS:
+			if got.Seq != in.Seq || got.Gear != in.Gear {
+				t.Fatalf("turn fields %+v -> %+v", in, got)
+			}
+			if got.SNR != phy.FSKCtrlSNRDBFromCode(e.snrCode()) {
+				t.Fatalf("SNR code %d, want %d", got.SNR, phy.FSKCtrlSNRDBFromCode(e.snrCode()))
+			}
+		case proto.FrameCONNECT, proto.FrameCONACK:
+			if got.To != in.To || got.From != in.From || got.Version != proto.ProtoVersion {
+				t.Fatalf("callsign %+v -> %+v", in, got)
+			}
+		case proto.FrameDISC:
+			if got.Seq != in.Seq || got.Echo != in.Echo {
+				t.Fatalf("DISC %+v -> %+v", in, got)
+			}
+		}
+	}
+}
+
+func TestSACKBit0AndSeqWrap(t *testing.T) {
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, StartGear: 3, Session: 9, NoCompress: true})
+	e.state, e.session = StateConnected, 9
+	e.setTurn(turnHolder)
+	e.seq = 255
+	e.burst = []txCodeword{
+		{seq: 255, user: []byte("a"), air: []byte("a")},
+		{seq: 0, user: []byte("b"), air: []byte("b")},
+		{seq: 1, user: []byte("c"), air: []byte("c")},
+	}
+	e.awaitAck = true
+	cf := ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 255, SACK: 0x01, Gear: 3} // bit 0 = seq 0 held
+	if !e.applySACK(cf) {
+		t.Fatal("SACK bit 0 rejected")
+	}
+	if e.burst[0].ack {
+		t.Fatal("next_exp itself marked acked")
+	}
+	held := false
+	for _, cw := range e.burst {
+		if cw.seq == 0 && cw.ack {
+			held = true
+		}
+	}
+	if !held {
+		t.Fatal("seq 0 (next_exp+1) was not held across wrap")
+	}
+}
+
+func TestConnectCallsignsAndRefusals(t *testing.T) {
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3})
+	injectCONNECT(b, 9, "KE0AAA")
+	if b.State() != StateConnected || b.peer != "KE0AAA" {
+		t.Fatalf("answer state %s peer %s", b.State(), b.peer)
+	}
+	tx := b.PullTX()
+	cf, ok := decodeCtrlPCM(tx)
+	if !ok || cf.Type != proto.FrameCONACK || cf.To != "KE0AAA" || cf.From != "KE0BBB" {
+		t.Fatalf("CONACK %+v ok=%v", cf, ok)
+	}
+
+	other := New(Config{MyCall: "KE0CCC", Bandwidth: 2300, Listen: true})
+	other.handleControl(testCONNECT(9, "KE0AAA", "KE0BBB"))
+	if other.State() != StateDisc {
+		t.Fatal("call to another station was answered")
+	}
+
+	off := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: false})
+	off.handleControl(testCONNECT(4, "KE0AAA", "KE0BBB"))
+	if off.State() != StateDisc || len(off.PullTX()) != 0 {
+		t.Fatal("LISTEN OFF was not silent")
+	}
+
+	bw := New(Config{MyCall: "KE0BBB", Bandwidth: 500, Listen: true})
+	bw.handleControl(testCONNECT(4, "KE0AAA", "KE0BBB")) // default 2300
+	pcm := bw.PullTX()
+	ref, ok := decodeCtrlPCM(pcm)
+	if !ok || ref.Type != ctrlRefuse || ref.Reason != refuseBandwidth {
+		t.Fatalf("bandwidth refusal %+v ok=%v", ref, ok)
+	}
+
+	ver := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true})
+	bad := testCONNECT(4, "KE0AAA", "KE0BBB")
+	bad.Version = 8
+	ver.handleControl(bad)
+	pcm = ver.PullTX()
+	ref, ok = decodeCtrlPCM(pcm)
+	if !ok || ref.Type != ctrlRefuse || ref.Reason != refuseVersion {
+		t.Fatalf("version refusal %+v ok=%v", ref, ok)
+	}
+
+	caller := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9})
+	var lines []string
+	caller.cfg.OnEvent = func(ev Event) { lines = append(lines, ev.Line) }
+	caller.Connect("KE0AAA", "KE0BBB")
+	caller.handleControl(ctrlFrame{Type: ctrlRefuse, Session: 9, To: "KE0AAA", From: "KE0BBB", Reason: refuseBusy, Version: 8, Long: true})
+	if caller.State() != StateDisc {
+		t.Fatal("refusal did not end the call")
+	}
+	found := false
+	for _, line := range lines {
+		if line == "DISCONNECTED REFUSED busy" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing refusal event: %v", lines)
+	}
+
+	rep := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3})
+	injectCONNECT(rep, 9, "KE0AAA")
+	rep.PullTX()
+	rep.NoteTXDone()
+	injectCONNECT(rep, 9, "KE0AAA")
+	if len(rep.PullTX()) == 0 {
+		t.Fatal("repeated CONNECT was not answered")
+	}
+}
+
+func TestSessionFilterAndReservedIgnored(t *testing.T) {
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
+	e.Connect("KE0AAA", "KE0BBB")
+	injectCONACK(e, 9, "KE0BBB")
+	e.state, e.session = StateConnected, 9
+	e.setTurn(turnHolder)
+	e.awaitAck = true
+	e.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind:   phy.FSKCtrlEventFrame,
+		Length: phy.FSKCtrlLengthShort,
+		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortACK, Session: 8, NextExp: 1}},
+	})
+	if !e.awaitAck {
+		t.Fatal("wrong-session ACK was accepted")
+	}
+	e.handleControl(ctrlFrame{Type: proto.FrameACK, Session: 0, Seq: 1, Gear: 3})
+	if !e.awaitAck {
+		t.Fatal("session 0 ACK was accepted")
+	}
+	if _, ok := decodeFSKEvent(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventFrame, Result: phy.FSKCtrlResult{Reserved: true}}); ok {
+		t.Fatal("reserved frame decoded as usable")
+	}
+	if _, ok := decodeFSKEvent(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Result: phy.FSKCtrlResult{}}); ok {
+		t.Fatal("nil short payload accepted")
+	}
+}
+
+func TestBothCRCDuplicateIgnoredUnlessFirstInvalid(t *testing.T) {
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true})
+	short := phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Start: 100, Score: 0.20,
+		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortACK, Session: 9}},
+	}
+	e.handleFSKFrame(short)
+	long := phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthLong, Start: 100, Score: 0.20, Duplicate: true,
+		Result: phy.FSKCtrlResult{Long: &phy.FSKCtrlLongFrame{
+			Version: 9, Purpose: phy.FSKCtrlPurposeCall, Session: 9, To: "KE0BBB", From: "KE0AAA", Bandwidth: 1,
+		}},
+	}
+	e.handleFSKFrame(long)
+	if e.State() != StateConnected {
+		t.Fatal("valid long frame was hidden by a false short duplicate")
+	}
+}
+
+func TestTimersAndLockHolds(t *testing.T) {
+	if proto.ShortWaitMs != 6020 || proto.LongWaitMs != 7020 || proto.ConackWaitMs != 10600 {
+		t.Fatalf("waits short=%d long=%d conack=%d", proto.ShortWaitMs, proto.LongWaitMs, proto.ConackWaitMs)
+	}
+	if proto.CallMaxRetry != 4 || proto.SilentSessionSec != 270 || proto.IdleStatusPeriodMs != 75000 {
+		t.Fatal("retry/silence/idle constants")
+	}
+	if proto.ListenerNoLockMs != 7000 || proto.ProtoVersion != 9 {
+		t.Fatal("listener wait or version")
+	}
+	if shortLockHoldSamples() != int64(phy.FSKCtrlShortSamples)+msSamples(500) {
+		t.Fatalf("short lock %d", shortLockHoldSamples())
+	}
+	if longLockHoldSamples() != int64(phy.FSKCtrlLongSamples)+msSamples(500) {
+		t.Fatalf("long lock %d", longLockHoldSamples())
+	}
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, LiveTiming: true, Session: 9})
+	e.armWait(waitShort)
+	if e.waitNeed != int64(phy.FSKCtrlShortSamples)+msSamples(proto.ShortWaitExtraMs) {
+		t.Fatalf("short wait %d", e.waitNeed)
+	}
+	e.armWait(waitLong)
+	if e.waitNeed != msSamples(proto.LongWaitMs) {
+		t.Fatalf("long wait %d", e.waitNeed)
+	}
+}
+
+func TestRXLockArrivingAndCancel(t *testing.T) {
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, LiveTiming: true})
+	e.handleFSKEvents()
+	e.fskEvents = []phy.FSKCtrlEvent{{
+		Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: 10, ExpectedEnd: 10 + phy.FSKCtrlShortSamples,
+	}}
+	e.handleFSKEvents()
+	if !e.rxLockHolding() {
+		t.Fatal("arriving event did not hold RX lock")
+	}
+	e.fskEvents = []phy.FSKCtrlEvent{{
+		Kind: phy.FSKCtrlEventCancelled, Length: phy.FSKCtrlLengthShort, Start: 10,
+	}}
+	e.handleFSKEvents()
+	if e.fskLock {
+		t.Fatal("cancel did not release FSK lock")
+	}
+}
+
+func TestDISCPlusIDEcho(t *testing.T) {
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
+	a.Connect("KE0AAA", "KE0BBB")
+	b.PushRX(a.PullTX())
+	a.PushRX(b.PullTX())
+	if a.State() != StateConnected || b.State() != StateConnected {
+		t.Fatalf("setup %s %s", a.State(), b.State())
+	}
+	a.Disconnect()
+	disc := a.PullTX()
+	cf, ok := decodeCtrlPCM(disc)
+	if !ok || cf.Type != proto.FrameDISC || cf.Echo {
+		t.Fatalf("DISC %+v ok=%v", cf, ok)
+	}
+	b.PushRX(disc)
+	if b.State() != StateDisc {
+		t.Fatal("DISC did not end the session")
+	}
+	echo := b.PullTX()
+	ef, ok := decodeCtrlPCM(echo)
+	if !ok || ef.Type != proto.FrameDISC || !ef.Echo {
+		t.Fatalf("echo %+v ok=%v", ef, ok)
+	}
+	a.PushRX(echo)
+	if len(a.PullTX()) != 0 {
+		t.Fatal("echo was answered")
+	}
+}
+
+func TestCallMaxRetryFiveTries(t *testing.T) {
+	now := time.Unix(1000, 0)
+	a := liveEngine(&now, "KE0AAA", 9, nil)
+	a.Connect("KE0AAA", "KE0BBB")
+	tries := 0
+	for i := 0; i < 20000 && a.State() == StateCalling; i++ {
+		if tx := a.PullTX(); len(tx) > 0 {
+			tries++
+			now = now.Add(time.Duration(len(tx)) * time.Second / proto.SampleRate)
+			a.NoteTXDone()
+		}
+		a.PushRX(make([]float64, 360))
+		now = now.Add(30 * time.Millisecond)
+	}
+	if tries != 5 {
+		t.Fatalf("CONNECT tries %d, want 5", tries)
+	}
+}

@@ -37,7 +37,12 @@ func TestSNREmittedOnceWhileStreamingFrame(t *testing.T) {
 		MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, NoCompress: true,
 		OnEvent: func(ev Event) { lines = append(lines, ev.Line) },
 	})
-	wav := phy.EncodeControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 8, SNR: 6, Gear: 3})
+	eng.state, eng.session = StateConnected, 8
+	eng.gear, eng.txGear = 3, 3
+	eng.setTurn(turnListener)
+	// Slow FSK CONNECT has no chirp. SNR is measured on the data chirp.
+	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 8, Seq: 1}, []byte("snr-once"))
+	wav := append(make([]float64, 1440), frame...)
 	// 30 ms live chunks.
 	for off := 0; off < len(wav); off += 360 {
 		end := off + 360
@@ -46,6 +51,7 @@ func TestSNREmittedOnceWhileStreamingFrame(t *testing.T) {
 		}
 		eng.PushRX(wav[off:end])
 	}
+	eng.PushRX(make([]float64, proto.SampleRate/5))
 	snr := 0
 	for _, line := range lines {
 		if strings.HasPrefix(line, "SNR ") {
@@ -54,9 +60,6 @@ func TestSNREmittedOnceWhileStreamingFrame(t *testing.T) {
 	}
 	if snr != 1 {
 		t.Fatalf("SNR events %d, want 1; lines=%v", snr, lines)
-	}
-	if eng.State() != StateConnected {
-		t.Fatalf("CONNECT not accepted, state %s", eng.State())
 	}
 }
 
@@ -70,7 +73,7 @@ func TestFalseChirpDoesNotDropFollowingConnect(t *testing.T) {
 	// Weak false preamble-like spike, then a real CONNECT.
 	copy(noise[200:], sync.Preamble(0.03))
 	eng.PushRX(noise)
-	wav := phy.EncodeControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 4, SNR: 5, Gear: 3})
+	wav := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: 4, SNR: 5, Gear: 3})
 	for off := 0; off < len(wav); off += 360 {
 		end := off + 360
 		if end > len(wav) {
@@ -173,7 +176,7 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 	}
 
 	// Run up to 180 s of simulated time on the sample clock.
-	for i := 0; i < 180*34; i++ {
+	for i := 0; i < 400*34; i++ {
 		step()
 		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
 			a.Write(payload)

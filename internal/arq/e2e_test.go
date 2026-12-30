@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/e14tech/ionlink/internal/channel"
-	"github.com/e14tech/ionlink/internal/phy"
 )
 
 func TestE2EAdaptiveQRNQSB(t *testing.T) {
@@ -22,7 +21,7 @@ func TestE2EAdaptiveQRNQSB(t *testing.T) {
 	dropGear := 7
 
 	harshLeft := 0
-	for step := 0; step < 220; step++ {
+	for step := 0; step < 400; step++ {
 		snr := 16.0
 		harsh := false
 		// Hold QRN/QSB across the first failure and the same-gear retry so
@@ -115,7 +114,7 @@ func runHARQScenario(payload []byte, base int64) (bool, int, string) {
 	seed := base
 	dataSeen := 0
 
-	for step := 0; step < 240; step++ {
+	for step := 0; step < 400; step++ {
 		pump := func(src, dst *Engine) {
 			tx := src.PullTX()
 			if len(tx) == 0 {
@@ -125,7 +124,7 @@ func runHARQScenario(payload []byte, base int64) (bool, int, string) {
 			cfg := channel.Config{SNRDb: 18, Seed: seed}
 			// First two data copies sit where one observation usually fails
 			// and two Chase-combined observations can succeed.
-			if wrote && len(tx)%phy.ControlSamples() != 0 {
+			if wrote && gearFromAudio(tx) >= 0 {
 				dataSeen++
 				if dataSeen <= 2 {
 					cfg.SNRDb = 3

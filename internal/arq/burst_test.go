@@ -46,7 +46,7 @@ func TestMultiCodewordBurstStreamingDelivery(t *testing.T) {
 	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 12, Session: 11, NoCompress: true})
 	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 12, Session: 11, NoCompress: true})
 	a.Connect("KE0AAA", "KE0BBB")
-	for step := 0; step < 40 && (a.State() != StateConnected || b.State() != StateConnected); step++ {
+	for step := 0; step < 80 && (a.State() != StateConnected || b.State() != StateConnected); step++ {
 		exchangeOnce(a, b)
 	}
 	if a.State() != StateConnected || b.State() != StateConnected {
@@ -102,7 +102,7 @@ func TestSelectiveRetransmitDroppedCodeword(t *testing.T) {
 					tx[i] = 0
 				}
 				dropped = true
-			} else if dropped && a.LastBurst > 0 && retryBurst == 0 && len(tx) != phy.ControlSamples() {
+			} else if dropped && a.LastBurst > 0 && retryBurst == 0 && len(tx) != phy.FSKCtrlShortSamples {
 				retryBurst = a.LastBurst
 			}
 			b.PushRX(tx)

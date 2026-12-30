@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/e14tech/ionlink/internal/arq"
+	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
 	"github.com/e14tech/ionlink/internal/rig"
 )
@@ -191,7 +192,11 @@ func (s *Server) exec(line string) string {
 		if len(fields) < 2 {
 			return "ERR MYCALL"
 		}
-		s.Engine.SetCall(strings.ToUpper(fields[1]))
+		call := strings.ToUpper(fields[1])
+		if _, err := phy.PackFSKCtrlCallsign(call); err != nil {
+			return "ERR MYCALL"
+		}
+		s.Engine.SetCall(call)
 		return "OK"
 	case "BW500":
 		s.Engine.SetBandwidth(500)
@@ -210,9 +215,26 @@ func (s *Server) exec(line string) string {
 		if len(fields) < 3 {
 			return "ERR CONNECT"
 		}
-		if err := s.Engine.Connect(strings.ToUpper(fields[1]), strings.ToUpper(fields[2])); err != nil {
+		src, dst := strings.ToUpper(fields[1]), strings.ToUpper(fields[2])
+		if _, err := phy.PackFSKCtrlCallsign(src); err != nil {
+			return "ERR CONNECT"
+		}
+		if _, err := phy.PackFSKCtrlCallsignTo(dst); err != nil {
+			return "ERR CONNECT"
+		}
+		if err := s.Engine.Connect(src, dst); err != nil {
 			return "ERR CONNECT " + err.Error()
 		}
+		return "OK"
+	case "APPSIG":
+		if len(fields) < 2 {
+			return "ERR APPSIG"
+		}
+		on := strings.ToUpper(fields[1])
+		if on != "ON" && on != "OFF" {
+			return "ERR APPSIG"
+		}
+		s.Engine.SetAppSig(on == "ON")
 		return "OK"
 	case "DISCONNECT":
 		s.Engine.Disconnect()

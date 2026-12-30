@@ -61,7 +61,7 @@ func TestStepDownAfterSelectiveACK(t *testing.T) {
 			holdSNR(b, -8)
 		}
 		r := b.PullTX()
-		if cf, ok := phy.DecodeControl(r); ok && proto.MaxPayload(int(cf.Gear)) == 27 {
+		if cf, ok := decodeCtrlPCM(r); ok && proto.MaxPayload(int(cf.Gear)) == 27 {
 			dropped = true
 		}
 		if len(r) > 0 {
