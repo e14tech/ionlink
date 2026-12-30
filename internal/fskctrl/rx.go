@@ -25,24 +25,66 @@ type Result struct {
 	// Reserved is set when a CRC-good frame carries a reserved type,
 	// reserved ACK_ID inner type, or an invalid callsign value.
 	Reserved bool
+	// Iterative is true when the frame was recovered by the BICM-ID fallback
+	// after plain Viterbi failed CRC. Each extra pass gives noise another
+	// chance to pass CRC-16, so callers using timed search must require the
+	// expected session ID.
+	Iterative bool
 }
 
 // DecodeAt demodulates and FEC-decodes one detection.
 func DecodeAt(samples []float64, d Detection) (Result, error) {
+	res, _, err := decodeAt(samples, d, decodeDefault)
+	return res, err
+}
+
+func decodeAt(samples []float64, d Detection, path decodePath) (Result, decodeTrace, error) {
+	var tr decodeTrace
 	if !d.Length.Valid() {
-		return Result{}, errInvalidLength
+		return Result{}, tr, errInvalidLength
 	}
 	need := d.Length.Samples()
 	if d.Start < 0 || d.Start+need > len(samples) {
-		return Result{}, fmt.Errorf("detection out of range")
+		return Result{}, tr, fmt.Errorf("detection out of range")
 	}
 	raw := DemodSymbolEnergiesRaw(samples, d.Start, d.Length.TotalSyms(), d.FreqHz)
-	soft := dataSoftFromRaw(d.Length, raw)
-	payload, err := decodeSoft(d.Length, soft)
-	if err != nil {
-		return Result{}, err
+	var payload []byte
+	if path != decodeIterativeOnly {
+		soft := dataSoftFromRaw(d.Length, raw)
+		info := viterbiInfo(d.Length, soft)
+		tr.plainInfo = cloneBits(info)
+		tr.crcWords = append(tr.crcWords, cloneBits(info))
+		if crcOK(d.Length, info) {
+			tr.plainCRC = true
+			payload = payloadFromInfo(d.Length, info)
+		} else if path == decodePlainOnly {
+			return Result{}, tr, crcError(d.Length)
+		}
 	}
-	res := Result{Detection: d, Payload: payload}
+	if payload == nil {
+		var ok bool
+		var words [][]byte
+		payload, tr.passes, words, ok = decodeIterative(d.Length, raw)
+		tr.iterInfos = words
+		tr.crcWords = append(tr.crcWords, words...)
+		if !ok {
+			return Result{}, tr, crcError(d.Length)
+		}
+		tr.iterative = true
+	}
+	res, err := finishResult(samples, d, payload, tr.iterative)
+	return res, tr, err
+}
+
+func crcError(length Length) error {
+	if length == LengthLong {
+		return fmt.Errorf("CRC-24 mismatch")
+	}
+	return fmt.Errorf("CRC-16 mismatch")
+}
+
+func finishResult(samples []float64, d Detection, payload []byte, iterative bool) (Result, error) {
+	res := Result{Detection: d, Payload: payload, Iterative: iterative}
 	snrRaw := DemodSymbolEnergiesSNR(samples, d.Start, d.Length.TotalSyms(), d.FreqHz)
 	if tones := tonesFromPayload(d.Length, payload); tones != nil {
 		res.SNRDB, res.SNRValid = estimateSNR(d.Length, snrRaw, tones)
