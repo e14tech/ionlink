@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
@@ -55,7 +54,7 @@ func TestPTTEventsBracketEveryTransmission(t *testing.T) {
 	a.Connect("KE0AAA", "KE0BBB")
 	burst("CONNECT")
 	burst("CONNECT retry")
-	a.handleControl(phy.ControlFrame{Type: proto.FrameCONACK, Session: 9, Gear: 3})
+	injectCONACK(a, 9, "KE0BBB")
 	a.Write(make([]byte, 60))
 	burst("data")
 	burst("data resend")
@@ -94,7 +93,7 @@ func TestPTTAtSessionLimit(t *testing.T) {
 		now = now.Add(1300 * time.Millisecond)
 		a.NoteTXDone()
 		a.PullTX()
-		a.handleControl(phy.ControlFrame{Type: proto.FrameCONACK, Session: 9, Gear: 3})
+		injectCONACK(a, 9, "KE0BBB")
 		limit := 90 * time.Second
 		if teardown {
 			a.Disconnect()

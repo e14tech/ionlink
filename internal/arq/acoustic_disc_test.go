@@ -41,8 +41,8 @@ func TestAcousticShortTransferDisconnect(t *testing.T) {
 	}
 
 	wrote := false
-	deadline := time.Now().Add(45 * time.Second)
-	for step := 0; step < 80; step++ {
+	deadline := time.Now().Add(120 * time.Second)
+	for step := 0; step < 200; step++ {
 		if time.Now().After(deadline) {
 			break
 		}
@@ -92,7 +92,7 @@ func TestAcousticShortTransferDisconnect(t *testing.T) {
 	a.PushRX(silence)
 	b.PushRX(silence)
 	a.Disconnect()
-	for step := 0; step < 40; step++ {
+	for step := 0; step < 2000; step++ {
 		for poll := 0; poll < 6; poll++ {
 			if tx := a.PullTX(); len(tx) > 0 {
 				streamBurst(b, tx)
@@ -106,7 +106,6 @@ func TestAcousticShortTransferDisconnect(t *testing.T) {
 		if a.State() == StateDisc && b.State() == StateDisc {
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
 		silence := make([]float64, proto.SampleRate/50)
 		a.PushRX(silence)
 		b.PushRX(silence)

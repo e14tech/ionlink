@@ -17,7 +17,7 @@ import (
 // searchListener is a connected listener (session 9) sitting on gear, 2300 Hz, live timing.
 func searchListener(now *time.Time, gear int) *Engine {
 	b := liveEngine(now, "KE0BBB", 0, nil)
-	b.handleControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 9, Gear: byte(gear), Extra: proto.ProtoVersion})
+	injectCONNECT(b, 9, "KE0AAA")
 	b.PullTX()
 	b.NoteTXDone()
 	b.rxPCM = nil
@@ -147,7 +147,7 @@ func TestReleasedWeakLockNotTakenAgain(t *testing.T) {
 // before all of it has arrived. ITU good is only a fixed notch on clips this
 // short (the fading simulator freezes it), so only ITU poor really moves.
 func TestOVERHeardInFading(t *testing.T) {
-	over := phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3, Extra: proto.ProtoVersion}, 2300)
+	over := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3})
 	for _, ch := range []string{"good", "poor"} {
 		for _, snr := range []float64{-2, 4} {
 			t.Run(fmt.Sprintf("ITU %s %+.0f dB", ch, snr), func(t *testing.T) {
@@ -168,30 +168,16 @@ func TestOVERHeardInFading(t *testing.T) {
 	}
 }
 
-// Section 4.2 part b. OVER with one of its two chirps silenced. Fails if a
-// connected listener doesn't try a single chirp as the second one.
-func TestOVERHeardWithOneChirp(t *testing.T) {
-	over := phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3, Extra: proto.ProtoVersion}, 2300)
-	for _, gone := range []int{1, 2} {
-		for _, snr := range []float64{-2, 4} {
-			t.Run(fmt.Sprintf("chirp %d gone %+.0f dB", gone, snr), func(t *testing.T) {
-				noise := levelOf(over) * math.Sqrt(2.4/math.Pow(10, snr/10))
-				f := append([]float64(nil), over...)
-				clear(f[(gone-1)*proto.ChirpSamples : gone*proto.ChirpSamples])
-				now := time.Unix(1000, 0)
-				rx := searchListener(&now, 3)
-				single := false
-				searchFeed(rx, &now, padBoth(f, 12000), noise, func() {
-					single = single || rx.rxLock && !rx.rxLockDouble
-				})
-				if !single {
-					t.Fatal("no single-chirp lock, so this tested nothing")
-				}
-				if rx.turn != turnHolder {
-					t.Fatal("OVER not heard")
-				}
-			})
-		}
+// A slow-FSK OVER has no chirp. Fails if a connected listener does not take
+// the turn when that OVER arrives in noise.
+func TestOVERHeardInNoise(t *testing.T) {
+	over := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3})
+	noise := levelOf(over) * math.Sqrt(2.4/math.Pow(10, -2.0/10))
+	now := time.Unix(1000, 0)
+	rx := searchListener(&now, 3)
+	searchFeed(rx, &now, padBoth(over, 12000), noise, nil)
+	if rx.turn != turnHolder {
+		t.Fatal("OVER not heard")
 	}
 }
 
@@ -199,9 +185,9 @@ func TestOVERHeardWithOneChirp(t *testing.T) {
 // sits under a good gear 0 data frame. Its CRC is good. Fails if the receiver
 // takes it and throws the data frame away.
 func TestWrongControlDoesNotEatData(t *testing.T) {
-	for _, bad := range []phy.ControlFrame{
+	for _, bad := range []ctrlFrame{
 		{Type: proto.FrameACK, Session: 71, Seq: 2, Gear: 3},
-		{Type: proto.FrameCONNECT, Session: 9, Gear: 3, Extra: proto.ProtoVersion},
+		{Type: proto.FrameCONNECT, Session: 9, Gear: 3},
 	} {
 		for _, bw := range []int{500, 2300} {
 			t.Run(fmt.Sprintf("type %#x session %d, %d Hz", bad.Type, bad.Session, bw), func(t *testing.T) {
@@ -212,15 +198,11 @@ func TestWrongControlDoesNotEatData(t *testing.T) {
 				rx.setTurn(turnListener)
 				p := randBytes(5, 20)
 				f := phy.EncodeDataFrame(0, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
-				ctl := phy.EncodeControlBW(bad, bw)
-				mixed := append([]float64(nil), f...)
-				for i := proto.ChirpSamples; i < len(ctl); i++ {
-					mixed[i] += 0.5 * ctl[i]
+				ctl := encodeCtrlPCM(bad)
+				if cf, ok := decodeCtrlPCM(ctl); !ok || cf.Session != bad.Session || cf.Type != bad.Type {
+					t.Fatalf("control frame not readable (ok %v), so this tests nothing", ok)
 				}
-				// The control frame really can be read out of the mix.
-				if cf, ok := phy.DecodeControlFast(mixed[:len(ctl)]); !ok || cf.Session != bad.Session || cf.Type != bad.Type {
-					t.Fatalf("control frame not readable in the mix (ok %v), so this tests nothing", ok)
-				}
+				mixed := append(append([]float64(nil), ctl...), f...)
 				audio := make([]float64, 3600+len(mixed)+24000)
 				copy(audio[3600:], mixed)
 				if got := searchFeed(rx, &now, audio, 1e-4, nil); !bytes.Equal(got, p) {

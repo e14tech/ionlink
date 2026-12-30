@@ -45,6 +45,7 @@ ACK_ID inner payload in "to" (41 bits):
 ## Short frame payload (34 bits)
 Header: type 4, session 8.
 - ACK 2, NAK 3, BREAK 8: APP flag 1 (bit 12), SACK 7 (bits 13..19, bit 13+k = next_exp+1+k held), next_exp 8, gear 4, length_code 2.
+The APP flag carries the sender's current APPSIG value in every reply, including repeats.
 - OVER 7, ACK_OVER 9, STATUS 11: turn 8, SNR code 6 (snr_db = code - 24), zero 2, gear 4, reserved 2.
 Reserved types 0, 1, 4, 6, 10, 12..15 are ignored. Type 5 DISC is used only inside the ID frame.
 

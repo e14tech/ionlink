@@ -34,16 +34,34 @@ const (
 )
 
 // Result is a successful preamble detection.
+//
+// SNRDb is the estimated SNR in dB referenced to 2500 Hz. When SNRValid is
+// false the number is a compatibility placeholder only and must never drive
+// gear selection. The engine keeps its previous valid SNR, or treats SNR as
+// unknown and leaves the gear alone if there is none.
+//
+// Callers should retain at least 120 ms of audio before the chirp. The
+// estimator itself needs 90 ms (10 ms guard + 80 ms gap).
 type Result struct {
 	Offset int     // sample index of chirp start (first copy for a double chirp)
 	CFOHz  float64 // coarse carrier-frequency offset
-	SNRDb  float64 // estimated SNR in dB (2.5 kHz reference, approximate)
+	SNRDb  float64 // estimated SNR in dB (2.5 kHz reference); ignore unless SNRValid
 	Peak   float64 // CFAR combined score (S4 for control, S2 for data)
 	Found  bool
 	Copy   int // 0 = first/only chirp, 1 = second copy of a control double-chirp
 	Double bool
 	BW     int // 500 or 2300 chirp band that locked
-	thr    float64
+	// SNRValid is false when the in-band noise measurement was required but
+	// unavailable. SNRDb is then for compatibility only and must never drive
+	// gear selection.
+	SNRValid      bool
+	PreBurstNoise PreBurstNoise
+	thr           float64
+	snrMethod     int
+	preBurstRatio float64
+	snrAmbiguous  bool
+	snrFiltered   bool
+	snrDropped    int
 }
 
 func chirpPhase(n, nSamp int, f0, f1 float64) float64 {
@@ -583,11 +601,9 @@ func resultFromScore(samples []float64, sc chirpScore, control bool, th threshol
 		found = sc.s4 >= th.s4
 		dbl = found && sc.s2copy2 >= cfarS2copy2 && sc.s2copy2 >= 0.35*sc.s2
 	}
-	snr := estimateSNR(samples, start, cfo, peak, sc.bw, span)
 	return Result{
 		Offset: start,
 		CFOHz:  cfo,
-		SNRDb:  snr,
 		Peak:   peak,
 		Found:  found,
 		Double: dbl,
@@ -599,14 +615,29 @@ func resultFromScore(samples []float64, sc chirpScore, control bool, th threshol
 // Detect slides CFAR-normalised matched filters and combines chirp halves
 // before thresholding. Control frames use the 320 ms double chirp (S4);
 // data frames use the 160 ms single chirp (S2).
+//
+// SNR uses the same bandpassed buffer as detection. Callers should keep at
+// least 120 ms of audio before the chirp; the estimator needs 90 ms.
 func Detect(samples []float64, minPeak float64) Result {
+	return detectSNR(samples, minPeak, snrOpts{})
+}
+
+// DetectInsideBurst is Detect for a frame that continues a burst. The audio
+// immediately before the chirp is the previous frame's payload and is not
+// used as noise. saved is the PreBurstNoise from the first frame of the burst.
+func DetectInsideBurst(samples []float64, minPeak float64, saved PreBurstNoise) Result {
+	return detectSNR(samples, minPeak, snrOpts{insideBurst: true, saved: saved})
+}
+
+func detectSNR(samples []float64, minPeak float64, opt snrOpts) Result {
 	if len(samples) < proto.ChirpSamples {
 		return Result{}
 	}
 	// Bandpass first so DC offset or 60 Hz hum on a muted mic cannot bypass
 	// the silence floor. The floor stays at −80 dBFS so a −58 dBFS IC-7410
-	// USB-D noise floor still detects. DetectCandidates calls Detect, so it
-	// inherits this RXBandpass + post-bandpass RMS guard.
+	// USB-D noise floor still detects. detectCandidatesSNR uses detectSNR, so
+	// it inherits this RXBandpass + post-bandpass RMS guard.
+	raw := samples
 	samples = dsp.RXBandpass(samples)
 	if dsp.RMS(samples) < dsp.RXSilenceRMS() {
 		return Result{}
@@ -636,6 +667,10 @@ func Detect(samples []float64, minPeak float64) Result {
 		// Trial derotation of the prefix is enough to recover it. The long
 		// threshold keeps a noise prefix from locking.
 		best = retryCFO(samples, minPeak, best, true)
+	}
+	applySNR(&best, samples, raw, opt)
+	if opt.insideBurst && opt.saved.valid && (opt.saved.bw == 0 || opt.saved.bw == best.BW) {
+		best.PreBurstNoise = opt.saved
 	}
 	return best
 }
@@ -929,7 +964,22 @@ func scoreAtCopy(sUp, sDn []float64, bw, i0, d0, tol int) chirpScore {
 
 // DetectCandidates returns up to maxN local chirp peaks from a rolling
 // CFAR correlation over the newest audio.
+//
+// Detection still examines only the last 2 seconds of a longer input.
+// SNR is recomputed on the full input so the 90 ms pre-burst gap remains
+// available when the chirp sits near the start of that window. Callers
+// should keep at least 120 ms of audio before the chirp.
 func DetectCandidates(samples []float64, minPeak float64, maxN int) []Result {
+	return detectCandidatesSNR(samples, minPeak, maxN, snrOpts{})
+}
+
+// DetectCandidatesInsideBurst is DetectCandidates for a frame that continues
+// a burst. Preceding payload audio is ignored for SNR.
+func DetectCandidatesInsideBurst(samples []float64, minPeak float64, maxN int, saved PreBurstNoise) []Result {
+	return detectCandidatesSNR(samples, minPeak, maxN, snrOpts{insideBurst: true, saved: saved})
+}
+
+func detectCandidatesSNR(samples []float64, minPeak float64, maxN int, opt snrOpts) []Result {
 	if maxN <= 0 {
 		maxN = 4
 	}
@@ -943,9 +993,16 @@ func DetectCandidates(samples []float64, minPeak float64, maxN int) []Result {
 		base = len(win) - maxWin
 		win = win[base:]
 	}
-	r := Detect(win, minPeak)
+	r := detectSNR(win, minPeak, opt)
 	if r.Found {
 		r.Offset += base
+		if base > 0 {
+			full := dsp.RXBandpass(samples)
+			applySNR(&r, full, samples, opt)
+			if opt.insideBurst && opt.saved.valid && (opt.saved.bw == 0 || opt.saved.bw == r.BW) {
+				r.PreBurstNoise = opt.saved
+			}
+		}
 		return []Result{r}
 	}
 	return nil
@@ -1090,79 +1147,6 @@ func refineCFOSpan(samples []float64, start int, coarse float64, span, bw int) f
 	lo, cnt = cfoGrid(coarse-2.5, coarse+2.5, 0.15)
 	best, _ := sweepCFO(prod, lo, 0.15, cnt)
 	return best
-}
-
-func estimateSNR(samples []float64, start int, cfo, peak float64, bw, span int) float64 {
-	if span <= 0 {
-		span = proto.ChirpSamples
-	}
-	if start >= 0 && start+span <= len(samples) {
-		seg := samples[start : start+span]
-		if math.Abs(cfo) > 0.05 {
-			seg = ApplyCFOCorrection(seg, cfo)
-		}
-		var tmpl []float64
-		if span >= proto.CtrlChirpSamples {
-			tmpl = DoublePreambleBW(1, bw)
-		} else {
-			tmpl = PreambleBW(1, bw)
-		}
-		n := span
-		if len(tmpl) < n {
-			n = len(tmpl)
-		}
-		var dot, tt float64
-		for i := 0; i < n; i++ {
-			dot += seg[i] * tmpl[i]
-			tt += tmpl[i] * tmpl[i]
-		}
-		if tt > 0 {
-			gain := dot / tt
-			var sig, noise float64
-			for i := 0; i < n; i++ {
-				s := gain * tmpl[i]
-				d := seg[i] - s
-				sig += s * s
-				noise += d * d
-			}
-			sig /= float64(n)
-			noise /= float64(n)
-			if noise < 1e-12 {
-				noise = 1e-12
-			}
-			noise2500 := noise * (2500.0 / 6000.0)
-			db := 10 * math.Log10(sig/noise2500+1e-12)
-			if db > 40 {
-				db = 40
-			}
-			if db < -30 {
-				db = -30
-			}
-			// Multipath/echo inflates the sample residual. Keep the CFAR
-			// peak as a floor so a strong lock is not reported as 0 dB.
-			if peak > 0 {
-				cfar := 10*math.Log10(peak/cfarS2+1e-12) - 4
-				if cfar > db {
-					db = cfar
-				}
-				if db > 40 {
-					db = 40
-				}
-			}
-			return db
-		}
-	}
-	if peak <= 0 {
-		return -30
-	}
-	db := 10 * math.Log10(peak/cfarS2+1e-12)
-	if db > 40 {
-		db = 40
-	}
-	if db < -30 {
-		db = -30
-	}
-	return db
 }
 
 // ApplyCFOCorrection mixes a real passband buffer by -cfoHz around 0 Hz

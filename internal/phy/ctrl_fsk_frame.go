@@ -1019,6 +1019,11 @@ func UnpackFSKCtrlLong(bits []byte) (FSKCtrlLongFrame, error) {
 		f.Final = details&0x20 != 0
 	}
 
+	if f.Purpose == FSKCtrlPurposeStationID && f.Kind != FSKCtrlIDKindStandalone && f.Kind != FSKCtrlIDKindACKID {
+		// Kinds 2–3 may carry future non-callsign data in ToRaw.
+		f.Reserved = true
+		return f, nil
+	}
 	if f.Purpose == FSKCtrlPurposeStationID && f.Kind == FSKCtrlIDKindACKID {
 		inner, err := fskCtrlUnpackInner(f.ToRaw)
 		if err != nil {
@@ -1034,9 +1039,6 @@ func UnpackFSKCtrlLong(bits []byte) (FSKCtrlLongFrame, error) {
 			return FSKCtrlLongFrame{}, fmt.Errorf("to: %w", err)
 		}
 		f.To = to
-	}
-	if f.Purpose == FSKCtrlPurposeStationID && f.Kind != FSKCtrlIDKindStandalone && f.Kind != FSKCtrlIDKindACKID {
-		f.Reserved = true
 	}
 	return f, nil
 }

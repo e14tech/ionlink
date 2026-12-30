@@ -66,18 +66,12 @@ func TestLoneChirpThenRumbleDoesNotLockIdle(t *testing.T) {
 	}
 }
 
-func TestSurvivingSingleChirpWithControlBodyAccepted(t *testing.T) {
+func TestIdleFSKConnectAccepted(t *testing.T) {
 	eng := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, NoCompress: true, Session: 8})
-	frame := phy.EncodeControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 8, SNR: 8, Gear: 3})
-	if len(frame) <= proto.ChirpSamples {
-		t.Fatal("control frame shorter than one chirp")
-	}
-	// Drop copy #1 and keep the surviving copy plus the real control body.
-	surviving := append([]float64{}, frame[proto.ChirpSamples:]...)
-	surviving = append(surviving, make([]float64, proto.SampleRate/5)...)
-	eng.PushRX(surviving)
+	frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: 8, SNR: 8, Gear: 3, To: "KE0BBB", From: "KE0AAA"})
+	eng.PushRX(append(frame, make([]float64, proto.SampleRate/5)...))
 	if eng.State() != StateConnected {
-		t.Fatalf("surviving single control chirp with body was rejected, state=%s lock=%v", eng.State(), eng.rxLock)
+		t.Fatalf("CONNECT was rejected, state=%s lock=%v", eng.State(), eng.rxLock)
 	}
 }
 
@@ -96,23 +90,15 @@ func TestCallingFalseSingleChirpReleasesThenAcceptsCONACK(t *testing.T) {
 	burst := phy.EncodeDataFrame(7, phy.DataHeader{Type: proto.FrameDATA, Session: 99, Seq: 1}, []byte("other-station"))
 	falseLock := append(append(make([]float64, 240), pre...), burst...)
 	falseLock = append(falseLock, make([]float64, proto.SampleRate)...)
-	held := false
 	for off := 0; off < len(falseLock); off += 360 {
 		end := off + 360
 		if end > len(falseLock) {
 			end = len(falseLock)
 		}
 		caller.PushRX(falseLock[off:end])
-		if caller.rxLock {
-			held = true
-		}
 	}
-	if !held {
-		t.Fatal("false single-chirp never took rxLock")
-	}
-	// Drain the false observation so the caller can talk again.
-	for i := 0; i < 40 && caller.rxLock; i++ {
-		caller.PushRX(make([]float64, 360))
+	if caller.rxLock {
+		t.Fatal("calling station locked onto a data chirp")
 	}
 	time.Sleep(40 * time.Millisecond)
 	if tx := caller.PullTX(); len(tx) == 0 {
@@ -120,7 +106,7 @@ func TestCallingFalseSingleChirpReleasesThenAcceptsCONACK(t *testing.T) {
 	}
 	caller.NoteTXDone()
 
-	conack := phy.EncodeControl(phy.ControlFrame{Type: proto.FrameCONACK, Session: 11, SNR: 8, Gear: 3})
+	conack := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONACK, Session: 11, SNR: 8, Gear: 3})
 	caller.PushRX(conack)
 	caller.PushRX(make([]float64, proto.SampleRate/5))
 	if caller.State() != StateConnected {
@@ -130,7 +116,7 @@ func TestCallingFalseSingleChirpReleasesThenAcceptsCONACK(t *testing.T) {
 
 func TestIdleDoubleChirpConnectStillLocks(t *testing.T) {
 	eng := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, NoCompress: true, Session: 6})
-	wav := phy.EncodeControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 6, SNR: 8, Gear: 3})
+	wav := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: 6, SNR: 8, Gear: 3})
 	eng.PushRX(wav)
 	if eng.State() != StateConnected {
 		t.Fatalf("double-chirp CONNECT not accepted, state %s lock=%v", eng.State(), eng.rxLock)

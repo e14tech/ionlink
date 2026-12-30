@@ -509,12 +509,60 @@ func SearchTimedFSKCtrl(samples []float64, length FSKCtrlLength, expectedStart i
 	}
 	lo := expectedStart - fskCtrlTimedSearchHalfWindow
 	hi := expectedStart + fskCtrlTimedSearchHalfWindow
+	if lo < 0 {
+		lo = 0
+	}
+	maxStart := len(samples) - need
+	if hi > maxStart {
+		hi = maxStart
+	}
+	if lo > hi {
+		return FSKCtrlResult{}, fskCtrlErrTimedWindow
+	}
 	p, cfos, ok := fskCtrlBestPeakInWindow(samples, length, lo, hi)
 	if !ok {
 		return FSKCtrlResult{}, fskCtrlErrTimedWindow
 	}
 	d := fskCtrlRefinePeakWindow(samples, p, cfos[p.cfoIdx], length, lo, hi)
+	if d.Start < lo {
+		d.Start = lo
+	}
+	if d.Start > hi {
+		d.Start = hi
+	}
 	return DecodeAtFSKCtrl(samples, d)
+}
+
+// fskCtrlSearchTimedDetection returns the timed-search detection without decoding.
+func fskCtrlSearchTimedDetection(samples []float64, length FSKCtrlLength, expectedStart int) (FSKCtrlDetection, int, int, error) {
+	need := length.Samples()
+	if !length.Valid() || len(samples) < need {
+		return FSKCtrlDetection{}, 0, 0, fskCtrlErrTimedWindow
+	}
+	lo := expectedStart - fskCtrlTimedSearchHalfWindow
+	hi := expectedStart + fskCtrlTimedSearchHalfWindow
+	if lo < 0 {
+		lo = 0
+	}
+	maxStart := len(samples) - need
+	if hi > maxStart {
+		hi = maxStart
+	}
+	if lo > hi {
+		return FSKCtrlDetection{}, lo, hi, fskCtrlErrTimedWindow
+	}
+	p, cfos, ok := fskCtrlBestPeakInWindow(samples, length, lo, hi)
+	if !ok {
+		return FSKCtrlDetection{}, lo, hi, fskCtrlErrTimedWindow
+	}
+	d := fskCtrlRefinePeakWindow(samples, p, cfos[p.cfoIdx], length, lo, hi)
+	if d.Start < lo {
+		d.Start = lo
+	}
+	if d.Start > hi {
+		d.Start = hi
+	}
+	return d, lo, hi, nil
 }
 
 func fskCtrlCapDetectionsPerWindow(dets []FSKCtrlDetection) []FSKCtrlDetection {
@@ -917,7 +965,16 @@ func DecodeAtFSKCtrl(samples []float64, d FSKCtrlDetection) (FSKCtrlResult, erro
 	return res, err
 }
 
+func fskCtrlDecodeAtWeighting(samples []float64, d FSKCtrlDetection, weighting fskCtrlLlrWeighting) (FSKCtrlResult, error) {
+	res, _, err := fskCtrlDecodeAtWeight(samples, d, fskCtrlDecodeDefault, weighting)
+	return res, err
+}
+
 func fskCtrlDecodeAt(samples []float64, d FSKCtrlDetection, path fskCtrlDecodePath) (FSKCtrlResult, fskCtrlDecodeTrace, error) {
+	return fskCtrlDecodeAtWeight(samples, d, path, fskCtrlLlrOld)
+}
+
+func fskCtrlDecodeAtWeight(samples []float64, d FSKCtrlDetection, path fskCtrlDecodePath, weighting fskCtrlLlrWeighting) (FSKCtrlResult, fskCtrlDecodeTrace, error) {
 	var tr fskCtrlDecodeTrace
 	if !d.Length.Valid() {
 		return FSKCtrlResult{}, tr, fskCtrlErrInvalidLength
@@ -929,7 +986,7 @@ func fskCtrlDecodeAt(samples []float64, d FSKCtrlDetection, path fskCtrlDecodePa
 	raw := fskCtrlDemodSymbolEnergiesRaw(samples, d.Start, d.Length.TotalSyms(), d.FreqHz)
 	var payload []byte
 	if path != fskCtrlDecodeIterativeOnly {
-		soft := fskCtrlDataSoftFromRaw(d.Length, raw)
+		soft := fskCtrlDataSoftFromRawWeight(d.Length, raw, weighting)
 		info := fskCtrlViterbiInfo(d.Length, soft)
 		tr.plainInfo = fskCtrlCloneBits(info)
 		tr.crcWords = append(tr.crcWords, fskCtrlCloneBits(info))

@@ -38,7 +38,7 @@ func TestFSKCtrlSweepSNRAccuracy(t *testing.T) {
 				var signed, syncSigned, absErr []float64
 				miss := 0
 				for trial := 0; trial < 20; trial++ {
-					imp := fskCtrlImpairClip(audio, chName, traces[chName], snr, trial, length)
+					imp := fskCtrlImpairClip(t, audio, chName, traces[chName], snr, trial, length)
 					clip, trueSNR := imp.clip, imp.trueSNR
 					dets := DetectFSKCtrl(clip)
 					var d FSKCtrlDetection
@@ -122,7 +122,7 @@ func TestFSKCtrlSweepSensitivity(t *testing.T) {
 			for _, snr := range []float64{-18, -15, -12, -8} {
 				batchOK, streamOK := 0, 0
 				for trial := 0; trial < 20; trial++ {
-					clip := fskCtrlImpairClip(audio, chName, traces[chName], snr, trial, length).clip
+					clip := fskCtrlImpairClip(t, audio, chName, traces[chName], snr, trial, length).clip
 					if fskCtrlDecodedPayload(DecodeFSKCtrl(clip), length, pay) {
 						batchOK++
 					}
@@ -200,7 +200,6 @@ func TestFSKCtrlSweepNoticeRates(t *testing.T) {
 
 func TestFSKCtrlSweepLLRWeighting(t *testing.T) {
 	fskCtrlSweepEnabled(t)
-	defer func() { fskCtrlDecodeWeighting = fskCtrlLlrOld }()
 	for _, length := range []FSKCtrlLength{FSKCtrlLengthShort, FSKCtrlLengthLong} {
 		pay := fskCtrlGoldenShortPayload()
 		if length == FSKCtrlLengthLong {
@@ -222,11 +221,10 @@ func TestFSKCtrlSweepLLRWeighting(t *testing.T) {
 				ok := map[fskCtrlLlrWeighting]int{}
 				pass := make([][3]bool, 100)
 				for trial := 0; trial < 100; trial++ {
-					imp := fskCtrlImpairClip(audio, chName, traces[chName], snr, trial, length)
+					imp := fskCtrlImpairClip(t, audio, chName, traces[chName], snr, trial, length)
 					d := FSKCtrlDetection{Length: length, Start: imp.start, FreqHz: imp.cfo}
 					for wi, w := range []fskCtrlLlrWeighting{fskCtrlLlrOld, fskCtrlLlrRaw, fskCtrlLlrHybrid} {
-						fskCtrlDecodeWeighting = w
-						res, err := DecodeAtFSKCtrl(imp.clip, d)
+						res, err := fskCtrlDecodeAtWeighting(imp.clip, d, w)
 						if err == nil && fskCtrlBitsEqual(res.Payload, pay) {
 							ok[w]++
 							pass[trial][wi] = true
@@ -380,7 +378,8 @@ type fskCtrlImpairOut struct {
 	cfo     float64
 }
 
-func fskCtrlImpairClip(audio []float64, chName string, trace fskCtrlFadingTrace, snr float64, trial int, length FSKCtrlLength) fskCtrlImpairOut {
+func fskCtrlImpairClip(t *testing.T, audio []float64, chName string, trace fskCtrlFadingTrace, snr float64, trial int, length FSKCtrlLength) fskCtrlImpairOut {
+	t.Helper()
 	rng := rand.New(rand.NewSource(fskCtrlSweepSeed(chName, length, snr, trial)))
 	var pNom float64
 	for _, x := range audio {
@@ -390,9 +389,8 @@ func fskCtrlImpairClip(audio []float64, chName string, trace fskCtrlFadingTrace,
 	if chName == "good" || chName == "poor" {
 		samples, start, cfo, ok := trace.frame(trial)
 		if !ok {
-			clip := fskCtrlConcatLead(make([]float64, 800), audio)
-			fskCtrlAddNoiseFromPower(clip, pNom, snr, rng)
-			return fskCtrlImpairOut{clip: clip, trueSNR: snr, start: 800, cfo: 0}
+			t.Errorf("%s fading frame unavailable for trial %d", chName, trial)
+			return fskCtrlImpairOut{}
 		}
 		lead := 800
 		from := start - lead
@@ -542,7 +540,7 @@ func TestFSKCtrlSweepIterative(t *testing.T) {
 			}
 			out := make([]trialOut, n)
 			fskCtrlRunParallel(n, func(trial int) {
-				imp := fskCtrlImpairClip(audio[pt.length], pt.ch, traces[fskCtrlTraceKey(pt.length, pt.ch)], pt.snr, trial, pt.length)
+				imp := fskCtrlImpairClip(t, audio[pt.length], pt.ch, traces[fskCtrlTraceKey(pt.length, pt.ch)], pt.snr, trial, pt.length)
 				start := imp.start
 				if pos == "offset" {
 					start += fskCtrlSweepIterOffset

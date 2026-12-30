@@ -4,7 +4,6 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
@@ -13,7 +12,7 @@ func TestClippedCONNECTStillConnects(t *testing.T) {
 	for _, cutMs := range cuts {
 		for seed := int64(1); seed <= 2; seed++ {
 			eng := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, NoCompress: true, Session: 5})
-			frame := phy.EncodeControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 5, SNR: 8, Gear: 3})
+			frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: 5, SNR: 8, Gear: 3})
 			rx := clipLeadAWGN(frame, cutMs, seed)
 			pushChunks(eng, rx, 360)
 			if eng.State() != StateConnected {
@@ -33,7 +32,7 @@ func TestClippedCONACKStillConnects(t *testing.T) {
 				t.Fatal("expected CONNECT burst")
 			}
 			caller.NoteTXDone()
-			frame := phy.EncodeControl(phy.ControlFrame{Type: proto.FrameCONACK, Session: 11, SNR: 8, Gear: 3})
+			frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONACK, Session: 11, SNR: 8, Gear: 3})
 			rx := clipLeadAWGN(frame, cutMs, seed)
 			pushChunks(caller, rx, 360)
 			if caller.State() != StateConnected {

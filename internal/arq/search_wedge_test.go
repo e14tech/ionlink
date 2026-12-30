@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
@@ -26,7 +25,7 @@ func connectedCaller(now *time.Time) *Engine {
 	a.Connect("KE0AAA", "KE0BBB")
 	a.PullTX()
 	a.NoteTXDone()
-	a.handleControl(phy.ControlFrame{Type: proto.FrameCONACK, Session: 9, Gear: 3})
+	injectCONACK(a, 9, "KE0BBB")
 	return a
 }
 
@@ -44,7 +43,7 @@ func TestSearchDecodesAfterLongBuffer(t *testing.T) {
 		for k := range buf {
 			buf[k] = 0.01 * rng.NormFloat64()
 		}
-		frame := phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, Gear: 1}, 2300)
+		frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, Gear: 1})
 		copy(buf[len(buf)-4000-rng.Intn(3000):], frame)
 		a.rxPCM = buf
 		a.rxScanLen = 0
@@ -80,7 +79,7 @@ func TestLateNAKStillDecodes(t *testing.T) {
 		now = now.Add(2 * time.Second)
 		a.NoteTXDone()
 		a.rxScanLen = stale
-		nak := phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 1}, 2300)
+		nak := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 1})
 		pushAudio(a, &now, append(make([]float64, 1200), nak...))
 		for i := 0; i < 200 && a.gear != 1; i++ {
 			pushAudio(a, &now, make([]float64, 360))

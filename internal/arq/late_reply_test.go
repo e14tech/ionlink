@@ -25,9 +25,9 @@ func lateTransfer(seed int64, c lateCfg) string {
 		return New(Config{MyCall: call, Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: c.maxRetry, NoCompress: true})
 	}
 	a, b := mk("KE0AAA"), mk("KE0BBB")
-	var cf phy.ControlFrame
+	var cf ctrlFrame
 	var got bool
-	hook := func(x phy.ControlFrame) {
+	hook := func(x ctrlFrame) {
 		out, ok := wireControl(x)
 		if !ok {
 			return
@@ -64,7 +64,7 @@ func lateTransfer(seed int64, c lateCfg) string {
 		tx.txData = append([]byte(nil), payload...)
 		rx.rxData = nil
 		rx.snr = 5
-		var late *phy.ControlFrame
+		var late *ctrlFrame
 		for turn := 0; turn < 8000; turn++ {
 			if tx.outstanding() == 0 {
 				if len(tx.txData) == 0 {
@@ -147,8 +147,8 @@ func lateTransfer(seed int64, c lateCfg) string {
 			}
 			return "stall"
 		}
-		a.handleControl(phy.ControlFrame{Type: proto.FrameDISC, Session: a.session})
-		b.handleControl(phy.ControlFrame{Type: proto.FrameDISC, Session: b.session})
+		a.handleControl(ctrlFrame{Type: proto.FrameDISC, Session: a.session})
+		b.handleControl(ctrlFrame{Type: proto.FrameDISC, Session: b.session})
 	}
 	return "ok"
 }

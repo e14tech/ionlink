@@ -6,6 +6,7 @@ import (
 
 	"github.com/e14tech/ionlink/internal/channel"
 	"github.com/e14tech/ionlink/internal/phy"
+	"github.com/e14tech/ionlink/internal/proto"
 )
 
 func TestE2EAdaptiveQRNQSB(t *testing.T) {
@@ -22,7 +23,7 @@ func TestE2EAdaptiveQRNQSB(t *testing.T) {
 	dropGear := 7
 
 	harshLeft := 0
-	for step := 0; step < 220; step++ {
+	for step := 0; step < 400; step++ {
 		snr := 16.0
 		harsh := false
 		// Hold QRN/QSB across the first failure and the same-gear retry so
@@ -96,7 +97,7 @@ func TestE2EHARQChaseRecovery(t *testing.T) {
 	// seeds sit on that boundary.
 	var detail string
 	for base := int64(1); base <= 16; base++ {
-		ok, harq, got := runHARQScenario(payload, base)
+		ok, harq, got := runHARQScenario(t, payload, base)
 		detail = got
 		if ok && harq >= 1 {
 			t.Logf("HARQ recovered payload, combines=%d seed=%d", harq, base)
@@ -106,16 +107,21 @@ func TestE2EHARQChaseRecovery(t *testing.T) {
 	t.Fatalf("Chase combining did not recover the frame: %s", detail)
 }
 
-func runHARQScenario(payload []byte, base int64) (bool, int, string) {
+func runHARQScenario(t *testing.T, payload []byte, base int64) (bool, int, string) {
+	t.Helper()
 	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 16, Session: 7})
 	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 16, Session: 7})
+	// Keep the retry on gear 4 so the second copy can Chase-combine with the first.
+	holdSNR(a, 12)
+	holdSNR(b, 12)
 	a.Connect("KE0AAA", "KE0BBB")
 
 	wrote := false
 	seed := base
 	dataSeen := 0
+	var pair [2][]float64
 
-	for step := 0; step < 240; step++ {
+	for step := 0; step < 400; step++ {
 		pump := func(src, dst *Engine) {
 			tx := src.PullTX()
 			if len(tx) == 0 {
@@ -123,12 +129,20 @@ func runHARQScenario(payload []byte, base int64) (bool, int, string) {
 			}
 			seed++
 			cfg := channel.Config{SNRDb: 18, Seed: seed}
-			// First two data copies sit where one observation usually fails
-			// and two Chase-combined observations can succeed.
-			if wrote && len(tx)%phy.ControlSamples() != 0 {
+			// Channel noise at 3 dB now either decodes alone or fails both
+			// copies without combining. Use a pair that fails alone and
+			// recovers only after Chase combining, still on gear 4.
+			if wrote && len(tx) == phy.FrameSamples(4) {
 				dataSeen++
 				if dataSeen <= 2 {
-					cfg.SNRDb = 3
+					if pair[0] == nil {
+						pair[0], pair[1] = findCombinePair(t, tx, 4)
+					}
+					tx = pair[dataSeen-1]
+					dst.PushRX(tx)
+					// Trailing silence lets the failed burst close so the retry can combine.
+					dst.PushRX(make([]float64, proto.SampleRate/2))
+					return
 				}
 			}
 			dst.PushRX(channel.Apply(tx, cfg))
@@ -137,6 +151,8 @@ func runHARQScenario(payload []byte, base int64) (bool, int, string) {
 		pump(b, a)
 
 		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
+			a.gear, a.txGear = 4, 4
+			b.gear, b.txGear = 4, 4
 			a.Write(payload)
 			wrote = true
 		}

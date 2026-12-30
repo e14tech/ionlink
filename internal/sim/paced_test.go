@@ -34,7 +34,9 @@ func TestBusyDetectorVoiceAndAWGN(t *testing.T) {
 
 func TestOneQuietConnect(t *testing.T) {
 	s := NewSession(42, QuietRoom, 3)
-	ok := s.RunConnect(proto.SampleRate * 6)
+	// One long CONNECT plus CONACK is about 17.5 s. 25 s leaves room for the
+	// reply delay and still covers a single successful call.
+	ok := s.RunConnect(proto.SampleRate * 25)
 	t.Logf("ok=%v state=%s/%s samples=%d", ok, s.A.State(), s.B.State(), s.Stats.ConnectSamples)
 	if !ok {
 		t.Fatal("quiet connect failed")
@@ -42,20 +44,20 @@ func TestOneQuietConnect(t *testing.T) {
 }
 
 func TestPacedConnectQuietRoom(t *testing.T) {
-	runConnectStress(t, QuietRoom, 200, 0.99, 0.99, proto.SampleRate*10, true)
+	runConnectStress(t, QuietRoom, 200, 0.99, 0.99, pacedConnectWindow(), true)
 }
 
 func TestPacedConnectModerateRoom(t *testing.T) {
-	runConnectStress(t, ModerateRoom, 200, 0.95, 0.99, proto.SampleRate*10, true)
+	runConnectStress(t, ModerateRoom, 200, 0.95, 0.99, pacedConnectWindow(), true)
 }
 
 func TestPacedConnectHFLike(t *testing.T) {
-	runConnectStress(t, HFLike, 200, 0.85, 0.95, proto.SampleRate*10, true)
+	runConnectStress(t, HFLike, 200, 0.85, 0.95, pacedConnectWindow(), true)
 }
 
 func TestPacedConnectBadHF(t *testing.T) {
 	// v0.6.0 floor from the MacBook Pro run: 77.5% first-try, 97.0% overall, 0 collisions.
-	runConnectStress(t, BadHF, 200, 0.70, 0.90, proto.SampleRate*10, false)
+	runConnectStress(t, BadHF, 200, 0.70, 0.90, pacedConnectWindow(), false)
 }
 
 func TestPacedConnectWeakGoodHF(t *testing.T) {
@@ -65,7 +67,16 @@ func TestPacedConnectWeakGoodHF(t *testing.T) {
 	// chance. On 800 fresh seeds v0.6.0 connected 47 first-try and 96 overall,
 	// and this engine 45 and 93 (no clear difference, exact McNemar p = 0.87
 	// and 0.80), so the seed count goes up and the limits stay.
-	runConnectStress(t, WeakGoodHF, 1000, 0.05, 0.10, proto.SampleRate*10, false)
+	runConnectStress(t, WeakGoodHF, 1000, 0.05, 0.10, pacedConnectWindow(), false)
+}
+
+// pacedConnectWindow keeps the same call-attempt count the old 10 s window
+// allowed. That window fit three completed CONNECT attempts of the 1.333 s
+// OFDM frame plus the reply wait, and a fourth attempt could start. A long
+// FSK CONNECT is 8.704 s and the CONACK wait is 10.6 s, so three completed
+// attempts need 3*8.704 + 2*10.6 s. 58 s also lets the fourth attempt start.
+func pacedConnectWindow() int {
+	return proto.SampleRate * 58
 }
 
 func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed float64, window int, checkMedian bool) {
@@ -145,15 +156,17 @@ func runConnectStress(t *testing.T, profile Profile, n int, need, overallNeed fl
 	if overallNeed > 0 && rate < overallNeed {
 		t.Fatalf("%s overall CONNECT %.3f < %.2f (overall %d/%d first %d/%d)", profile, rate, overallNeed, ok, n, first, n)
 	}
-	if checkMedian && medSec >= 4 {
-		t.Fatalf("%s median connect time %.2fs, want < 4s", profile, medSec)
+	// One long CONNECT plus CONACK is 17.4 s on air. The old 4 s median was
+	// for the 1.33 s OFDM control frame and cannot fit the new frames.
+	if checkMedian && medSec >= 20 {
+		t.Fatalf("%s median connect time %.2fs, want < 20s", profile, medSec)
 	}
 }
 
 func TestOneQuietTransfer(t *testing.T) {
 	payload := bytes.Repeat([]byte("IonLink-paced-"), 20)
 	s := NewSession(77, QuietRoom, 3)
-	ok := s.Transfer(payload, false, proto.SampleRate*12)
+	ok := s.Transfer(payload, false, proto.SampleRate*90)
 	t.Logf("ok=%v delivered=%d/%d collisions=%d", ok, s.B.RxAvailable()+s.Stats.Delivered, len(payload), s.Stats.Collisions)
 	if !ok {
 		t.Fatal("quiet transfer failed")

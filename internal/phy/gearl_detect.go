@@ -38,13 +38,13 @@ func gearLScoreExactCFO(samples []float64, start int, cfoHz float64) float64 {
 	return gearLScoreExact(samples, start, gearLMakeTables(cfoHz))
 }
 
-// Coarse spectrogram: one CZT per 768-sample window. The CZT grid is 0.125 Hz
-// so every coarse tone+CFO bin lands on an exact bin: tone spacing 15.625 Hz
-// and CFO step 2.5 Hz are both multiples of 0.125 Hz, and the lowest tone at
-// -60 Hz is 1,197.8125 Hz.
+// Coarse spectrogram: one CZT per 768-sample window. The CZT grid is 0.625 Hz
+// so every coarse tone+CFO bin lands on an exact bin: 15.625 / 0.625 = 25 and
+// 2.5 / 0.625 = 4, while m drops from 4836 to 968 and FFT size l drops from
+// 8192 to 2048 (4× smaller). The lowest tone at -60 Hz is 1,197.8125 Hz.
 
 const (
-	gearLCztDFHz = 0.125
+	gearLCztDFHz = 0.625
 )
 
 type gearLSpecBank struct{ mfskSpecBank }
@@ -359,6 +359,10 @@ func gearLBestPeakInWindow(samples []float64, lo, hi int) (gearLPeak, []float64,
 }
 
 func gearLDetectRange(samples []float64, startLo, startHi int, minScore float64) []GearLDetection {
+	return gearLDetectRangeRefine(samples, startLo, startHi, startLo, startHi, minScore)
+}
+
+func gearLDetectRangeRefine(samples []float64, startLo, startHi, refineLo, refineHi int, minScore float64) []GearLDetection {
 	need := GearLSamples
 	if len(samples) < need {
 		return nil
@@ -372,6 +376,12 @@ func gearLDetectRange(samples []float64, startLo, startHi int, minScore float64)
 	}
 	if startLo > startHi {
 		return nil
+	}
+	if refineLo < 0 {
+		refineLo = 0
+	}
+	if refineHi > maxStart {
+		refineHi = maxStart
 	}
 	from := startLo
 	to := startHi + need
@@ -389,7 +399,7 @@ func gearLDetectRange(samples []float64, startLo, startHi int, minScore float64)
 	peaks = gearLNmsPeaks(peaks, gearLNmsSymbols*gearLSymSamp)
 	var refined []GearLDetection
 	for _, p := range peaks {
-		d := gearLRefinePeakWindow(samples, p, cfos[p.cfoIdx], startLo, startHi)
+		d := gearLRefinePeakWindow(samples, p, cfos[p.cfoIdx], refineLo, refineHi)
 		if d.Score >= minScore {
 			refined = append(refined, d)
 		}
@@ -471,13 +481,30 @@ func DetectGearL(samples []float64) []GearLDetection {
 	if maxStart <= chunk {
 		return gearLDetectRange(samples, 0, maxStart, GearLIdleThreshold)
 	}
+	// Overlap consecutive chunks by at least 1 s so a start on a 20 s
+	// boundary is interior to at least one chunk. Refinement is allowed
+	// to walk past the chunk's own start range.
+	overlap := gearLSampleRate
+	if nms := gearLNmsSymbols * gearLSymSamp; nms > overlap {
+		overlap = nms
+	}
+	refinePad := gearLRefineTimeSpan + 2*gearLCoarseHop
+	step := chunk - overlap
+	if step < 1 {
+		step = chunk
+	}
 	var all []GearLDetection
-	for lo := 0; lo <= maxStart; lo += chunk {
+	for lo := 0; lo <= maxStart; lo += step {
 		hi := lo + chunk - 1
 		if hi > maxStart {
 			hi = maxStart
 		}
-		all = append(all, gearLDetectRange(samples, lo, hi, GearLIdleThreshold)...)
+		refineLo := lo - refinePad
+		refineHi := hi + refinePad
+		all = append(all, gearLDetectRangeRefine(samples, lo, hi, refineLo, refineHi, GearLIdleThreshold)...)
+		if hi >= maxStart {
+			break
+		}
 	}
 	all = gearLNmsDetection(all, gearLNmsSymbols*gearLSymSamp)
 	return gearLCapDetections(all, gearLMaxCandidates)

@@ -52,6 +52,8 @@ type Config struct {
 	LeadIn     time.Duration
 	AudioDrain time.Duration
 	AGCBlank   time.Duration
+	// MaxRetry is the data-burst retry limit. CONNECT repeats use
+	// proto.CallMaxRetry and are independent of this value.
 	MaxRetry   int
 	StartGear  int
 	Session    byte // non-zero fixes the session id; zero picks one at CONNECT
@@ -120,9 +122,17 @@ type Engine struct {
 	rxOpen    bool
 	// onControl, when set, sees each control frame as it is queued.
 	// Production leaves it nil.
-	onControl func(phy.ControlFrame)
+	onControl func(ctrlFrame)
 
-	snr          float64
+	snr          float64 // localSNR: our measured chirp SNR
+	snrValid     bool
+	snrEventSent bool // one SNR event per locked data frame
+	peerSNR      int
+	peerSNRValid bool
+	ctrlSNR      float64
+	ctrlSNRValid bool
+	appSig       bool
+	peerSig      bool
 	retries      int
 	ptt          bool
 	ackRun       int
@@ -136,6 +146,7 @@ type Engine struct {
 	callWait     int
 	waitSince    time.Time
 	rxLock       bool
+	rxLockChirp  bool
 	rxLockSince  time.Time
 	rxLockOff    int
 	rxLockCFO    float64
@@ -170,8 +181,22 @@ type Engine struct {
 	lastTXSamples int
 	txDone        bool
 	hostQueued    bool
-	ctrlChase     [4]ctrlChaseEntry
-	ctrlChaseN    int
+	fskRx         *phy.FSKCtrlReceiver
+	fskFed        int64
+	fskOffset     int64
+	fskEvents     []phy.FSKCtrlEvent
+	fskHeard      []fskHeard
+	fskLock       bool
+	fskLockStart  int
+	fskLockLen    phy.FSKCtrlLength
+	fskLockUntil  int64
+	fskFrameEnd   int64
+	fskCandLong   bool
+	lastFSKEnd    int64
+	rxLockInside  bool
+	timedArmed    bool
+	preBurst      syncx.PreBurstNoise
+	preBurstOK    bool
 
 	turn            turnState
 	turnN           byte
@@ -255,13 +280,6 @@ type Engine struct {
 	lockStartSamp   int64
 }
 
-type ctrlChaseEntry struct {
-	llr       [216]float64
-	count     int
-	updated   time.Time
-	expecting State
-}
-
 // New creates an engine.
 func New(cfg Config) *Engine {
 	if cfg.Bandwidth == 0 {
@@ -296,6 +314,7 @@ func New(cfg Config) *Engine {
 		rxGuessed:    map[byte]bool{},
 		busy:         dsp.NewBusyDetector(),
 		rxFilt:       dsp.NewRXFilter(),
+		fskRx:        phy.NewFSKCtrlReceiver(),
 		lastBusy:     false,
 		incomingG:    -1,
 		rxExpectGear: -1,
@@ -411,6 +430,12 @@ func (e *Engine) Connect(src, dst string) error {
 		e.cfg.MyCall = src
 	}
 	e.peer = dst
+	if _, err := phy.PackFSKCtrlCallsign(e.cfg.MyCall); err != nil {
+		return err
+	}
+	if _, err := phy.PackFSKCtrlCallsign(dst); err != nil {
+		return err
+	}
 	if e.cfg.Session != 0 {
 		e.session = e.cfg.Session
 	} else {
@@ -419,10 +444,11 @@ func (e *Engine) Connect(src, dst string) error {
 	e.resetSessionFields()
 	e.state = StateCalling
 	e.caller = true
-	e.queueControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear), Extra: proto.ProtoVersion})
+	e.queueControl(ctrlFrame{Type: proto.FrameCONNECT, Session: e.session, To: dst, From: e.cfg.MyCall, Long: true})
 	e.callWait = 0
 	e.waitSince = time.Time{}
 	e.connWaitSamp = e.samplesNow()
+	e.armTimedReply()
 	return nil
 }
 
@@ -517,7 +543,13 @@ func (e *Engine) resetSessionFields() {
 	}
 	e.heardClock = time.Time{}
 	e.lastTXOver = false
-	e.clearCtrlChase()
+	e.clearPreBurst()
+	e.clearFSKSession()
+	e.snrValid = false
+	e.snrEventSent = false
+	e.peerSNRValid = false
+	e.ctrlSNRValid = false
+	e.clearPeerSig()
 	e.connWaitSamp = 0
 	e.callWait = 0
 	e.discSince = time.Time{}
@@ -560,6 +592,7 @@ func (e *Engine) resetSessionFields() {
 	e.rxWholeList = false
 	e.rxCtrlTried = false
 	e.rxTriedGears = 0
+	e.rxLockChirp = false
 	e.rxFailHave = false
 	e.rxFailDec = phy.DecodeResult{}
 	e.rxFailNeed = 0
@@ -724,6 +757,8 @@ func (e *Engine) NoteTXDone() {
 	}
 	if e.state == StateCalling || e.state == StateDisconnecting {
 		e.connWaitSamp = e.samplesNow()
+		// The timed-reply window starts at the real end of our transmission.
+		e.armTimedReply()
 	}
 	e.pttOff()
 	if e.busy != nil {
@@ -784,6 +819,7 @@ func (e *Engine) setRXLock(on bool) {
 		}
 	} else {
 		e.rxLockSince = time.Time{}
+		e.rxLockChirp = false
 		e.rxLockDouble = false
 		e.rxLockBW = 0
 		e.rxLockEnergy = 0
@@ -795,21 +831,32 @@ func (e *Engine) setRXLock(on bool) {
 		e.rxFailDec = phy.DecodeResult{}
 		e.rxFailNeed = 0
 		e.rxFailGear = -1
+		e.snrEventSent = false
+		e.rxLockInside = false
+		if e.fskLock {
+			// Data lock ended while a control frame is still held.
+			e.rxLock = true
+			return
+		}
 	}
 	e.rxLock = on
 }
 
 func (e *Engine) rxLockHoldSamples() int64 {
-	need := e.ctrlNeed()
-	if !e.rxLockDouble {
-		if n := e.longestInBandFrame(); n > need {
-			need = n
+	if e.fskLock {
+		if e.fskLockLen == phy.FSKCtrlLengthLong {
+			return longLockHoldSamples()
 		}
+		return shortLockHoldSamples()
 	}
+	need := e.longestInBandFrame()
 	return int64(need) + msSamples(proto.RXLockSlackMs)
 }
 
 func (e *Engine) rxLockHolding() bool {
+	if e.fskLockHolding() {
+		return true
+	}
 	if !e.rxLock || e.rxLockSince.IsZero() {
 		return false
 	}
@@ -817,7 +864,8 @@ func (e *Engine) rxLockHolding() bool {
 		held := e.samplesNow() - e.lockStartSamp
 		return held < e.rxLockHoldSamples()
 	}
-	return e.now().Sub(e.rxLockSince) < 6*time.Second
+	hold := time.Duration(e.rxLockHoldSamples()) * time.Second / time.Duration(proto.SampleRate)
+	return e.now().Sub(e.rxLockSince) < hold
 }
 
 // PullTX returns PCM samples ready to transmit and clears the TX queue.
@@ -827,7 +875,7 @@ func (e *Engine) PullTX() []float64 {
 	if e.live() && e.state == StateConnected && e.heardSamples > 0 && e.samplesNow()-e.heardSamples > secSamples(proto.SilentSessionSec) {
 		e.dropSilentSession()
 	}
-	if e.live() && e.state == StateConnected && !e.heardClock.IsZero() && e.now().Sub(e.heardClock) > 2*silentSession {
+	if e.live() && e.state == StateConnected && !e.heardClock.IsZero() && e.now().Sub(e.heardClock) > silentSession {
 		e.dropSilentSession()
 	}
 	if e.live() && e.state == StateDisconnecting && e.samplesNow()-e.discSinceSamp > secSamples(proto.TeardownLimitSec) {
@@ -845,7 +893,7 @@ func (e *Engine) PullTX() []float64 {
 	}
 	if e.live() && e.rxLockHolding() && len(e.txPCM) == 0 {
 		// Listen-before-talk: do not retry or start a new burst while an
-		// incoming locked frame is still arriving (capped at 6 s).
+		// incoming locked frame is still arriving.
 		return nil
 	}
 	if e.live() && e.busy != nil && e.busy.Busy() && !e.replyTX && len(e.txPCM) == 0 {
@@ -860,8 +908,9 @@ func (e *Engine) PullTX() []float64 {
 					e.emit("DISCONNECTED")
 				} else {
 					e.discTries++
-					e.queueControl(phy.ControlFrame{Type: proto.FrameDISC, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear), Extra: proto.ProtoVersion, BurstLen: (e.rxSeq + 1) & 15})
+					e.queueDISC(false)
 					e.connWaitSamp = e.samplesNow()
+					e.armTimedReply()
 				}
 			}
 		}
@@ -869,12 +918,13 @@ func (e *Engine) PullTX() []float64 {
 			if e.replyTimedOut(&e.callWait) {
 				e.callWait = 0
 				e.retries++
-				if e.retries > e.cfg.MaxRetry {
+				if e.retries > proto.CallMaxRetry {
 					e.endSession()
 					e.emit("DISCONNECTED")
 				} else {
-					e.queueControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear), Extra: proto.ProtoVersion})
+					e.queueControl(ctrlFrame{Type: proto.FrameCONNECT, Session: e.session, To: e.peer, From: e.cfg.MyCall, Long: true})
 					e.connWaitSamp = e.samplesNow()
+					e.armTimedReply()
 				}
 			}
 		}
@@ -963,22 +1013,32 @@ func (e *Engine) PullTX() []float64 {
 	return out
 }
 
-// silentSession ends a session that has heard no valid frame. It is longer
-// than a full set of gear 0 retries (about 60 s).
-const silentSession = 150 * time.Second
+// silentSession is the wall-clock fallback for the silent-session limit.
+// It is twice SilentSessionSec so a paused sample clock cannot hang forever.
+const silentSession = 2 * 270 * time.Second
 
 // maxDISC and teardownLimit bound an orderly teardown whose echo never comes.
 const (
 	maxDISC       = 4
-	teardownLimit = 60 * time.Second
+	teardownLimit = 90 * time.Second
 )
+
+// Until PR 3 there is no periodic station ID and no final ID on abort or
+// fade, so this engine state is bench-only.
+
+// chirpPreRollSamples is 120 ms of audio kept before every data chirp so the
+// SNR estimator has a full 90 ms gap after timing error.
+const chirpPreRollSamples = proto.SampleRate * 120 / 1000
 
 func (e *Engine) replyTimedOut(counter *int) bool {
 	if e.live() {
 		if e.rxLockHolding() {
 			return false
 		}
-		need := int64(e.replyWaitDur() * time.Duration(proto.SampleRate) / time.Second)
+		need := msSamples(proto.ConackWaitMs)
+		if e.cfg.ReplyWait > 0 && e.cfg.ReplyWait < 200*time.Millisecond {
+			need = int64(e.cfg.ReplyWait * time.Duration(proto.SampleRate) / time.Second)
+		}
 		if e.connWaitSamp == 0 {
 			e.connWaitSamp = e.samplesNow()
 			return false
@@ -1024,6 +1084,7 @@ func (e *Engine) PushRX(samples []float64) {
 	}
 	// Keep the capture buffer intact for OFDM/FSK decode. Detect applies the
 	// same ~300–2800 Hz RX bandpass on its search window.
+	e.feedFSK(samples)
 	e.rxPCM = append(e.rxPCM, samples...)
 	e.rxIdle += len(samples)
 	e.rxSamples += int64(len(samples))
@@ -1050,35 +1111,63 @@ func durationSamples(d time.Duration) int {
 	return int(d * time.Duration(proto.SampleRate) / time.Second)
 }
 
-func (e *Engine) queueControl(c phy.ControlFrame) {
-	if c.Extra == 0 {
-		c.Extra = proto.ProtoVersion
+func (e *Engine) queueControl(c ctrlFrame) {
+	if c.Session == 0 {
+		c.Session = e.session
 	}
-	if c.Type == proto.FrameDISC {
-		c.BurstLen = (e.rxSeq + 1) & 15
-		if e.state == StateDisc {
-			c.BurstLen = e.discEchoSeq
-		}
+	if c.Type == proto.FrameACK || c.Type == proto.FrameNAK || c.Type == proto.FrameBREAK {
+		c.APP = e.appSig
 	}
 	if e.onControl != nil {
 		e.onControl(c)
 	}
-	pcm := phy.EncodeControlBW(c, e.cfg.Bandwidth)
+	pcm, err := e.packAndModulate(c)
+	if err != nil {
+		e.emit("ERR " + err.Error())
+		return
+	}
 	e.txPCM = append(e.txPCM, pcm...)
 	e.lastTXOver = c.Type == proto.FrameOVER
 }
 
-func (e *Engine) queueReply(c phy.ControlFrame) {
+func (e *Engine) queueReply(c ctrlFrame) {
 	e.queueControl(c)
 	e.replyTX = true
 	e.replyReadySamp = 0
 }
 
-func (e *Engine) queueTurnaroundReply(c phy.ControlFrame) {
+func (e *Engine) queueTurnaroundReply(c ctrlFrame) {
 	e.queueReply(c)
 	if e.live() {
 		e.replyReadySamp = e.samplesNow() + msSamples(proto.ReplyDelayMs)
 	}
+}
+
+func (e *Engine) queueDISC(echo bool) {
+	seq := e.rxSeq + 1
+	if e.state == StateDisc {
+		seq = e.discEchoSeq
+	}
+	e.queueControl(ctrlFrame{
+		Type: proto.FrameDISC, Session: e.session, Seq: seq,
+		Gear: byte(e.gear), Echo: echo, Long: true,
+		From: e.cfg.MyCall,
+	})
+}
+
+func (e *Engine) queueCONACK() {
+	e.maybeGear0()
+	e.queueTurnaroundReply(ctrlFrame{
+		Type: proto.FrameCONACK, Session: e.session, Long: true,
+		To: e.peer, From: e.cfg.MyCall, Gear: byte(e.gear), FirstGear: e.gear,
+	})
+}
+
+func (e *Engine) queueRefusal(reason int, session byte, to string) {
+	e.queueTurnaroundReply(ctrlFrame{
+		Type: ctrlRefuse, Session: session, Long: true,
+		To: to, From: e.cfg.MyCall, Reason: reason,
+	})
 }
 
 func (e *Engine) maybeSendData() {
@@ -1131,27 +1220,13 @@ func (e *Engine) maybeSendData() {
 }
 
 func longestFrameSamples() int {
-	need := phy.ControlSamplesBW(2300)
+	need := phy.FSKCtrlLongSamples
 	for g := 0; g <= proto.MaxGear; g++ {
 		if n := phy.FrameSamples(g); n > need {
 			need = n
 		}
 	}
-	if n := phy.ControlSamplesBW(500); n > need {
-		need = n
-	}
 	return need
-}
-
-func (e *Engine) controlValidForSession(cf phy.ControlFrame) bool {
-	if cf.Session != e.session {
-		return false
-	}
-	switch cf.Type {
-	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK, proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS, proto.FrameDISC:
-		return true
-	}
-	return false
 }
 
 // detectNextChirp searches from the front of e.rxPCM so a long buffer cannot
@@ -1248,503 +1323,6 @@ func maxRXKeep() int {
 	return longestFrameSamples() + proto.SampleRate
 }
 
-func (e *Engine) consumeRX() {
-	for iter := 0; iter < 64; iter++ {
-		if len(e.rxPCM) < proto.ChirpSamples+64 {
-			return
-		}
-		if e.rxScanLen > len(e.rxPCM) {
-			// Audio was consumed since the last scan, so its length is stale.
-			e.rxScanLen = 0
-		}
-		before := len(e.rxPCM)
-
-		var (
-			aligned []float64
-			peak    int
-		)
-		if e.expectingControl() && !e.rxLock && len(e.rxPCM) > e.ctrlNeed()*2 {
-			e.discardRX(len(e.rxPCM) - e.ctrlNeed()*2)
-		}
-		if e.rxLock {
-			// Stay on the locked chirp while the body streams in. Re-running
-			// Detect on every 30 ms chunk is both slow and prone to peak wander.
-			// A weak lock on leftover echo must still yield when the real
-			// preamble arrives, or DISC never decodes.
-			weakEnergy := e.rxLockEnergy > 0 && e.rxLockEnergy < 0.002
-			if weakEnergy {
-				// Recheck a weak lock only after more audio arrives. Detect on
-				// every 30 ms chunk makes a paced transfer miss its window.
-				if e.rxScanLen == 0 || len(e.rxPCM) >= e.rxScanLen+proto.ChirpHalfSamp {
-					e.rxScanLen = len(e.rxPCM)
-					r := syncx.Detect(e.rxPCM, 0.18)
-					if r.Found && e.acceptControlChirp(r) && chirpEnergy(e.rxPCM, r.Offset) > e.rxLockEnergy*4 && r.Offset > e.rxLockOff+proto.ChirpHalfSamp {
-						lockOff := e.rxLockOff
-						e.setRXLock(false)
-						e.dropReleasedWeakLock(lockOff, r.Offset)
-						e.rxTriedLen = 0
-						e.rxWaitLen = 0
-						continue
-					}
-				}
-			} else if e.rxLockPeak > 0 && e.rxLockPeak < 40 {
-				if r := syncx.DetectCandidates(e.rxPCM, 0.18, 3); len(r) > 0 && r[0].Found && e.acceptControlChirp(r[0]) && r[0].Peak >= 20 && r[0].Peak > e.rxLockPeak+4 {
-					lockOff := e.rxLockOff
-					e.setRXLock(false)
-					e.dropReleasedWeakLock(lockOff, r[0].Offset)
-					e.rxTriedLen = 0
-					e.rxWaitLen = 0
-					continue
-				}
-			}
-			if e.rxLockOff+e.minDecodeSamples() > len(e.rxPCM) &&
-				len(e.rxPCM) <= maxRXKeep() {
-				return
-			}
-			if !e.rxBulk {
-				ctrlNeed := e.rxLockOff + e.ctrlNeed()
-				// Double-chirp locks are control frames. Collect the full
-				// body before the wide timing search so a 30 ms chunk does
-				// not pay a ±30 ms OFDM sweep on every PushRX.
-				if e.rxLockDouble || e.expectingControl() {
-					if len(e.rxPCM) < ctrlNeed && len(e.rxPCM) <= maxRXKeep() {
-						return
-					}
-				} else if len(e.rxPCM) < e.rxLockOff+e.minDecodeSamples() {
-					return
-				}
-				if e.rxTriedLen == len(e.rxPCM) {
-					return
-				}
-				if e.rxTriedLen > 0 && !e.expectingControl() && !e.decodeLengthReady(ctrlNeed) {
-					return
-				}
-				e.rxTriedLen = len(e.rxPCM)
-			}
-			aligned = e.rxPCM
-			if absf(e.rxLockCFO) > 0.5 {
-				aligned = syncx.ApplyCFOCorrection(aligned, e.rxLockCFO)
-			}
-			peak = e.rxLockOff
-		} else {
-			// Live audio arrives in ~30 ms chunks. Re-running the wide
-			// CFAR search on every chunk dominates CPU and stalls DISC.
-			if !e.rxBulk && e.rxScanLen > 0 && len(e.rxPCM) < e.rxScanLen+proto.ChirpHalfSamp {
-				return
-			}
-			e.rxScanLen = len(e.rxPCM)
-			r := e.detectNextChirp()
-			if !r.Found {
-				e.rxPendLen = 0
-				// Keep a tail so a chirp split across calls can still be found.
-				if len(e.rxPCM) > proto.SampleRate {
-					e.discardRX(len(e.rxPCM) - proto.CtrlChirpSamples*2)
-				}
-				return
-			}
-			// Control frames are a 320 ms double chirp. While copy #2 can
-			// still arrive, a single-chirp lock must not take rxLock. After
-			// that window, only weak single-chirp locks are rejected: room
-			// noise and IC-7410 false S2 sit well below 60, while a surviving
-			// clipped/truncated control copy scores 450–640.
-			if e.expectingControl() && !r.Double && !e.acceptControlChirp(r) {
-				e.rxPendLen = 0
-				// Same idle retention as a miss: keep two control chirps so
-				// copy #1 of a real double chirp is still present when copy #2
-				// arrives, and drop older audio.
-				if len(e.rxPCM) > proto.SampleRate {
-					e.discardRX(len(e.rxPCM) - proto.CtrlChirpSamples*2)
-				}
-				return
-			}
-			// Confirm the candidate after more audio arrives. A partial chirp
-			// can lock onto leftover echo; the real preamble wins once it is
-			// fully present.
-			if !e.rxBulk {
-				if e.rxPendLen == 0 || absInt(r.Offset-e.rxPendOff) > 32 {
-					e.rxPendOff = r.Offset
-					e.rxPendLen = len(e.rxPCM)
-					return
-				}
-				if len(e.rxPCM) < e.rxPendLen+proto.ChirpHalfSamp {
-					return
-				}
-			}
-			e.rxPendLen = 0
-			if len(e.rxPCM) > maxRXKeep() {
-				keep := maxRXKeep() - proto.SampleRate/2
-				if keep < proto.ChirpSamples*2 {
-					keep = proto.ChirpSamples * 2
-				}
-				if len(e.rxPCM) > keep {
-					e.discardRX(len(e.rxPCM) - keep)
-					continue
-				}
-			}
-			if r.Offset < 0 || r.Offset >= len(e.rxPCM) {
-				return
-			}
-			// Keep enough pre-roll for a multipath / room-echo timing search.
-			start := r.Offset - proto.SampleRate/10 // 100 ms pre-roll keeps copy #1
-			if start < 0 {
-				start = 0
-			}
-			// Realign this observation. discardRX would clear rxRedetected and
-			// let the same frame scan again on every later chunk.
-			e.rxPCM = e.rxPCM[start:]
-			if e.holdSNROn {
-				e.snr = e.holdSNR
-			} else {
-				e.snr = r.SNRDb
-			}
-			e.emit("SNR " + ftoa(e.snr))
-
-			aligned = e.rxPCM
-			if absf(r.CFOHz) > 0.5 {
-				aligned = syncx.ApplyCFOCorrection(aligned, r.CFOHz)
-			}
-			peak = r.Offset - start
-			if peak < 0 {
-				peak = 0
-			}
-			if peak > len(aligned) {
-				return
-			}
-			e.setRXLock(true)
-			e.rxLockOff = peak
-			e.rxLockAbs = e.rxBufStart() + int64(peak)
-			e.rxLockCFO = r.CFOHz
-			e.rxLockPeak = r.Peak
-			e.rxLockDouble = r.Double
-			e.rxLockBW = r.BW
-			e.rxLockEnergy = chirpEnergy(e.rxPCM, peak)
-			e.rxWaitLen = 0
-			e.rxTriedLen = 0
-			e.rxScanLen = 0
-			e.rxPreambleOK = false
-		}
-
-		if e.rxLock && !e.rxBulk && !e.rxPreambleOK && len(e.rxPCM) >= e.rxLockOff+proto.CtrlChirpSamples {
-			// Refresh timing/CFO once more preamble has arrived, searching only
-			// near the locked chirp so a later frame in the buffer cannot steal
-			// the lock and discard the current frame.
-			wStart := e.rxLockOff - proto.SampleRate/10
-			if wStart < 0 {
-				wStart = 0
-			}
-			wSpan := proto.CtrlChirpSamples + proto.ChirpHalfSamp/2
-			if e.state == StateConnected && !e.expectingControl() && !e.rxLockDouble {
-				wSpan = proto.ChirpSamples + proto.ChirpHalfSamp/2
-			}
-			wEnd := e.rxLockOff + wSpan
-			if wEnd > len(e.rxPCM) {
-				wEnd = len(e.rxPCM)
-			}
-			if wEnd-wStart >= proto.ChirpSamples {
-				if r := syncx.Detect(e.rxPCM[wStart:wEnd], 0.18); r.Found {
-					r.Offset += wStart
-					if e.acceptControlChirp(r) {
-						off := r.Offset
-						if off > proto.SampleRate/10 {
-							e.rxPCM = e.rxPCM[off-proto.SampleRate/10:]
-							off = proto.SampleRate / 10
-						}
-						if absInt(off-e.rxLockOff) > 1 || absf(r.CFOHz-e.rxLockCFO) > 0.5 || r.Double != e.rxLockDouble || r.BW != e.rxLockBW {
-							e.rxTriedLen = 0
-							e.rxTriedGears = 0
-							e.rxFailHave = false
-							e.rxFailDec = phy.DecodeResult{}
-						}
-						e.rxLockOff = off
-						e.rxLockAbs = e.rxBufStart() + int64(off)
-						e.rxLockCFO = r.CFOHz
-						e.rxLockPeak = r.Peak
-						e.rxLockDouble = r.Double
-						e.rxLockBW = r.BW
-						e.rxLockEnergy = chirpEnergy(e.rxPCM, off)
-					}
-				}
-			}
-			e.rxPreambleOK = true
-			continue
-		}
-
-		ctrlReady := controlWindowReady(aligned, peak, e.ctrlNeed())
-
-		// Multipath and room echo can move the correlation peak by several
-		// milliseconds. Search a wide window before declaring failure.
-		ctrlSized := len(aligned) <= e.ctrlNeed()+proto.SampleRate/5
-		connDataLock := e.state == StateConnected && !e.expectingControl() && !e.rxLockDouble
-		if ctrlReady && !(connDataLock && e.rxCtrlTried) {
-			// Data bursts that are much longer than one control frame should
-			// not pay a ±20 ms control timing search on every failed header.
-			// A wide search runs once per lock. Later chunks only retry the
-			// locked offset so a bad-HF CONNECT does not resweep every 30 ms.
-			wide := ctrlSized && !e.rxCtrlRetry
-			if connDataLock {
-				e.rxCtrlTried = true
-				wide = false
-			}
-			if cf, used, ok := e.decodeControlSearch(aligned, peak, wide); ok && (!connDataLock || e.controlValidForSession(cf)) {
-				e.handleControl(cf)
-				e.setRXLock(false)
-				e.rxCtrlFail = 0
-				e.dropRXPrefix(used)
-				continue
-			}
-			// A streaming lock can freeze CFO from a partial chirp. Redetect
-			// once per lock after the full control body is present.
-			if !e.rxCtrlRetry && (e.rxLockDouble || e.expectingControl()) {
-				e.rxCtrlRetry = true
-				if r := syncx.Detect(e.rxPCM, 0.18); r.Found && e.acceptControlChirp(r) {
-					aligned2 := e.rxPCM
-					if absf(r.CFOHz) > 0.5 {
-						aligned2 = syncx.ApplyCFOCorrection(e.rxPCM, r.CFOHz)
-					}
-					if cf, used, ok := e.decodeControlSearch(aligned2, r.Offset, true); ok {
-						e.handleControl(cf)
-						e.setRXLock(false)
-						e.rxCtrlFail = 0
-						e.dropRXPrefix(used)
-						continue
-					}
-					if absInt(r.Offset-peak) > proto.ChirpHalfSamp {
-						// The frozen lock was leftover audio. Keep the buffer and
-						// take the later preamble on the next pass.
-						e.setRXLock(false)
-						e.rxTriedLen = 0
-						e.rxScanLen = 0
-						continue
-					}
-				}
-			}
-			if wide {
-				e.rxCtrlRetry = true
-			}
-			if e.state == StateConnected && ctrlSized && e.expectingControl() {
-				// Failed control decode, and there is not yet a full data
-				// frame. Drop the control attempt so leftover samples cannot
-				// accumulate and stall ACK/NAK reception.
-				drop := peak + e.ctrlNeed()
-				if drop > len(e.rxPCM) {
-					drop = len(e.rxPCM)
-				}
-				e.discardRX(drop)
-				e.setRXLock(false)
-				continue
-			}
-		}
-
-		if e.state != StateConnected {
-			// Control frames are longer than most OFDM data frames. While
-			// disconnected, a failed control decode must not be reinterpreted
-			// as DATA.
-			if !ctrlReady {
-				return
-			}
-			// First failures skip only the chirp so a real CONNECT behind a
-			// false peak is still searchable. Repeated failures drop the
-			// control body so leftover 8-FSK cannot spin Detect.
-			e.rxCtrlFail++
-			drop := peak + proto.ChirpSamples
-			if e.rxCtrlFail >= 3 {
-				drop = peak + e.ctrlNeed()
-				e.rxCtrlFail = 0
-			}
-			if drop < proto.ChirpSamples/2 {
-				drop = proto.ChirpSamples / 2
-			}
-			if drop > len(e.rxPCM) {
-				drop = len(e.rxPCM)
-			}
-			e.discardRX(drop)
-			e.setRXLock(false)
-			continue
-		}
-
-		if e.expectingControl() {
-			// A station waiting for ACK/NAK must not reinterpret that control
-			// frame as data. A weak false lock can otherwise consume the reply
-			// and leave the sender on a gear the receiver cannot decode.
-			if !ctrlReady {
-				return
-			}
-			if len(aligned) > e.ctrlNeed()+proto.SampleRate/5 {
-				drop := peak + proto.ChirpSamples
-				if drop > len(e.rxPCM) {
-					drop = len(e.rxPCM)
-				}
-				e.discardRX(drop)
-				e.setRXLock(false)
-				e.rxTriedLen = 0
-				continue
-			}
-			return
-		}
-
-		if e.rxLockDouble || (e.rxLockPeak > 0 && e.rxLockPeak < 12) {
-			if !ctrlReady {
-				return
-			}
-			// Control decode already failed above. Drop this double-chirp
-			// window so a later DISC/ACK can still be found.
-			drop := peak + e.ctrlNeed()
-			if drop > len(e.rxPCM) {
-				drop = len(e.rxPCM)
-			}
-			e.discardRX(drop)
-			e.setRXLock(false)
-			continue
-		}
-
-		dec, need, ready := e.decodeDataSearch(aligned, peak)
-		if ready && !dec.OK && e.rxBulk {
-			if r := syncx.Detect(e.rxPCM, 0.18); r.Found {
-				aligned2 := e.rxPCM
-				if absf(r.CFOHz) > 0.5 {
-					aligned2 = syncx.ApplyCFOCorrection(e.rxPCM, r.CFOHz)
-				}
-				if r.Offset >= 0 && r.Offset < len(aligned2) {
-					dec2, need2, ready2 := e.decodeDataSearch(aligned2, r.Offset)
-					if ready2 && dec2.OK {
-						dec, need, ready = dec2, need2, ready2
-						peak = r.Offset
-						e.rxLockAbs = e.rxBufStart() + int64(r.Offset)
-					}
-				}
-			}
-		}
-		redetectLen := e.longestInBandFrame()
-		if e.rxBurstDecoded && e.rxBurstGear >= 0 {
-			redetectLen = phy.FrameSamples(e.rxBurstGear)
-		}
-		if ready && !dec.OK && !e.rxBulk && !e.rxRedetected && len(e.rxPCM) >= e.rxLockOff+redetectLen {
-			// A streaming lock taken on a partial chirp can freeze a wrong CFO.
-			// Only redetect once the longest possible in-band frame has arrived,
-			// and keep going to close if the chirp/CFO did not move.
-			e.rxRedetected = true
-			wS := max(0, peak-proto.ChirpHalfSamp/2)
-			wE := min(len(e.rxPCM), peak+proto.CtrlChirpSamples+proto.ChirpHalfSamp/2)
-			if r := syncx.Detect(e.rxPCM[wS:wE], 0.18); r.Found {
-				r.Offset += wS
-				if absInt(r.Offset-peak) > 2 || absf(r.CFOHz-e.rxLockCFO) > 0.5 || r.BW != e.rxLockBW {
-					e.rxLockOff = r.Offset
-					e.rxLockAbs = e.rxBufStart() + int64(r.Offset)
-					e.rxLockCFO = r.CFOHz
-					e.rxLockPeak = r.Peak
-					e.rxLockBW = r.BW
-					e.rxTriedLen = 0
-					e.rxTriedGears = 0
-					e.rxFailHave = false
-					e.rxFailDec = phy.DecodeResult{}
-					continue
-				}
-			}
-		}
-		if ready && dec.OK && dec.Header.Type == proto.FrameDATA {
-			if e.state != StateConnected || dec.Header.Session != e.session || (!e.canReceiveData() && !e.canConfirmHandoff()) {
-				e.setRXLock(false)
-				e.discardRX(need)
-				continue
-			}
-			e.markFrameEnd(need)
-			e.acceptData(dec)
-			e.setRXLock(false)
-			e.discardRX(need)
-			continue
-		}
-		maxObsLen := e.longestInBandFrame()
-		if n := e.ctrlNeed(); n > maxObsLen {
-			maxObsLen = n
-		}
-		if !ctrlReady || !ready {
-			if len(aligned) > peak+maxObsLen+proto.SampleRate/5 {
-				drop := peak + proto.ChirpSamples
-				if drop > len(e.rxPCM) {
-					drop = len(e.rxPCM)
-				}
-				e.discardRX(drop)
-				e.setRXLock(false)
-				e.rxTriedLen = 0
-				continue
-			}
-			if len(aligned) > maxRXKeep()-proto.SampleRate/2 {
-				// False lock that never produced a frame: skip this chirp.
-				drop := peak + proto.ChirpSamples/2
-				if drop < 1 {
-					drop = proto.ChirpSamples / 2
-				}
-				e.discardRX(drop)
-				e.setRXLock(false)
-				e.rxWaitLen = 0
-				continue
-			}
-			// Connected data RX: once the OFDM/FSK data body is present and
-			// decode failed, do not wait for the 1.58 s control window.
-			// Room noise keeps a live capture growing, so the old
-			// "buffer stopped growing" escape never fired and the NAK
-			// missed the sender's reply window.
-			if ready && !ctrlReady && !e.expectingControl() && e.dataBurstEnded(aligned, peak, need-peak) {
-				// fall through to the failed-data path
-			} else if ready && !ctrlReady && (e.rxBulk || len(e.rxPCM) <= e.rxWaitLen) {
-				// fall through to the failed-data path
-			} else {
-				e.rxWaitLen = len(e.rxPCM)
-				e.rxTriedLen = len(e.rxPCM)
-				return
-			}
-		} else if e.state == StateConnected && !e.expectingControl() && !e.dataBurstEnded(aligned, peak, need-peak) && len(aligned) < peak+e.longestInBandFrame() {
-			// Control window is present, but a longer data frame may still
-			// be arriving. Do not discard it as a failed control attempt.
-			e.rxWaitLen = len(e.rxPCM)
-			e.rxTriedLen = len(e.rxPCM)
-			return
-		} else {
-			e.rxWaitLen = 0
-		}
-		if dec.OK && dec.Header.Type == proto.FrameDATA {
-			if e.state != StateConnected || dec.Header.Session != e.session || (!e.canReceiveData() && !e.canConfirmHandoff()) {
-				e.setRXLock(false)
-				e.discardRX(need)
-				continue
-			}
-			e.markFrameEnd(need)
-			e.acceptData(dec)
-			e.setRXLock(false)
-			e.discardRX(need)
-			continue
-		}
-		e.setRXLock(false)
-		e.noteRXBurst(dec)
-		// noteRXBurst / closeRXBurst already emit ACK or NAK when the burst
-		// window is complete. A second NAK here concatenated two control
-		// frames and stalled later ARQ turns.
-		// Drop this attempt's samples so we do not spin on the same frame.
-		// A weak lock is treated as a false chirp: skip the preamble only so a
-		// real frame immediately behind it is still searchable.
-		drop := peak + proto.ChirpSamples
-		if e.state != StateConnected || (e.rxLockPeak > 0 && e.rxLockPeak < 10) {
-			drop = peak + proto.ChirpSamples/2
-		}
-		if drop < proto.ChirpSamples/2 {
-			drop = proto.ChirpSamples / 2
-		}
-		if drop > len(e.rxPCM) {
-			drop = len(e.rxPCM)
-		}
-		e.discardRX(drop)
-		if e.rxBulk {
-			// A whole-frame PushRX that failed must not leave a false lock
-			// in front of the next burst.
-			e.clearRXPCM()
-			return
-		}
-		if len(e.rxPCM) >= before {
-			return
-		}
-	}
-}
-
 func (e *Engine) dropRXPrefix(used int) {
 	// A successful control decode must keep any samples that already
 	// arrived behind it. Clearing the buffer drops a following DISC.
@@ -1793,116 +1371,11 @@ func (e *Engine) discardRX(n int) {
 func (e *Engine) clearRXPCM() {
 	e.rxPCM = nil
 	e.rxRedetected = false
+	e.lastFSKEnd = 0
 }
 
 func (e *Engine) ctrlNeed() int {
-	return phy.ControlSamplesBW(e.cfg.Bandwidth)
-}
-
-func (e *Engine) decodeControlSearch(aligned []float64, peak int, wide bool) (phy.ControlFrame, int, bool) {
-	need := e.ctrlNeed()
-	tryOff := func(buf []float64, d int, allowChase bool) (phy.ControlFrame, int, bool) {
-		off := peak + d
-		if off < 0 || off+need > len(buf) {
-			return phy.ControlFrame{}, 0, false
-		}
-		slice := buf[off : off+need]
-		llr, demodOK := phy.DemodControlLLRBW(slice, e.cfg.Bandwidth)
-		if demodOK {
-			if cf, ok := phy.DecodeControlFromLLR(llr); ok {
-				e.clearCtrlChase()
-				return cf, off + need, true
-			}
-			if allowChase && d == 0 && e.rxLockDouble && e.rxLockPeak >= 18 {
-				if cf, ok := e.chaseCtrl(llr); ok {
-					e.clearCtrlChase()
-					e.staleCtrl = true
-					return cf, off + need, true
-				}
-				e.storeCtrlChase(llr)
-			}
-		}
-		if d == 0 {
-			if cf, ok := phy.DecodeControl(slice); ok {
-				e.clearCtrlChase()
-				return cf, off + need, true
-			}
-		} else if cf, ok := phy.DecodeControlFast(slice); ok {
-			e.clearCtrlChase()
-			return cf, off + need, true
-		}
-		return phy.ControlFrame{}, 0, false
-	}
-	if cf, used, ok := tryOff(aligned, 0, true); ok {
-		return cf, used, true
-	}
-	if cf, used, ok := tryOff(e.rxPCM, 0, false); ok {
-		return cf, used, true
-	}
-	// A single-chirp control lock can be copy #2 of a preamble whose first
-	// copy was clipped by PTT or VOX delay. The body then starts one chirp
-	// earlier than a copy-#1 lock implies.
-	if !e.rxLockDouble {
-		if cf, used, ok := e.decodeAsCopy2(aligned, peak); ok {
-			return cf, used, true
-		}
-	}
-	if !wide {
-		return phy.ControlFrame{}, 0, false
-	}
-	for _, d := range []int{-8, 8, -16, 16, -32, 32, -48, 48, -64, 64, -96, 96, -128, 128, -192, 192, -256, 256, -360, 360} {
-		if cf, used, ok := tryOff(aligned, d, false); ok {
-			return cf, used, true
-		}
-		if cf, used, ok := tryOff(e.rxPCM, d, false); ok {
-			return cf, used, true
-		}
-	}
-	for d := 16; d <= 360; d += 16 {
-		for _, delta := range []int{-d, d} {
-			if cf, used, ok := tryOff(aligned, delta, false); ok {
-				return cf, used, true
-			}
-		}
-	}
-	coarse := []int{0, -8, 8, -16, 16, -32, 32, -64, 64}
-	for _, cfo := range []float64{-8, 8, -16, 16} {
-		corr := syncx.ApplyCFOCorrection(aligned, cfo)
-		for _, d := range coarse {
-			if cf, used, ok := tryOff(corr, d, false); ok {
-				return cf, used, true
-			}
-		}
-	}
-	return phy.ControlFrame{}, 0, false
-}
-
-// decodeAsCopy2 decodes a control frame whose surviving chirp at peak is
-// copy #2. Missing copy-#1 audio before the buffer is filled with silence.
-func (e *Engine) decodeAsCopy2(aligned []float64, peak int) (phy.ControlFrame, int, bool) {
-	need := e.ctrlNeed()
-	for _, d := range []int{0, -8, 8, -16, 16, -32, 32} {
-		off := peak - proto.ChirpSamples + d
-		end := off + need
-		if end <= 0 || end > len(aligned) {
-			continue
-		}
-		slice := make([]float64, need)
-		if off < 0 {
-			copy(slice[-off:], aligned[:end])
-		} else {
-			copy(slice, aligned[off:end])
-		}
-		if llr, ok := phy.DemodControlLLRBW(slice, e.cfg.Bandwidth); ok {
-			if cf, ok := phy.DecodeControlFromLLR(llr); ok {
-				return cf, end, true
-			}
-		}
-		if cf, ok := phy.DecodeControlFast(slice); ok {
-			return cf, end, true
-		}
-	}
-	return phy.ControlFrame{}, 0, false
+	return phy.FSKCtrlShortSamples
 }
 
 func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult, int, bool) {
@@ -2005,22 +1478,6 @@ func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult
 func timingDeltas() []int {
 	// ±24 samples = 2 ms, covering ITU Poor delay without a dense search.
 	return []int{0, -2, 2, -4, 4, -8, 8, -12, 12, -16, 16, -24, 24}
-}
-
-func controlWindowReady(aligned []float64, peak, need int) bool {
-	// A negative timing delta can fit before the locked preamble's body is
-	// complete. Wait until the frame at the lock itself is fully present.
-	return peak >= 0 && peak+need <= len(aligned)
-}
-
-func controlTimingDeltas() []int {
-	// ±30 ms (360 samples at 12 kHz) covers HF delay spread and room echo.
-	out := make([]int, 0, 181)
-	out = append(out, 0)
-	for d := 16; d <= 360; d += 16 {
-		out = append(out, -d, d)
-	}
-	return out
 }
 
 func (e *Engine) gearInBand(g int) bool {
@@ -2149,210 +1606,10 @@ func (e *Engine) decodeCombinedLLR(gear int, llr []float64) phy.DecodeResult {
 	return phy.DecodeMother(gear, llr)
 }
 
-func (e *Engine) maybeGear0(cf phy.ControlFrame) {
-	// Weak-signal HF: start Gear 0 when the CONNECT/CONACK SNR is below 0 dB.
-	// Ignore the -30 floor that estimateSNR uses for a missing lock.
-	localWeak := e.snr < -6 && e.snr > -25
-	peerWeak := cf.SNR < -6 && cf.SNR > -16
-	if localWeak || peerWeak {
-		e.gear = 0
-		e.txGear = 0
-	}
-}
-
-func (e *Engine) clearCtrlChase() {
-	e.ctrlChase = [4]ctrlChaseEntry{}
-	e.ctrlChaseN = 0
-}
-
-func (e *Engine) storeCtrlChase(llr []float64) {
-	if len(llr) < 216 {
-		return
-	}
-	now := e.now()
-	// Expire entries older than 10 s.
-	for i := range e.ctrlChase {
-		if e.ctrlChase[i].count > 0 && now.Sub(e.ctrlChase[i].updated) > 10*time.Second {
-			e.ctrlChase[i] = ctrlChaseEntry{}
-		}
-	}
-	slot := -1
-	oldest := 0
-	for i := range e.ctrlChase {
-		if e.ctrlChase[i].count == 0 {
-			slot = i
-			break
-		}
-		if e.ctrlChase[i].updated.Before(e.ctrlChase[oldest].updated) {
-			oldest = i
-		}
-	}
-	if slot < 0 {
-		slot = oldest
-	}
-	var ent ctrlChaseEntry
-	copy(ent.llr[:], llr[:216])
-	ent.count = 1
-	ent.updated = now
-	ent.expecting = e.state
-	e.ctrlChase[slot] = ent
-}
-
-func (e *Engine) chaseCtrl(llr []float64) (phy.ControlFrame, bool) {
-	if len(llr) < 216 {
-		return phy.ControlFrame{}, false
-	}
-	now := e.now()
-	for i := range e.ctrlChase {
-		ent := e.ctrlChase[i]
-		if ent.count <= 0 || ent.count > 4 {
-			continue
-		}
-		if ent.expecting != e.state {
-			continue
-		}
-		if now.Sub(ent.updated) > 10*time.Second {
-			e.ctrlChase[i] = ctrlChaseEntry{}
-			continue
-		}
-		sum := make([]float64, 216)
-		for k := 0; k < 216; k++ {
-			sum[k] = ent.llr[k] + llr[k]
-		}
-		cf, ok := phy.DecodeControlFromLLR(sum)
-		if !ok {
-			// Keep accumulating up to 4 observations.
-			if ent.count < 4 {
-				for k := 0; k < 216; k++ {
-					e.ctrlChase[i].llr[k] += llr[k]
-				}
-				e.ctrlChase[i].count++
-				e.ctrlChase[i].updated = now
-			}
-			continue
-		}
-		if cf.Type != proto.FrameACK && cf.Type != proto.FrameNAK && cf.Type != proto.FrameBREAK && cf.Type != proto.FrameDISC && cf.Extra != proto.ProtoVersion {
-			continue
-		}
-		if (e.state == StateConnected || e.state == StateCalling) && cf.Session != e.session {
-			continue
-		}
-		return cf, true
-	}
-	return phy.ControlFrame{}, false
-}
-
-func (e *Engine) handleControl(cf phy.ControlFrame) {
-	e.clearCtrlChase()
-	defer func() { e.staleCtrl = false }()
-	switch cf.Type {
-	case proto.FrameCONNECT:
-		if !e.cfg.Listen {
-			return
-		}
-		if e.state == StateConnected {
-			// CONNECT never resets a live session. Repeat CONACK only on
-			// turn 0 while listening and before any data.
-			if cf.Session == e.session && e.turn == turnListener && e.turnN == 0 && !e.gotData && !e.sentData && e.seq == 0 {
-				e.heardValid()
-				e.queueTurnaroundReply(phy.ControlFrame{Type: proto.FrameCONACK, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear)})
-			}
-			return
-		}
-		if e.state != StateDisc {
-			// CONNECT carries no callsign, so a station that is calling or
-			// closing cannot tell who this is and may hold bytes for its peer.
-			return
-		}
-		if len(e.txData) > 0 {
-			// Bytes queued while idle were not meant for whoever calls in.
-			e.txData = nil
-			e.emit("BUFFER 0")
-		}
-		e.resetSessionFields()
-		e.session = cf.Session
-		e.state = StateConnected
-		e.caller = false
-		e.turnN = 0
-		e.setTurn(turnListener)
-		e.lastHeard = e.now()
-		e.heardClock = e.now()
-		e.heardSamples = e.samplesNow()
-		e.idleHeardSamp = e.samplesNow()
-		e.maybeGear0(cf)
-		e.clearCtrlChase()
-		e.queueTurnaroundReply(phy.ControlFrame{Type: proto.FrameCONACK, Session: e.session, SNR: int(e.snr), Gear: byte(e.gear)})
-		e.emit("CONNECTED " + e.cfg.MyCall)
-	case proto.FrameCONACK:
-		if e.state == StateCalling && cf.Session == e.session {
-			e.state = StateConnected
-			e.lastHeard = e.now()
-			e.heardClock = e.now()
-			e.heardSamples = e.samplesNow()
-			e.idleHeardSamp = e.samplesNow()
-			e.caller = true
-			e.turnN = 0
-			e.setTurn(turnHolder)
-			e.overIdle = 0
-			e.callWait = 0
-			e.waitSince = time.Time{}
-			e.issAtSamp = e.samplesNow()
-			e.hostQueued = len(e.txData) > 0
-			e.incomingG = -1
-			e.resetRXSession()
-			e.maybeGear0(cf)
-			e.clearCtrlChase()
-			e.emit("CONNECTED " + e.peer)
-		}
-	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK:
-		if e.state == StateConnected && cf.Session == e.session {
-			if e.turn == turnHanding {
-				return
-			}
-			if cf.Type == proto.FrameBREAK && e.turn == turnHolder && !e.awaitAck && !e.awaitStatus {
-				return
-			}
-			e.handleAnswer(cf)
-		}
-	case proto.FramePING:
-		// Type 0x14 is reserved. A received PING changes nothing.
-		return
-	case proto.FrameOVER:
-		e.handleOVER(cf)
-	case proto.FrameACKOVER:
-		e.handleACKOVER(cf)
-	case proto.FrameSTATUS:
-		e.handleSTATUS(cf)
-	case proto.FrameDISC:
-		// Seq 1 marks an echo. An echo is never answered, so two stations
-		// that end together cannot keep answering each other.
-		echo := cf.Seq == 1
-		if e.state == StateDisc {
-			if !echo && cf.Session == e.endedID && e.now().Before(e.endedTill) {
-				e.queueTurnaroundReply(phy.ControlFrame{Type: proto.FrameDISC, Session: cf.Session, Seq: 1, SNR: int(e.snr), Gear: byte(e.gear), BurstLen: e.discEchoSeq})
-			}
-			return
-		}
-		if cf.Session != e.session {
-			return
-		}
-		e.heardValid()
-		e.finishDeliveredFromPeer(cf.BurstLen)
-		e.discEchoSeq = (e.rxSeq + 1) & 15
-		e.txPCM = nil
-		e.replyTX = false
-		e.txBurstUsers = 0
-		e.endSession()
-		e.endedID = cf.Session
-		e.endedTill = e.now().Add(teardownLimit)
-		if !echo {
-			e.queueTurnaroundReply(phy.ControlFrame{Type: proto.FrameDISC, Session: cf.Session, Seq: 1, SNR: int(e.snr), Gear: byte(e.gear), BurstLen: e.discEchoSeq})
-		}
-		e.emit("DISCONNECTED")
-	}
-}
-
 func (e *Engine) recommendGear() int {
+	if !e.snrValid && !e.holdSNROn {
+		return e.gear
+	}
 	// Map measured SNR onto the ladder with a small margin.
 	s := e.snr
 	switch {
@@ -2417,14 +1674,18 @@ func (e *Engine) decodeLengthReady(ctrlNeed int) bool {
 }
 
 func (e *Engine) minDecodeSamples() int {
-	need := e.ctrlNeed()
+	need := 0
 	for g := 0; g <= proto.MaxGear; g++ {
 		if !e.gearInBand(g) {
 			continue
 		}
-		if n := phy.FrameSamples(g); n < need {
+		n := phy.FrameSamples(g)
+		if need == 0 || n < need {
 			need = n
 		}
+	}
+	if need == 0 {
+		return phy.FrameSamples(0)
 	}
 	return need
 }
