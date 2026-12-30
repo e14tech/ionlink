@@ -121,13 +121,14 @@ func TestDISCClearsQueuedTX(t *testing.T) {
 	now := time.Unix(1000, 0)
 	a := liveEngine(&now, "KE0AAA", 9, nil)
 	a.state, a.session = StateConnected, 9
+	a.peer = "KE0BBB"
 	a.setTurn(turnHolder)
 	a.Write(payloadN(20, 4))
 	a.maybeSendData()
 	if len(a.txPCM) == 0 {
 		t.Fatal("expected queued txPCM")
 	}
-	cf, ok := wireControl(ctrlFrame{Type: proto.FrameDISC, Session: 9, Seq: 0})
+	cf, ok := wireControl(ctrlFrame{Type: proto.FrameDISC, Session: 9, Seq: 0, From: "KE0BBB"})
 	if !ok {
 		t.Fatal("DISC did not decode")
 	}

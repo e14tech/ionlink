@@ -108,7 +108,7 @@ func (e *Engine) handleCONNECT(cf ctrlFrame) bool {
 	if !e.addressedToUs(cf.To) {
 		return false
 	}
-	if e.finalPending || e.finalOnAir {
+	if e.radioFault || e.finalPending || e.finalOnAir {
 		return false
 	}
 	if e.state == StateConnected {

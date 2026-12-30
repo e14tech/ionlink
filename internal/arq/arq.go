@@ -301,6 +301,7 @@ type Engine struct {
 	finalWaitSaid bool
 	finalDelaySet bool
 	finalReason   finalReason
+	radioFault    bool
 }
 
 type txKind int
@@ -459,12 +460,18 @@ func (e *Engine) SetBandwidth(bw int) {
 // ErrNotIdle is returned by Connect while another session is open or closing.
 var ErrNotIdle = errors.New("session in progress")
 
+// ErrRadioFault is returned by Connect after RadioFault.
+var ErrRadioFault = errors.New("radio fault")
+
 // Connect starts a session toward dst. It refuses unless the station is idle:
 // replacing a live session would leave the other side connected and could send
 // its unsent bytes to dst.
 func (e *Engine) Connect(src, dst string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.radioFault {
+		return ErrRadioFault
+	}
 	if e.state != StateDisc || e.finalPending || e.finalOnAir {
 		return ErrNotIdle
 	}
@@ -756,6 +763,7 @@ func (e *Engine) Close() {
 func (e *Engine) RadioFault() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.radioFault = true
 	e.finalPending = false
 	e.finalOnAir = false
 	e.finalDelaySet = false
@@ -905,7 +913,9 @@ func (e *Engine) recordTXID(start int64) {
 		}
 		if e.txCtrl.Type == ctrlID && e.txCtrl.Final {
 			e.finalPending = false
-			e.finalOnAir = true
+			if e.live() {
+				e.finalOnAir = true
+			}
 		}
 		return
 	}

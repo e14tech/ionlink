@@ -174,7 +174,7 @@ func main() {
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 	<-ch
 	eng.Close()
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(25 * time.Second)
 	done := false
 	for !done && time.Now().Before(deadline) {
 		if !eng.FinalIDPending() {

@@ -1,6 +1,7 @@
 package arq
 
 import (
+	"math/rand"
 	"testing"
 	"time"
 
@@ -219,21 +220,20 @@ func TestStationIDListenerACKID(t *testing.T) {
 		b.rxSeq = 0
 		b.clearBurstRX()
 		b.rxOpen = false
-		sidAgeOwn(b, age-3)
-		sidPush(b, now, payload)
-		sidAgeOwn(b, age)
+		audio := append(append([]float64(nil), payload...), make([]float64, 3*proto.SampleRate)...)
+		for off := 0; off < len(audio); off += 360 {
+			end := off + 360
+			if end > len(audio) {
+				end = len(audio)
+			}
+			if len(b.txPCM) == 0 {
+				sidAgeOwn(b, age)
+			}
+			b.PushRX(audio[off:end])
+			*now = now.Add(30 * time.Millisecond)
+		}
 		if len(b.txPCM) == 0 {
 			t.Fatal("no listener reply")
-		}
-		if got := sidDecode(t, b.txPCM); got.Type != wantType {
-			t.Fatalf("burst reply type %d, want %d", got.Type, wantType)
-		}
-		// Re-encode at the exact aged clock so the 479.9 / 480 boundary is stable.
-		saved := b.txCtrl
-		b.txPCM = nil
-		b.queueControl(ctrlFrame{Type: wantType, Session: b.session, Seq: saved.Seq, SACK: saved.SACK, Gear: saved.Gear})
-		if b.txCtrl.Type != wantType {
-			t.Fatalf("requeued type %d, want %d", b.txCtrl.Type, wantType)
 		}
 		cf := sidDecode(t, b.txPCM)
 		if cf.Type != wantType {
@@ -274,9 +274,11 @@ func TestStationIDListenerACKID(t *testing.T) {
 	}
 	a.awaitAck = true
 	a.burst = []txCodeword{{seq: 1, user: []byte("ack-id"), air: []byte("ack-id")}}
+	sidAgePeer(a, 30)
+	beforeAck := a.lastPeerID
 	sidPush(a, now2, ack)
-	if !a.lastPeerIDSet {
-		t.Fatal("holder did not count ACK_ID")
+	if a.lastPeerID <= beforeAck {
+		t.Fatal("holder did not advance lastPeerID on ACK_ID")
 	}
 
 	// Mid-burst: ID becomes due while audio is still arriving.
@@ -314,16 +316,19 @@ func TestStationIDListenerACKID(t *testing.T) {
 	// Garbled burst still gets a NAK ACK_ID.
 	_, garb, now4 := sidConnect(t)
 	sidAgeOwn(garb, 480)
-	bad := append([]float64(nil), frame...)
-	for i := range bad {
-		bad[i] *= 0.02
+	f1 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: garb.session, Seq: 1, FramesLeft: 1}, []byte("nak-ok"))
+	f2 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: garb.session, Seq: 2, FramesLeft: 0}, []byte("nak-bad"))
+	rng := rand.New(rand.NewSource(7))
+	for i := proto.ChirpSamples; i < len(f2); i++ {
+		f2[i] = rng.NormFloat64() * 0.2
 	}
-	sidPush(garb, now4, bad)
-	if len(garb.txPCM) > 0 {
-		cf := sidDecode(t, garb.txPCM)
-		if cf.Type != proto.FrameNAK && cf.Type != proto.FrameACK {
-			t.Fatalf("garbled reply type %d", cf.Type)
-		}
+	sidPush(garb, now4, append(f1, f2...))
+	if len(garb.txPCM) == 0 {
+		t.Fatal("garbled burst produced no reply")
+	}
+	cf := sidDecode(t, garb.txPCM)
+	if cf.Type != proto.FrameNAK || !cf.Long {
+		t.Fatalf("garbled reply %+v, want NAK ACK_ID", cf)
 	}
 
 	// Never-heard burst: listener stays silent until STATUS.
@@ -572,9 +577,10 @@ func TestStationIDForcedListener(t *testing.T) {
 	if len(id) == 0 {
 		t.Fatal("standalone ID encode failed")
 	}
+	sidAgePeer(hold, 30)
 	before := hold.lastPeerID
 	sidPush(hold, now3, id)
-	if hold.lastPeerID == before && !hold.lastPeerIDSet {
+	if hold.lastPeerID <= before {
 		t.Fatal("standalone ID audio was not counted")
 	}
 }
@@ -923,5 +929,12 @@ func TestStationIDRadioFault(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("missing radio fault event: %v", lines)
+	}
+	if err := a.Connect("KE0AAA", "KE0BBB"); err == nil {
+		t.Fatal("Connect succeeded after RadioFault")
+	}
+	injectCONNECT(a, 11, "KE0BBB")
+	if a.State() != StateDisc {
+		t.Fatal("incoming CONNECT was accepted after RadioFault")
 	}
 }
