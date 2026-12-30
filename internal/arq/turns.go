@@ -394,10 +394,12 @@ func (e *Engine) answerSTATUS(cf ctrlFrame) {
 	if len(e.txData) > 0 {
 		typ = proto.FrameBREAK
 	}
+	e.statusAnswer = true
 	e.queueTurnaroundReply(ctrlFrame{
 		Type: byte(typ), Session: e.session, Seq: base, SACK: sack,
 		SNR: int(e.snr), Gear: byte(rec),
 	})
+	e.statusAnswer = false
 	e.clearAfterReply()
 }
 

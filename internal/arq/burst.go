@@ -341,7 +341,6 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	e.startBurstRX()
 	e.rxOpen = true
 	e.gotData = true
-	e.dataSinceReply = true
 	e.decodedPeer = true
 	e.heardValid()
 	if alreadyDelivered(e.rxSeq, seq) {
@@ -353,6 +352,7 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	}
 	if fresh {
 		e.noteHostRX()
+		e.rxBurstAllDelivered = false
 	}
 	e.rxBurstKnown = true
 	e.rxBurstDecoded = true
@@ -569,12 +569,7 @@ func (e *Engine) startBurstRX() {
 		return
 	}
 	e.rxBurstActive = true
-	// A retransmission of the burst just answered keeps that burst's serial
-	// so the repeat reply can keep the original APP value.
-	if e.burstSerial == 0 || e.rxSeq != e.burstSeqAt {
-		e.burstSerial++
-		e.burstSeqAt = e.rxSeq
-	}
+	e.rxBurstAllDelivered = true
 	e.rxFirstExpect = e.rxSeq + 1
 	e.rxBurstHeld = map[byte]bool{}
 	for seq := range e.rxHold {
@@ -971,6 +966,7 @@ func (e *Engine) clearBurstRX() {
 	e.rxOpen = false
 	e.rxBurstKnown = false
 	e.rxBurstDecoded = false
+	e.rxBurstAllDelivered = false
 	e.rxBurstActive = false
 	e.rxBurstList = nil
 	e.rxBurstHeld = nil

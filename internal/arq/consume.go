@@ -461,8 +461,9 @@ func (e *Engine) consumeRX() {
 				continue
 			}
 			e.markFrameEnd(need)
+			frameEnd := e.rxBufStart() + int64(need)
 			e.acceptData(dec)
-			e.clearFSKInsideData(e.rxLockAbs, e.rxLockAbs+int64(need))
+			e.clearFSKInsideData(e.rxLockAbs, frameEnd)
 			e.setRXLock(false)
 			e.discardRX(need)
 			continue
@@ -512,8 +513,9 @@ func (e *Engine) consumeRX() {
 				continue
 			}
 			e.markFrameEnd(need)
+			frameEnd := e.rxBufStart() + int64(need)
 			e.acceptData(dec)
-			e.clearFSKInsideData(e.rxLockAbs, e.rxLockAbs+int64(need))
+			e.clearFSKInsideData(e.rxLockAbs, frameEnd)
 			e.setRXLock(false)
 			e.discardRX(need)
 			continue

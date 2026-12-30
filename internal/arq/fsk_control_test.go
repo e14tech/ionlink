@@ -476,35 +476,137 @@ func TestSessionEndClearsPeerSigAndFSK(t *testing.T) {
 	}
 }
 
-func TestRepeatReplyKeepsOriginalAPP(t *testing.T) {
-	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Session: 9, StartGear: 3})
-	e.state, e.session = StateConnected, 9
-	e.setTurn(turnListener)
-	e.burstSerial = 1
-	e.dataSinceReply = true
-	e.appSig = true
-	e.queueReply(ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 2, Gear: 3})
-	first, ok := decodeCtrlPCM(e.txPCM)
-	if !ok || !first.APP {
-		t.Fatalf("original reply APP %+v ok=%v", first, ok)
+func dataListener(now *time.Time) *Engine {
+	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return *now }, NoCompress: true, IdleLimit: -1})
+	rx.state, rx.session = StateConnected, 9
+	rx.gear, rx.txGear = 3, 3
+	rx.setTurn(turnListener)
+	return rx
+}
+
+func pushListenerAudio(rx *Engine, now *time.Time, audio []float64) []byte {
+	var got []byte
+	for off := 0; off < len(audio); off += 360 {
+		end := off + 360
+		if end > len(audio) {
+			end = len(audio)
+		}
+		rx.PushRX(audio[off:end])
+		*now = now.Add(30 * time.Millisecond)
+		if n := rx.RxAvailable(); n > 0 {
+			buf := make([]byte, n)
+			got = append(got, buf[:rx.Read(buf)]...)
+		}
 	}
-	e.txPCM = nil
-	e.appSig = false
-	e.dataSinceReply = true
-	e.queueReply(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: 2, Gear: 1})
-	again, ok := decodeCtrlPCM(e.txPCM)
-	if !ok || !again.APP {
-		t.Fatalf("repeat reply APP %+v ok=%v, want the original ON", again, ok)
+	return got
+}
+
+func feedBurst(rx *Engine, now *time.Time, frames ...[]float64) []byte {
+	audio := make([]float64, 1440)
+	for _, frame := range frames {
+		audio = append(audio, frame...)
+	}
+	// Trailing audio covers a missing next frame, the burst end, and ReplyDelayMs.
+	audio = append(audio, make([]float64, 3*proto.SampleRate)...)
+	return pushListenerAudio(rx, now, audio)
+}
+
+func replyAPP(t *testing.T, rx *Engine, wantType byte) ctrlFrame {
+	t.Helper()
+	cf, ok := decodeCtrlPCM(rx.txPCM)
+	if !ok {
+		t.Fatalf("no control reply, tx %d samples", len(rx.txPCM))
+	}
+	if cf.Type != wantType {
+		t.Fatalf("reply type %d, want %d", cf.Type, wantType)
+	}
+	return cf
+}
+
+func TestRepeatReplyKeepsOriginalAPP(t *testing.T) {
+	now := time.Unix(1000, 0)
+	rx := dataListener(&now)
+	p1 := []byte("app-burst-one")
+	f1 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 0}, p1)
+	rx.appSig = true
+	if got := feedBurst(rx, &now, f1); string(got) != string(p1) {
+		t.Fatalf("first burst got %q", got)
+	}
+	first := replyAPP(t, rx, proto.FrameACK)
+	if !first.APP {
+		t.Fatal("original reply APP was off")
 	}
 
-	e.txPCM = nil
-	e.appSig = false
-	e.dataSinceReply = false
-	e.rxBurstActive = false
-	e.queueReply(ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 2, Gear: 1})
-	idle, ok := decodeCtrlPCM(e.txPCM)
-	if !ok || idle.APP {
-		t.Fatalf("idle poll reply APP %+v ok=%v, want current OFF", idle, ok)
+	rx.txPCM = nil
+	rx.appSig = false
+	if got := feedBurst(rx, &now, f1); len(got) != 0 {
+		t.Fatalf("resent burst delivered again: %q", got)
+	}
+	again := replyAPP(t, rx, proto.FrameACK)
+	if !again.APP {
+		t.Fatal("resent burst reply dropped the original APP")
+	}
+
+	rx.txPCM = nil
+	rx.appSig = false
+	p2 := []byte("app-burst-two")
+	f2 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 2, FramesLeft: 0}, p2)
+	if got := feedBurst(rx, &now, f2); string(got) != string(p2) {
+		t.Fatalf("new burst got %q", got)
+	}
+	fresh := replyAPP(t, rx, proto.FrameACK)
+	if fresh.APP {
+		t.Fatal("new burst reply kept the earlier APP")
+	}
+
+	rx.txPCM = nil
+	rx.appSig = true
+	rx.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Start: 4000, Score: 0.2,
+		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortSTATUS, Session: 9, Turn: int(rx.turnN), Gear: 3}},
+	})
+	st := replyAPP(t, rx, proto.FrameACK)
+	if !st.APP {
+		t.Fatal("STATUS answer did not use the current APP")
+	}
+
+	now = time.Unix(2000, 0)
+	nakRX := dataListener(&now)
+	held := []byte("app-nak-held")
+	missing := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 1}, held)
+	nakRX.appSig = true
+	if got := feedBurst(nakRX, &now, missing); string(got) != string(held) {
+		t.Fatalf("partial burst got %q", got)
+	}
+	nak := replyAPP(t, nakRX, proto.FrameNAK)
+	if !nak.APP {
+		t.Fatal("NAK reply APP was off")
+	}
+	nakRX.txPCM = nil
+	nakRX.appSig = false
+	feedBurst(nakRX, &now, missing)
+	nakAgain := replyAPP(t, nakRX, proto.FrameNAK)
+	if nakAgain.APP {
+		t.Fatal("resend after a NAK kept the original APP")
+	}
+
+	now = time.Unix(3000, 0)
+	turnRX := dataListener(&now)
+	turnRX.appSig = true
+	if got := feedBurst(turnRX, &now, f1); string(got) != string(p1) {
+		t.Fatalf("turn-change setup got %q", got)
+	}
+	if cf := replyAPP(t, turnRX, proto.FrameACK); !cf.APP {
+		t.Fatal("turn-change setup APP was off")
+	}
+	turnRX.setTurn(turnHolder)
+	turnRX.setTurn(turnListener)
+	turnRX.txPCM = nil
+	turnRX.appSig = false
+	feedBurst(turnRX, &now, f1)
+	afterTurn := replyAPP(t, turnRX, proto.FrameACK)
+	if afterTurn.APP {
+		t.Fatal("resend after a turn change kept the original APP")
 	}
 }
 
@@ -529,6 +631,110 @@ func TestSecondArrivingNoticeReleasedOnDecode(t *testing.T) {
 	})
 	if e.fskLock {
 		t.Fatal("decode of the real frame left the later arriving lock held")
+	}
+
+	d := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, LiveTiming: true, Session: 9, StartGear: 3})
+	d.state, d.session = StateConnected, 9
+	d.setTurn(turnHolder)
+	d.awaitAck = true
+	d.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Start: 1000, Score: 0.2,
+		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortACK, Session: 9, NextExp: 1}},
+	})
+	d.holdFSKLock(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: 1000, ExpectedEnd: 1000 + phy.FSKCtrlShortSamples})
+	d.holdFSKLock(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: 20000, ExpectedEnd: 20000 + phy.FSKCtrlShortSamples})
+	if d.fskLockStart != 20000 {
+		t.Fatalf("duplicate path: second notice did not move lock start to %d", d.fskLockStart)
+	}
+	d.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthLong, Start: 1000, Score: 0.9, Duplicate: true,
+		Result: phy.FSKCtrlResult{Long: &phy.FSKCtrlLongFrame{
+			Version: 9, Purpose: phy.FSKCtrlPurposeStationID, Session: 9, From: "KE0AAA",
+			Kind:  phy.FSKCtrlIDKindACKID,
+			Inner: phy.FSKCtrlAckIDInner{Type: phy.FSKCtrlShortDISC, NextExp: 1},
+		}},
+	})
+	if d.fskLock {
+		t.Fatal("duplicate of the earlier frame left the later arriving lock held")
+	}
+	if d.State() != StateConnected {
+		t.Fatal("ignored duplicate DISC ended the session")
+	}
+}
+
+func TestRejectedControlDoesNotSuppressLaterDuplicate(t *testing.T) {
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
+	e.state, e.session = StateConnected, 9
+	e.setTurn(turnHolder)
+	e.awaitAck = false
+	e.awaitStatus = false
+	brk := ctrlFrame{Type: proto.FrameBREAK, Session: 9, Seq: 1, Gear: 3}
+	if !e.framePassesEngineChecks(brk) {
+		t.Fatal("BREAK did not pass engine checks")
+	}
+	if e.handleControl(brk) {
+		t.Fatal("BREAK while holder with no wait was accepted")
+	}
+	e.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Start: 3000, Score: 0.2,
+		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortBREAK, Session: 9, NextExp: 1, Gear: 3}},
+	})
+	if e.State() != StateConnected {
+		t.Fatal("rejected BREAK changed the session")
+	}
+	e.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthLong, Start: 3000, Score: 0.9, Duplicate: true,
+		Result: phy.FSKCtrlResult{Long: &phy.FSKCtrlLongFrame{
+			Version: 9, Purpose: phy.FSKCtrlPurposeStationID, Session: 9, From: "KE0AAA",
+			Kind:  phy.FSKCtrlIDKindACKID,
+			Inner: phy.FSKCtrlAckIDInner{Type: phy.FSKCtrlShortDISC, NextExp: 1},
+		}},
+	})
+	if e.State() == StateConnected {
+		t.Fatal("valid later duplicate was suppressed by the rejected BREAK")
+	}
+}
+
+func TestFSKLockAfterDataFrameKeptWhenTXPending(t *testing.T) {
+	now := time.Unix(1000, 0)
+	rx := dataListener(&now)
+	rx.txSamples = 48000
+	p := []byte("tx-pending-data")
+	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
+	prefix := 4000
+	audio := append(make([]float64, prefix), frame...)
+	audio = append(audio, make([]float64, proto.SampleRate/2)...)
+	planted := false
+	var lockStart int
+	var got []byte
+	for off := 0; off < len(audio); off += 360 {
+		end := off + 360
+		if end > len(audio) {
+			end = len(audio)
+		}
+		rx.PushRX(audio[off:end])
+		now = now.Add(30 * time.Millisecond)
+		if !planted && rx.rxLockChirp && rx.rxLockAbs > 0 {
+			// Past the real frame end, but inside the overshoot of rxLockAbs+need
+			// and far inside a samplesNow end that includes txSamples.
+			frameEnd := rx.rxLockAbs + int64(len(frame))
+			lockStart = int(rx.rxToFSK(frameEnd + 800))
+			rx.holdFSKLock(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: lockStart, ExpectedEnd: lockStart + phy.FSKCtrlShortSamples})
+			planted = true
+		}
+		if n := rx.RxAvailable(); n > 0 {
+			buf := make([]byte, n)
+			got = append(got, buf[:rx.Read(buf)]...)
+		}
+	}
+	if string(got) != string(p) {
+		t.Fatalf("got %q, want the data frame", got)
+	}
+	if !planted {
+		t.Fatal("data chirp never locked")
+	}
+	if !rx.fskLock || rx.fskLockStart != lockStart {
+		t.Fatalf("FSK lock after the data frame was cleared: held=%v start=%d want %d", rx.fskLock, rx.fskLockStart, lockStart)
 	}
 }
 
