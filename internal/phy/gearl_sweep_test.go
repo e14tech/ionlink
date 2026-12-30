@@ -1,31 +1,22 @@
-package gearl
+package phy
 
 import (
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
-	"runtime"
-	"sync"
 	"testing"
 
 	"github.com/e14tech/ionlink/internal/channel"
-	"github.com/e14tech/ionlink/internal/dsp"
 )
 
 // nominalFramePower is the mean power of a clean CPFSK frame:
 // PeakAmp = 0.20*sqrt(2), so PeakAmp^2/2 = 0.04.
-const nominalFramePower = 0.04
+const gearLNominalFramePower = 0.04
 
-func sweepEnabled(t *testing.T) {
-	t.Helper()
-	if os.Getenv("IONLINK_FSK_SWEEP") != "1" {
-		t.Skip("set IONLINK_FSK_SWEEP=1 to run")
-	}
-}
+func gearLSweepEnabled(t *testing.T) { mfskSweepEnabled(t) }
 
-func TestSweepGearLThreshold(t *testing.T) {
-	sweepEnabled(t)
+func TestGearLSweepGearLThreshold(t *testing.T) {
+	gearLSweepEnabled(t)
 	const seconds = 60 * 60
 	const chunkSec = 20
 	nChunk := seconds / chunkSec
@@ -39,26 +30,26 @@ func TestSweepGearLThreshold(t *testing.T) {
 		thresholds = append(thresholds, th)
 	}
 	out := make([]chunkOut, nChunk)
-	overlap := nmsSymbols * SymSamp
-	runParallel(nChunk, func(i int) {
+	overlap := gearLNmsSymbols * gearLSymSamp
+	gearLRunParallel(nChunk, func(i int) {
 		rng := rand.New(rand.NewSource(1000 + int64(i)))
-		unique := chunkSec * SampleRate
+		unique := chunkSec * gearLSampleRate
 		lead := 0
 		if i > 0 {
 			lead = overlap
 		}
-		n := lead + unique + Samples + overlap
+		n := lead + unique + GearLSamples + overlap
 		audio := make([]float64, n)
 		for s := range audio {
 			audio[s] = rng.NormFloat64() * 0.2
 		}
 		maxStart := lead + unique
-		if maxStart > len(audio)-Samples {
-			maxStart = len(audio) - Samples
+		if maxStart > len(audio)-GearLSamples {
+			maxStart = len(audio) - GearLSamples
 		}
-		cfos := cfoGrid(coarseCFOStep)
-		sp := buildSpectro(audio, coarseHop, cfos)
-		var peaks []peak
+		cfos := gearLCfoGrid(gearLCoarseCFOStep)
+		sp := gearLBuildSpectro(audio, gearLCoarseHop, cfos)
+		var peaks []gearLPeak
 		maxScore := 0.0
 		searchLo := 0
 		if lead > 0 {
@@ -67,11 +58,11 @@ func TestSweepGearLThreshold(t *testing.T) {
 				searchLo = 0
 			}
 		}
-		for start := searchLo; start <= maxStart; start += coarseHop {
+		for start := searchLo; start <= maxStart; start += gearLCoarseHop {
 			best := 0.0
 			bestCFO := 0
 			for ci := range cfos {
-				sc := syncScore(sp, ci, start)
+				sc := gearLSyncScore(sp, ci, start)
 				if sc > best {
 					best = sc
 					bestCFO = ci
@@ -81,16 +72,16 @@ func TestSweepGearLThreshold(t *testing.T) {
 				maxScore = best
 			}
 			left, right := 0.0, 0.0
-			if start-coarseHop >= searchLo {
-				left = syncScore(sp, bestCFO, start-coarseHop)
+			if start-gearLCoarseHop >= searchLo {
+				left = gearLSyncScore(sp, bestCFO, start-gearLCoarseHop)
 			}
-			if start+coarseHop <= maxStart {
-				right = syncScore(sp, bestCFO, start+coarseHop)
+			if start+gearLCoarseHop <= maxStart {
+				right = gearLSyncScore(sp, bestCFO, start+gearLCoarseHop)
 			}
 			if best+1e-9 < left || best+1e-9 < right {
 				continue
 			}
-			peaks = append(peaks, peak{start: start, cfoIdx: bestCFO, score: best})
+			peaks = append(peaks, gearLPeak{start: start, cfoIdx: bestCFO, score: best})
 		}
 		counts := make([]int, len(thresholds))
 		suppressed := make([]int, len(thresholds))
@@ -107,13 +98,13 @@ func TestSweepGearLThreshold(t *testing.T) {
 			}
 		}
 		for ti, th := range thresholds {
-			var kept []peak
+			var kept []gearLPeak
 			for _, p := range peaks {
 				if p.score >= th {
 					kept = append(kept, p)
 				}
 			}
-			kept = nmsPeaks(kept, nmsSymbols*SymSamp)
+			kept = gearLNmsPeaks(kept, gearLNmsSymbols*gearLSymSamp)
 			for _, p := range kept {
 				if p.start >= uniqueLo && p.start < uniqueHi {
 					suppressed[ti]++
@@ -137,11 +128,11 @@ func TestSweepGearLThreshold(t *testing.T) {
 		t.Logf("  thresh %.3f  candidates/hour %d  after 144-symbol suppression %d", th, totals[ti], nmsTotals[ti])
 	}
 	t.Logf("chunk max-score distribution: min %.4f p50 %.4f p90 %.4f p99 %.4f max %.4f",
-		minFloat(maxes), percentile(maxes, 0.50), percentile(maxes, 0.90), percentile(maxes, 0.99), maxFloat(maxes))
+		gearLMinFloat(maxes), gearLPercentile(maxes, 0.50), gearLPercentile(maxes, 0.90), gearLPercentile(maxes, 0.99), gearLMaxFloat(maxes))
 }
 
-func TestSweepGearLSensitivity(t *testing.T) {
-	sweepEnabled(t)
+func TestGearLSweepGearLSensitivity(t *testing.T) {
+	gearLSweepEnabled(t)
 	type point struct {
 		ch  string
 		snr float64
@@ -157,16 +148,16 @@ func TestSweepGearLSensitivity(t *testing.T) {
 	}
 
 	need := 120
-	traces := map[string]fadingTrace{}
+	traces := map[string]gearLFadingTrace{}
 	for _, ch := range []string{"good", "moderate", "poor"} {
-		traces[ch] = buildFadingFramesN(t, ch, fadingSeedBase(ch), need)
+		traces[ch] = gearLBuildFadingFramesN(t, ch, gearLFadingSeedBase(ch), need)
 		if traces[ch].count() < need {
 			t.Fatalf("%s fading traces have %d frames, want %d", ch, traces[ch].count(), need)
 		}
 	}
 
 	t.Logf("%8s %6s %8s %8s %8s", "ch", "snr", "plain", "fall", "n")
-	rates := map[string][]sweepRate{}
+	rates := map[string][]gearLSweepRate{}
 	snrs := map[string][]float64{}
 	for _, pt := range points {
 		plainOK, fallOK := 0, 0
@@ -176,18 +167,18 @@ func TestSweepGearLSensitivity(t *testing.T) {
 			err         error
 		}
 		res := make([]trialOut, n)
-		runParallel(n, func(trial int) {
-			clip, start, cfo, pay, err := impairTrial(pt.ch, traces[pt.ch], pt.snr, trial)
+		gearLRunParallel(n, func(trial int) {
+			clip, start, cfo, pay, err := gearLImpairTrial(pt.ch, traces[pt.ch], pt.snr, trial)
 			if err != nil {
 				res[trial] = trialOut{err: err}
 				return
 			}
-			d := Detection{Start: start, FreqHz: cfo}
-			plain, perr := DecodeAtWithOptions(clip, d, Options{DisableIterative: true})
-			fall, ferr := DecodeAt(clip, d)
+			d := GearLDetection{Start: start, FreqHz: cfo}
+			plain, perr := DecodeAtGearLWithOptions(clip, d, GearLOptions{DisableIterative: true})
+			fall, ferr := DecodeAtGearL(clip, d)
 			res[trial] = trialOut{
-				plain: perr == nil && bytesEqual(plain.Payload, pay),
-				fall:  ferr == nil && bytesEqual(fall.Payload, pay),
+				plain: perr == nil && gearLBytesEqual(plain.Payload, pay),
+				fall:  ferr == nil && gearLBytesEqual(fall.Payload, pay),
 			}
 		})
 		for _, r := range res {
@@ -202,16 +193,16 @@ func TestSweepGearLSensitivity(t *testing.T) {
 			}
 		}
 		t.Logf("%8s %6.0f %8.3f %8.3f %8d", pt.ch, pt.snr, float64(plainOK)/float64(n), float64(fallOK)/float64(n), n)
-		rates[pt.ch] = append(rates[pt.ch], sweepRate{float64(plainOK) / float64(n), float64(fallOK) / float64(n)})
+		rates[pt.ch] = append(rates[pt.ch], gearLSweepRate{float64(plainOK) / float64(n), float64(fallOK) / float64(n)})
 		snrs[pt.ch] = append(snrs[pt.ch], pt.snr)
 	}
 	for _, ch := range []string{"awgn", "good", "moderate", "poor"} {
 		t.Logf("%s 50%%/90%% plain %s/%s dB  plain+fallback %s/%s dB",
 			ch,
-			formatCrossing(snrs[ch], rates[ch], true, 0.50),
-			formatCrossing(snrs[ch], rates[ch], true, 0.90),
-			formatCrossing(snrs[ch], rates[ch], false, 0.50),
-			formatCrossing(snrs[ch], rates[ch], false, 0.90))
+			gearLFormatCrossing(snrs[ch], rates[ch], true, 0.50),
+			gearLFormatCrossing(snrs[ch], rates[ch], true, 0.90),
+			gearLFormatCrossing(snrs[ch], rates[ch], false, 0.50),
+			gearLFormatCrossing(snrs[ch], rates[ch], false, 0.90))
 	}
 
 	t.Logf("timed search")
@@ -226,17 +217,17 @@ func TestSweepGearLSensitivity(t *testing.T) {
 				err            error
 			}
 			res := make([]trialOut, n)
-			runParallel(n, func(trial int) {
-				clip, start, cfo, pay, expect, actualSNR, err := impairTimedTrial(chName, traces[chName], snr, trial)
+			gearLRunParallel(n, func(trial int) {
+				clip, start, cfo, pay, expect, actualSNR, err := gearLImpairTimedTrial(chName, traces[chName], snr, trial)
 				if err != nil {
 					res[trial] = trialOut{err: err}
 					return
 				}
-				plain, perr := SearchTimedWithOptions(clip, expect, Options{DisableIterative: true})
-				fall, ferr := SearchTimed(clip, expect)
+				plain, perr := SearchTimedGearLWithOptions(clip, expect, GearLOptions{DisableIterative: true})
+				fall, ferr := SearchTimedGearL(clip, expect)
 				out := trialOut{
-					plain: perr == nil && bytesEqual(plain.Payload, pay),
-					fall:  ferr == nil && bytesEqual(fall.Payload, pay),
+					plain: perr == nil && gearLBytesEqual(plain.Payload, pay),
+					fall:  ferr == nil && gearLBytesEqual(fall.Payload, pay),
 					dt:    math.Abs(float64(fall.Start - start)),
 					df:    math.Abs(fall.FreqHz - cfo),
 				}
@@ -269,24 +260,24 @@ func TestSweepGearLSensitivity(t *testing.T) {
 			}
 			t.Logf("%8s %6.0f %8.3f %8.3f %10.1f %10.2f %10.2f",
 				chName, snr, float64(plainOK)/float64(n), float64(fallOK)/float64(n),
-				medianFloat(dts), medianFloat(dfs), medianFloat(snrErrs))
+				gearLMedianFloat(dts), gearLMedianFloat(dfs), gearLMedianFloat(snrErrs))
 		}
 	}
 }
 
-type fadingTrace struct {
-	parts []fadingPart
+type gearLFadingTrace struct {
+	parts []gearLFadingPart
 }
 
-type fadingPart struct {
+type gearLFadingPart struct {
 	samples  []float64
 	starts   []int
 	cfos     []float64
 	payloads [][]byte
-	headers  []Header
+	headers  []GearLHeader
 }
 
-func (tr fadingTrace) count() int {
+func (tr gearLFadingTrace) count() int {
 	n := 0
 	for _, p := range tr.parts {
 		n += len(p.starts)
@@ -294,9 +285,9 @@ func (tr fadingTrace) count() int {
 	return n
 }
 
-func (tr fadingTrace) frame(trial int) (samples []float64, start int, cfo float64, pay []byte, h Header, ok bool) {
+func (tr gearLFadingTrace) frame(trial int) (samples []float64, start int, cfo float64, pay []byte, h GearLHeader, ok bool) {
 	if trial < 0 {
-		return nil, 0, 0, nil, Header{}, false
+		return nil, 0, 0, nil, GearLHeader{}, false
 	}
 	for _, p := range tr.parts {
 		if trial < len(p.starts) {
@@ -304,10 +295,10 @@ func (tr fadingTrace) frame(trial int) (samples []float64, start int, cfo float6
 		}
 		trial -= len(p.starts)
 	}
-	return nil, 0, 0, nil, Header{}, false
+	return nil, 0, 0, nil, GearLHeader{}, false
 }
 
-func fadingSeedBase(ch string) int64 {
+func gearLFadingSeedBase(ch string) int64 {
 	switch ch {
 	case "good":
 		return 1000
@@ -320,12 +311,12 @@ func fadingSeedBase(ch string) int64 {
 	}
 }
 
-func buildFadingFramesN(t *testing.T, itu string, seed int64, need int) fadingTrace {
+func gearLBuildFadingFramesN(t *testing.T, itu string, seed int64, need int) gearLFadingTrace {
 	t.Helper()
-	var tr fadingTrace
+	var tr gearLFadingTrace
 	part := 0
 	for tr.count() < need {
-		tr.parts = append(tr.parts, buildOneFadingTrace(t, itu, seed+int64(part), part))
+		tr.parts = append(tr.parts, gearLBuildOneFadingTrace(t, itu, seed+int64(part), part))
 		part++
 		if part > 16 {
 			break
@@ -334,47 +325,47 @@ func buildFadingFramesN(t *testing.T, itu string, seed int64, need int) fadingTr
 	return tr
 }
 
-func distinctPayload(part, idx int) (Header, []byte) {
-	n := MaxPayload
+func gearLDistinctPayload(part, idx int) (GearLHeader, []byte) {
+	n := GearLMaxPayload
 	seed := int64(0x51A7)<<20 | int64(part)<<10 | int64(idx)
-	pay := testPayload(n, seed)
-	h := Header{Type: DataType, Session: byte(1 + (part+idx)%255), Seq: byte(idx), Length: n}
+	pay := gearLTestPayload(n, seed)
+	h := GearLHeader{Type: GearLDataType, Session: byte(1 + (part+idx)%255), Seq: byte(idx), Length: n}
 	return h, pay
 }
 
-func buildOneFadingTrace(t *testing.T, itu string, seed int64, part int) fadingPart {
+func gearLBuildOneFadingTrace(t *testing.T, itu string, seed int64, part int) gearLFadingPart {
 	t.Helper()
-	n := 300 * SampleRate
+	n := 300 * gearLSampleRate
 	rng := rand.New(rand.NewSource(seed))
 	in := make([]float64, n)
 	var starts []int
 	var cfos []float64
 	var payloads [][]byte
-	var headers []Header
-	pos := SampleRate
+	var headers []GearLHeader
+	pos := gearLSampleRate
 	idx := 0
-	for pos+Samples+SampleRate < n {
+	for pos+GearLSamples+gearLSampleRate < n {
 		cfo := -50 + rng.Float64()*100
-		h, pay := distinctPayload(part, idx)
-		ch, err := EncodeChain(h, pay)
+		h, pay := gearLDistinctPayload(part, idx)
+		ch, err := gearLEncodeChain(h, pay)
 		if err != nil {
 			t.Fatal(err)
 		}
-		audio := ModulateTones(ch.Tones, cfo)
+		audio := gearLModulateTones(ch.Tones, cfo)
 		copy(in[pos:], audio)
 		starts = append(starts, pos)
 		cfos = append(cfos, cfo)
 		payloads = append(payloads, pay)
 		headers = append(headers, h)
-		gap := SampleRate + rng.Intn(2*SampleRate)
-		pos += Samples + gap
+		gap := gearLSampleRate + rng.Intn(2*gearLSampleRate)
+		pos += GearLSamples + gap
 		idx++
 	}
 	st := channel.NewStream(seed, itu, 0, n)
 	out := st.Apply(in)
 	var pIn, pOut float64
 	for _, s := range starts {
-		for i := 0; i < Samples; i++ {
+		for i := 0; i < GearLSamples; i++ {
 			pIn += in[s+i] * in[s+i]
 			pOut += out[s+i] * out[s+i]
 		}
@@ -385,77 +376,77 @@ func buildOneFadingTrace(t *testing.T, itu string, seed int64, part int) fadingP
 			out[i] *= scale
 		}
 	}
-	return fadingPart{samples: out, starts: starts, cfos: cfos, payloads: payloads, headers: headers}
+	return gearLFadingPart{samples: out, starts: starts, cfos: cfos, payloads: payloads, headers: headers}
 }
 
-func framePower(samples []float64, start int) float64 {
+func gearLFramePower(samples []float64, start int) float64 {
 	var p float64
-	for i := 0; i < Samples && start+i < len(samples); i++ {
+	for i := 0; i < GearLSamples && start+i < len(samples); i++ {
 		p += samples[start+i] * samples[start+i]
 	}
-	return p / float64(Samples)
+	return p / float64(GearLSamples)
 }
 
-func receivedSNR(frameP, setSNR float64) float64 {
+func gearLReceivedSNR(frameP, setSNR float64) float64 {
 	if frameP <= 0 {
 		return setSNR
 	}
-	return setSNR + 10*math.Log10(frameP/nominalFramePower)
+	return setSNR + 10*math.Log10(frameP/gearLNominalFramePower)
 }
 
-func impairTrial(chName string, trace fadingTrace, snr float64, trial int) (clip []float64, start int, cfo float64, pay []byte, err error) {
-	rng := rand.New(rand.NewSource(sweepSeed(chName, snr, trial, 0)))
+func gearLImpairTrial(chName string, trace gearLFadingTrace, snr float64, trial int) (clip []float64, start int, cfo float64, pay []byte, err error) {
+	rng := rand.New(rand.NewSource(gearLSweepSeed(chName, snr, trial, 0)))
 	if chName != "awgn" {
 		samples, st, fc, p, h, ok := trace.frame(trial)
 		if !ok {
 			return nil, 0, 0, nil, fmt.Errorf("%s trial %d: missing fading frame", chName, trial)
 		}
-		if len(p) != MaxPayload || h.Length != MaxPayload {
-			return nil, 0, 0, nil, fmt.Errorf("%s trial %d: payload length %d, want %d", chName, trial, len(p), MaxPayload)
+		if len(p) != GearLMaxPayload || h.Length != GearLMaxPayload {
+			return nil, 0, 0, nil, fmt.Errorf("%s trial %d: payload length %d, want %d", chName, trial, len(p), GearLMaxPayload)
 		}
 		lead := 800
 		from := st - lead
 		if from < 0 {
 			return nil, 0, 0, nil, fmt.Errorf("%s trial %d: frame start %d has no %d-sample lead", chName, trial, st, lead)
 		}
-		to := st + Samples + 64
+		to := st + GearLSamples + 64
 		if to > len(samples) {
 			return nil, 0, 0, nil, fmt.Errorf("%s trial %d: frame exceeds trace", chName, trial)
 		}
 		clip = append([]float64(nil), samples[from:to]...)
-		addNoiseFromPower(clip, nominalFramePower, snr, rng)
+		gearLAddNoiseFromPower(clip, gearLNominalFramePower, snr, rng)
 		return clip, lead, fc, p, nil
 	}
-	h, pay := distinctPayload(99, trial)
-	audio, merr := Modulate(h, pay)
+	h, pay := gearLDistinctPayload(99, trial)
+	audio, merr := ModulateGearL(h, pay)
 	if merr != nil {
 		return nil, 0, 0, nil, fmt.Errorf("awgn trial %d: modulate: %w", trial, merr)
 	}
 	lead := 800 + rng.Intn(400)
 	cfo = -50 + rng.Float64()*100
-	clip = concatLead(make([]float64, lead), audio)
+	clip = gearLConcatLead(make([]float64, lead), audio)
 	if cfo != 0 {
-		shifted := shiftClipCFO(audio, cfo)
+		shifted := gearLShiftClipCFO(audio, cfo)
 		copy(clip[lead:], shifted)
 	}
-	addNoiseFromPower(clip, nominalFramePower, snr, rng)
+	gearLAddNoiseFromPower(clip, gearLNominalFramePower, snr, rng)
 	return clip, lead, cfo, pay, nil
 }
 
-func impairTimedTrial(chName string, trace fadingTrace, snr float64, trial int) (clip []float64, start int, cfo float64, pay []byte, expect int, actualSNR float64, err error) {
-	rng := rand.New(rand.NewSource(sweepSeed(chName, snr, trial, 1)))
-	margin := SampleRate
+func gearLImpairTimedTrial(chName string, trace gearLFadingTrace, snr float64, trial int) (clip []float64, start int, cfo float64, pay []byte, expect int, actualSNR float64, err error) {
+	rng := rand.New(rand.NewSource(gearLSweepSeed(chName, snr, trial, 1)))
+	margin := gearLSampleRate
 	idx := trial + 100
 	if chName != "awgn" {
 		samples, st, fc, p, h, ok := trace.frame(idx)
 		if !ok {
 			return nil, 0, 0, nil, 0, 0, fmt.Errorf("%s timed trial %d: missing fading frame", chName, trial)
 		}
-		if len(p) != MaxPayload || h.Length != MaxPayload {
-			return nil, 0, 0, nil, 0, 0, fmt.Errorf("%s timed trial %d: payload length %d, want %d", chName, trial, len(p), MaxPayload)
+		if len(p) != GearLMaxPayload || h.Length != GearLMaxPayload {
+			return nil, 0, 0, nil, 0, 0, fmt.Errorf("%s timed trial %d: payload length %d, want %d", chName, trial, len(p), GearLMaxPayload)
 		}
 		from := st - margin
-		to := st + Samples + margin
+		to := st + GearLSamples + margin
 		if from < 0 || to > len(samples) {
 			return nil, 0, 0, nil, 0, 0, fmt.Errorf("%s timed trial %d: trace lacks 1 s margin around start %d", chName, trial, st)
 		}
@@ -464,29 +455,29 @@ func impairTimedTrial(chName string, trace fadingTrace, snr float64, trial int) 
 		cfo = fc
 		pay = p
 	} else {
-		h, p := distinctPayload(99, idx)
-		audio, merr := Modulate(h, p)
+		h, p := gearLDistinctPayload(99, idx)
+		audio, merr := ModulateGearL(h, p)
 		if merr != nil {
 			return nil, 0, 0, nil, 0, 0, fmt.Errorf("awgn timed trial %d: modulate: %w", trial, merr)
 		}
 		cfo = -50 + rng.Float64()*100
 		if cfo != 0 {
-			audio = shiftClipCFO(audio, cfo)
+			audio = gearLShiftClipCFO(audio, cfo)
 		}
-		clip = make([]float64, margin+Samples+margin)
+		clip = make([]float64, margin+GearLSamples+margin)
 		copy(clip[margin:], audio)
 		start = margin
 		pay = p
 	}
-	pFrame := framePower(clip, start)
-	addNoiseFromPower(clip, nominalFramePower, snr, rng)
-	maxOff := int(0.45 * float64(SampleRate))
+	pFrame := gearLFramePower(clip, start)
+	gearLAddNoiseFromPower(clip, gearLNominalFramePower, snr, rng)
+	maxOff := int(0.45 * float64(gearLSampleRate))
 	off := rng.Intn(2*maxOff+1) - maxOff
 	expect = start + off
-	return clip, start, cfo, pay, expect, receivedSNR(pFrame, snr), nil
+	return clip, start, cfo, pay, expect, gearLReceivedSNR(pFrame, snr), nil
 }
 
-func sweepSeed(chName string, snr float64, trial, kind int) int64 {
+func gearLSweepSeed(chName string, snr float64, trial, kind int) int64 {
 	chID := int64(1)
 	switch chName {
 	case "good":
@@ -499,61 +490,19 @@ func sweepSeed(chName string, snr float64, trial, kind int) int64 {
 	return chID*1_000_000_000 + int64(kind)*100_000_000 + int64(math.Round(snr+40))*10_000 + int64(trial)
 }
 
-func addNoiseFromPower(samples []float64, sigPower, snrDB float64, rng *rand.Rand) {
-	if sigPower < 1e-18 {
-		sigPower = 1e-18
-	}
-	snr := math.Pow(10, snrDB/10)
-	pNoise2500 := sigPower / snr
-	sigma := math.Sqrt(pNoise2500 * 6000.0 / 2500.0)
-	for i := range samples {
-		samples[i] += rng.NormFloat64() * sigma
-	}
+func gearLAddNoiseFromPower(samples []float64, sigPower, snrDB float64, rng *rand.Rand) {
+	mfskAddNoiseFromPower(samples, sigPower, snrDB, rng)
 }
 
-func shiftClipCFO(x []float64, hz float64) []float64 {
-	analytic := dsp.Hilbert(x)
-	out := make([]float64, len(x))
-	w := 2 * math.Pi * hz / float64(SampleRate)
-	phase := 0.0
-	for i, a := range analytic {
-		out[i] = real(a * dsp.Expj(phase))
-		phase += w
-	}
-	return out
-}
+func gearLShiftClipCFO(x []float64, hz float64) []float64 { return mfskShiftClipCFO(x, hz) }
 
-func runParallel(n int, fn func(trial int)) {
-	workers := runtime.GOMAXPROCS(0)
-	if workers < 1 {
-		workers = 1
-	}
-	if workers > n {
-		workers = n
-	}
-	var wg sync.WaitGroup
-	ch := make(chan int, workers)
-	wg.Add(workers)
-	for w := 0; w < workers; w++ {
-		go func() {
-			defer wg.Done()
-			for trial := range ch {
-				fn(trial)
-			}
-		}()
-	}
-	for i := 0; i < n; i++ {
-		ch <- i
-	}
-	close(ch)
-	wg.Wait()
-}
+func gearLRunParallel(n int, fn func(trial int)) { mfskRunParallel(n, fn) }
 
-type sweepRate struct {
+type gearLSweepRate struct {
 	plain, fall float64
 }
 
-func crossing(snrs []float64, rates []sweepRate, plain bool, target float64) (float64, bool) {
+func gearLCrossing(snrs []float64, rates []gearLSweepRate, plain bool, target float64) (float64, bool) {
 	for i := 0; i < len(snrs); i++ {
 		r := rates[i].fall
 		if plain {
@@ -577,15 +526,15 @@ func crossing(snrs []float64, rates []sweepRate, plain bool, target float64) (fl
 	return 0, false
 }
 
-func formatCrossing(snrs []float64, rates []sweepRate, plain bool, target float64) string {
-	v, ok := crossing(snrs, rates, plain, target)
+func gearLFormatCrossing(snrs []float64, rates []gearLSweepRate, plain bool, target float64) string {
+	v, ok := gearLCrossing(snrs, rates, plain, target)
 	if !ok {
 		return "out of range"
 	}
 	return fmt.Sprintf("%.2f", v)
 }
 
-func percentile(v []float64, p float64) float64 {
+func gearLPercentile(v []float64, p float64) float64 {
 	if len(v) == 0 {
 		return 0
 	}
@@ -609,7 +558,7 @@ func percentile(v []float64, p float64) float64 {
 	return cp[idx]
 }
 
-func minFloat(v []float64) float64 {
+func gearLMinFloat(v []float64) float64 {
 	if len(v) == 0 {
 		return 0
 	}
@@ -622,7 +571,7 @@ func minFloat(v []float64) float64 {
 	return m
 }
 
-func maxFloat(v []float64) float64 {
+func gearLMaxFloat(v []float64) float64 {
 	if len(v) == 0 {
 		return 0
 	}
@@ -637,4 +586,4 @@ func maxFloat(v []float64) float64 {
 
 // Sweep command:
 //
-//	IONLINK_FSK_SWEEP=1 go test ./internal/gearl/ -run Sweep -v -timeout 60m
+//	IONLINK_FSK_SWEEP=1 go test ./internal/phy/ -run TestGearLSweep -v -timeout 60m
