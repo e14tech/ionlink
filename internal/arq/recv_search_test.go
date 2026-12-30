@@ -172,7 +172,7 @@ func TestOVERHeardInFading(t *testing.T) {
 // the turn when that OVER arrives in noise.
 func TestOVERHeardInNoise(t *testing.T) {
 	over := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3})
-	noise := levelOf(over) * math.Sqrt(2.4/math.Pow(10, 4.0/10))
+	noise := levelOf(over) * math.Sqrt(2.4/math.Pow(10, -2.0/10))
 	now := time.Unix(1000, 0)
 	rx := searchListener(&now, 3)
 	searchFeed(rx, &now, padBoth(over, 12000), noise, nil)

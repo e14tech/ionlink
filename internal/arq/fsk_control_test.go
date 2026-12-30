@@ -421,12 +421,35 @@ func TestBothCRCValidEarlierIgnoresLaterDuplicate(t *testing.T) {
 	if e.State() != StateConnected {
 		t.Fatal("first valid CONNECT was not accepted")
 	}
+	e.peerSig = false
 	e.handleFSKFrame(phy.FSKCtrlEvent{
 		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Start: 50, Score: 0.90, Duplicate: true,
-		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortACK, Session: 9, NextExp: 1}},
+		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortACK, Session: 9, NextExp: 1, APP: true}},
 	})
+	if e.peerSig {
+		t.Fatal("duplicate ACK after accepted CONNECT changed peer signal")
+	}
 	if e.State() != StateConnected || e.session != 9 {
 		t.Fatal("later duplicate changed the session")
+	}
+
+	s := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
+	s.state, s.session, s.peer = StateConnected, 9, "KE0AAA"
+	s.setTurn(turnListener)
+	s.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Start: 80, Score: 0.15,
+		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortACK, Session: 9, NextExp: 1}},
+	})
+	s.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthLong, Start: 80, Score: 0.90, Duplicate: true,
+		Result: phy.FSKCtrlResult{Long: &phy.FSKCtrlLongFrame{
+			Version: 9, Purpose: phy.FSKCtrlPurposeStationID, Session: 9, From: "KE0AAA",
+			Kind:  phy.FSKCtrlIDKindACKID,
+			Inner: phy.FSKCtrlAckIDInner{Type: phy.FSKCtrlShortDISC, NextExp: 1},
+		}},
+	})
+	if s.State() != StateConnected {
+		t.Fatal("higher-scoring duplicate DISC ended the session")
 	}
 }
 
@@ -456,6 +479,9 @@ func TestSessionEndClearsPeerSigAndFSK(t *testing.T) {
 func TestRepeatReplyKeepsOriginalAPP(t *testing.T) {
 	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Session: 9, StartGear: 3})
 	e.state, e.session = StateConnected, 9
+	e.setTurn(turnListener)
+	e.burstSerial = 1
+	e.dataSinceReply = true
 	e.appSig = true
 	e.queueReply(ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 2, Gear: 3})
 	first, ok := decodeCtrlPCM(e.txPCM)
@@ -464,10 +490,21 @@ func TestRepeatReplyKeepsOriginalAPP(t *testing.T) {
 	}
 	e.txPCM = nil
 	e.appSig = false
-	e.queueReply(ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 2, Gear: 3})
+	e.dataSinceReply = true
+	e.queueReply(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: 2, Gear: 1})
 	again, ok := decodeCtrlPCM(e.txPCM)
 	if !ok || !again.APP {
 		t.Fatalf("repeat reply APP %+v ok=%v, want the original ON", again, ok)
+	}
+
+	e.txPCM = nil
+	e.appSig = false
+	e.dataSinceReply = false
+	e.rxBurstActive = false
+	e.queueReply(ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 2, Gear: 1})
+	idle, ok := decodeCtrlPCM(e.txPCM)
+	if !ok || idle.APP {
+		t.Fatalf("idle poll reply APP %+v ok=%v, want current OFF", idle, ok)
 	}
 }
 
@@ -475,6 +512,94 @@ func TestConnectRejectsCQ(t *testing.T) {
 	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true})
 	if err := e.Connect("KE0AAA", "CQ"); err == nil {
 		t.Fatal("CONNECT to CQ was accepted")
+	}
+}
+
+func TestSecondArrivingNoticeReleasedOnDecode(t *testing.T) {
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, LiveTiming: true, Session: 9})
+	e.state, e.session = StateConnected, 9
+	e.holdFSKLock(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: 1000, ExpectedEnd: 1000 + phy.FSKCtrlShortSamples})
+	e.holdFSKLock(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: 20000, ExpectedEnd: 20000 + phy.FSKCtrlShortSamples})
+	if e.fskLockStart != 20000 {
+		t.Fatalf("second notice did not move lock start to %d", e.fskLockStart)
+	}
+	e.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Start: 1000, Score: 0.2,
+		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortACK, Session: 71, NextExp: 1}},
+	})
+	if e.fskLock {
+		t.Fatal("decode of the real frame left the later arriving lock held")
+	}
+}
+
+func TestDataFoundWhileFalseFSKLockHeld(t *testing.T) {
+	now := time.Unix(1000, 0)
+	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
+	rx.state, rx.session = StateConnected, 9
+	rx.gear, rx.txGear = 3, 3
+	rx.setTurn(turnListener)
+	rx.holdFSKLock(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: 10, ExpectedEnd: 10 + phy.FSKCtrlShortSamples})
+	rx.fskLockUntil = rx.rxSamples + int64(20*proto.SampleRate)
+	p := []byte("lock-held-data-frame")
+	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
+	// The false lock guards one short-frame span. Data after that span must
+	// still be found while the uncancelled lock remains held.
+	audio := append(make([]float64, phy.FSKCtrlShortSamples+1440), frame...)
+	audio = append(audio, make([]float64, proto.SampleRate/2)...)
+	var got []byte
+	for off := 0; off < len(audio); off += 360 {
+		end := off + 360
+		if end > len(audio) {
+			end = len(audio)
+		}
+		rx.PushRX(audio[off:end])
+		now = now.Add(30 * time.Millisecond)
+		if n := rx.RxAvailable(); n > 0 {
+			buf := make([]byte, n)
+			got = append(got, buf[:rx.Read(buf)]...)
+		}
+	}
+	if string(got) != string(p) {
+		t.Fatalf("got %q, want data while a false FSK lock stayed held", got)
+	}
+}
+
+func TestFalseFSKNoticeInsideBurstKeepsSecondFrame(t *testing.T) {
+	now := time.Unix(1000, 0)
+	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
+	rx.state, rx.session = StateConnected, 9
+	rx.gear, rx.txGear = 3, 3
+	rx.setTurn(turnListener)
+	p1 := []byte("burst-frame-one")
+	p2 := []byte("burst-frame-two")
+	f1 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 1}, p1)
+	f2 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 2, FramesLeft: 0}, p2)
+	audio := append(make([]float64, 1440), f1...)
+	audio = append(audio, f2...)
+	audio = append(audio, make([]float64, proto.SampleRate)...)
+	noted := false
+	var got []byte
+	for off := 0; off < len(audio); off += 360 {
+		end := off + 360
+		if end > len(audio) {
+			end = len(audio)
+		}
+		rx.PushRX(audio[off:end])
+		now = now.Add(30 * time.Millisecond)
+		if !noted && rx.rxLockChirp && rx.rxSamples > 4000 {
+			rx.holdFSKLock(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: int(rx.rxToFSK(rx.rxSamples - 1000)), ExpectedEnd: int(rx.rxToFSK(rx.rxSamples-1000)) + phy.FSKCtrlShortSamples})
+			noted = true
+		}
+		if n := rx.RxAvailable(); n > 0 {
+			buf := make([]byte, n)
+			got = append(got, buf[:rx.Read(buf)]...)
+		}
+	}
+	if !noted {
+		t.Fatal("false FSK notice was never raised inside the first frame")
+	}
+	if string(got) != string(p1)+string(p2) {
+		t.Fatalf("got %q, want both burst frames", got)
 	}
 }
 

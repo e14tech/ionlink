@@ -42,6 +42,9 @@ func (e *Engine) samplesNow() int64 {
 }
 
 func (e *Engine) setTurn(t turnState) {
+	if e.turn != t {
+		e.lastReplyOK = false
+	}
 	e.turn = t
 	switch t {
 	case turnHolder:

@@ -168,36 +168,42 @@ type Engine struct {
 	rxTriedGears uint16 // in-band gears already tried once on the current lock
 	rxRedetected bool   // full-frame redetect already used on the current buffer
 
-	role          role
-	busy          *dsp.BusyDetector
-	rxFilt        *dsp.RXFilter
-	lastBusy      bool // last Busy() value announced as BUSY ON/OFF
-	replyTX       bool
-	lastTXOver    bool
-	incomingG     int // last decoded data gear; -1 until known
-	awaitOver     bool
-	overSent      bool
-	overIdle      int
-	lastTXSamples int
-	txDone        bool
-	hostQueued    bool
-	fskRx         *phy.FSKCtrlReceiver
-	fskFed        int64
-	fskOffset     int64
-	fskEvents     []phy.FSKCtrlEvent
-	fskHeard      []fskHeard
-	fskLock       bool
-	fskLockStart  int
-	fskLockLen    phy.FSKCtrlLength
-	fskLockUntil  int64
-	fskFrameEnd   int64
-	fskCandLong   bool
-	lastFSKEnd    int64
-	lastReply     ctrlFrame
-	lastReplyOK   bool
-	timedArmed    bool
-	preBurst      syncx.PreBurstNoise
-	preBurstOK    bool
+	role           role
+	busy           *dsp.BusyDetector
+	rxFilt         *dsp.RXFilter
+	lastBusy       bool // last Busy() value announced as BUSY ON/OFF
+	replyTX        bool
+	lastTXOver     bool
+	incomingG      int // last decoded data gear; -1 until known
+	awaitOver      bool
+	overSent       bool
+	overIdle       int
+	lastTXSamples  int
+	txDone         bool
+	hostQueued     bool
+	fskRx          *phy.FSKCtrlReceiver
+	fskFed         int64
+	fskOffset      int64
+	fskEvents      []phy.FSKCtrlEvent
+	fskHeard       []fskHeard
+	fskLock        bool
+	fskLockStart   int
+	fskLockLen     phy.FSKCtrlLength
+	fskLockUntil   int64
+	fskFrameEnd    int64
+	fskCandLong    bool
+	lastFSKEnd     int64
+	lastReply      ctrlFrame
+	lastReplyOK    bool
+	lastReplyBurst int
+	lastReplyTurn  turnState
+	burstSerial    int
+	burstSeqAt     byte
+	dataSinceReply bool
+	rxLockInside   bool
+	timedArmed     bool
+	preBurst       syncx.PreBurstNoise
+	preBurstOK     bool
 
 	turn            turnState
 	turnN           byte
@@ -552,6 +558,9 @@ func (e *Engine) resetSessionFields() {
 	e.ctrlSNRValid = false
 	e.clearPeerSig()
 	e.lastReplyOK = false
+	e.lastReplyBurst = 0
+	e.burstSerial = 0
+	e.dataSinceReply = false
 	e.connWaitSamp = 0
 	e.callWait = 0
 	e.discSince = time.Time{}
@@ -834,6 +843,7 @@ func (e *Engine) setRXLock(on bool) {
 		e.rxFailNeed = 0
 		e.rxFailGear = -1
 		e.snrEventSent = false
+		e.rxLockInside = false
 		if e.fskLock {
 			// Data lock ended while a control frame is still held.
 			e.rxLock = true
@@ -1117,14 +1127,22 @@ func (e *Engine) queueControl(c ctrlFrame) {
 		c.Session = e.session
 	}
 	if c.Type == proto.FrameACK || c.Type == proto.FrameNAK || c.Type == proto.FrameBREAK {
-		if e.lastReplyOK && sameReply(e.lastReply, c) {
-			// A repeat keeps the APP value of the original reply.
+		answering := 0
+		if e.dataSinceReply || e.rxBurstActive {
+			answering = e.burstSerial
+		}
+		repeat := e.lastReplyOK && answering != 0 && answering == e.lastReplyBurst && e.turn == e.lastReplyTurn
+		if repeat {
+			// A repeat answers the same burst, even if the gear changed.
 			c.APP = e.lastReply.APP
 		} else {
 			c.APP = e.appSig
 		}
 		e.lastReply = c
 		e.lastReplyOK = true
+		e.lastReplyBurst = answering
+		e.lastReplyTurn = e.turn
+		e.dataSinceReply = false
 	}
 	if e.onControl != nil {
 		e.onControl(c)

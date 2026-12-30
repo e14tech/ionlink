@@ -401,6 +401,38 @@ func (e *Engine) holdFSKLock(ev phy.FSKCtrlEvent) {
 	}
 }
 
+// releaseFSKLockInFrame releases a lock whose start lies inside the decoded
+// frame, including a later arriving notice that overwrote fskLockStart.
+func (e *Engine) releaseFSKLockInFrame(start, samples int) {
+	if !e.fskLock {
+		return
+	}
+	lockAt := e.fskLockStart
+	frameEnd := start + samples
+	if lockAt+192 >= start && lockAt-192 <= frameEnd {
+		e.releaseFSKLock(0)
+		return
+	}
+	e.releaseFSKLock(start)
+}
+
+// clearFSKInsideData drops a false control lock or guard that started inside
+// a data frame that has now decoded.
+func (e *Engine) clearFSKInsideData(frameStart, frameEnd int64) {
+	if e.fskLock {
+		lockRX := e.fskToRX(int64(e.fskLockStart))
+		if lockRX+192 >= frameStart && lockRX-192 <= frameEnd {
+			e.releaseFSKLock(0)
+		}
+	}
+	if e.lastFSKEnd > frameStart && e.lastFSKEnd <= frameEnd+192 {
+		e.lastFSKEnd = 0
+	}
+	if e.fskFrameEnd > frameStart && e.fskFrameEnd <= frameEnd+192 {
+		e.fskFrameEnd = 0
+	}
+}
+
 func (e *Engine) releaseFSKLock(start int) {
 	if !e.fskLock {
 		return
@@ -436,14 +468,12 @@ func (e *Engine) handleFSKFrame(ev phy.FSKCtrlEvent) {
 			// An earlier valid frame at this start was already handled.
 			// Ignore the later duplicate whatever its score. An invalid
 			// earlier frame does not suppress a valid later one.
-			e.releaseFSKLock(ev.Start)
+			e.releaseFSKLockInFrame(ev.Start, ev.Length.Samples())
 			return
 		}
 	}
-	valid := ok && e.framePassesEngineChecks(cf)
-	e.noteFSKHeard(ev.Start, ev.Length, ev.Score, valid)
 	endRX := e.fskToRX(int64(ev.Start + ev.Length.Samples()))
-	e.releaseFSKLock(ev.Start)
+	e.releaseFSKLockInFrame(ev.Start, ev.Length.Samples())
 	e.fskFrameEnd = 0
 	if !e.rxLockChirp {
 		if endRX > e.lastFSKEnd {
@@ -452,14 +482,25 @@ func (e *Engine) handleFSKFrame(ev phy.FSKCtrlEvent) {
 		e.dropThroughFSK(endRX)
 	}
 	if !ok {
+		e.noteFSKHeard(ev.Start, ev.Length, ev.Score, false)
 		return
 	}
-	if !valid && cf.Type != proto.FrameCONNECT && cf.Type != ctrlRefuse {
+	passes := e.framePassesEngineChecks(cf)
+	if !passes && cf.Type != proto.FrameCONNECT && cf.Type != ctrlRefuse {
+		e.noteFSKHeard(ev.Start, ev.Length, ev.Score, false)
 		return
 	}
 	// CONNECT and refusal still run the handler so the check order stays,
 	// but an ignored CONNECT or a wrong-session refusal is not accepted.
-	if !e.handleControl(cf) {
+	accepted := e.handleControl(cf)
+	// handleControl may reset the session and wipe FSK history. Record this
+	// frame afterwards so a same-start duplicate cannot get through, and so a
+	// frame the handler rejected cannot suppress a valid later one.
+	e.noteFSKHeard(ev.Start, ev.Length, ev.Score, accepted)
+	if accepted && cf.Type == proto.FrameCONNECT && endRX > e.lastFSKEnd {
+		e.lastFSKEnd = endRX
+	}
+	if !accepted {
 		return
 	}
 	if ev.SNRValid {
@@ -562,10 +603,6 @@ func (e *Engine) dropThroughFSK(endRX int64) {
 	if e.rxLockChirp && e.rxLockAbs+48 < endRX {
 		e.setRXLock(false)
 	}
-}
-
-func sameReply(a, b ctrlFrame) bool {
-	return a.Type == b.Type && a.Session == b.Session && a.Seq == b.Seq && a.SACK == b.SACK && a.Gear == b.Gear
 }
 
 func (e *Engine) clearFSKSession() {

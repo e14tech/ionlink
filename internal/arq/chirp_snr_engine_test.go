@@ -1,6 +1,7 @@
 package arq
 
 import (
+	"math/rand"
 	"testing"
 	"time"
 
@@ -138,14 +139,53 @@ func TestIdleRetentionKeepsPreRoll(t *testing.T) {
 }
 
 func TestLaterBurstFrameWithoutPreBurstRejectsSNR(t *testing.T) {
-	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, StartGear: 3, Session: 9})
-	e.snr, e.snrValid = 9, true
+	now := time.Unix(1000, 0)
+	var lines []string
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, OnEvent: func(ev Event) { lines = append(lines, ev.Line) }})
+	e.state, e.session = StateConnected, 9
+	e.gear, e.txGear = 3, 3
+	e.setTurn(turnListener)
+	f1 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 1}, []byte("one"))
+	f2 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 2, FramesLeft: 0}, []byte("two"))
+	// Tail of the first frame, then the next frame. No saved pre-burst noise.
+	tail := append([]float64(nil), f1[len(f1)/2:]...)
+	audio := append(tail, f2...)
+	audio = append(audio, make([]float64, proto.SampleRate/5)...)
+	e.snr, e.snrValid = 15, true
 	e.rxBurstActive = true
 	e.rxBurstDecoded = true
+	e.rxBurstGear = 3
 	e.preBurstOK = false
-	e.applyChirpSNR(syncx.Result{Found: true, SNRDb: -20, SNRValid: false})
-	if e.snr != 9 || !e.snrValid {
-		t.Fatalf("missing pre-burst noise replaced SNR: %.1f valid=%v", e.snr, e.snrValid)
+	rng := rand.New(rand.NewSource(3))
+	before := 0
+	for _, line := range lines {
+		if len(line) >= 4 && line[:4] == "SNR " {
+			before++
+		}
+	}
+	for off := 0; off < len(audio); off += 360 {
+		end := off + 360
+		if end > len(audio) {
+			end = len(audio)
+		}
+		chunk := append([]float64(nil), audio[off:end]...)
+		for i := range chunk {
+			chunk[i] += rng.NormFloat64() * 0.002
+		}
+		e.PushRX(chunk)
+		now = now.Add(30 * time.Millisecond)
+	}
+	if e.snr != 15 || !e.snrValid {
+		t.Fatalf("stored SNR changed to %.1f valid=%v", e.snr, e.snrValid)
+	}
+	after := 0
+	for _, line := range lines {
+		if len(line) >= 4 && line[:4] == "SNR " {
+			after++
+		}
+	}
+	if after != before {
+		t.Fatalf("SNR events %d, want none", after-before)
 	}
 }
 

@@ -292,7 +292,9 @@ func fillCtrlDefaults(c ctrlFrame) ctrlFrame {
 			c.To = "KE0BBB"
 		}
 		c.Long = true
-		c.Version = proto.ProtoVersion
+		if c.Version == 0 {
+			c.Version = proto.ProtoVersion
+		}
 	case proto.FrameCONACK, ctrlRefuse:
 		if c.From == "" {
 			c.From = "KE0BBB"
@@ -301,7 +303,9 @@ func fillCtrlDefaults(c ctrlFrame) ctrlFrame {
 			c.To = "KE0AAA"
 		}
 		c.Long = true
-		c.Version = proto.ProtoVersion
+		if c.Version == 0 {
+			c.Version = proto.ProtoVersion
+		}
 	case proto.FrameDISC:
 		if c.From == "" {
 			c.From = "KE0AAA"
@@ -323,11 +327,19 @@ func packShortBits(e *Engine, c ctrlFrame) ([]byte, error) {
 }
 
 func packLongBits(e *Engine, c ctrlFrame) ([]byte, error) {
-	lf := phy.FSKCtrlLongFrame{Version: proto.ProtoVersion, Session: int(c.Session), To: c.To, From: c.From}
+	ver := c.Version
+	if ver == 0 {
+		ver = proto.ProtoVersion
+	}
+	lf := phy.FSKCtrlLongFrame{Version: ver, Session: int(c.Session), To: c.To, From: c.From}
 	switch c.Type {
 	case proto.FrameCONNECT:
 		lf.Purpose = phy.FSKCtrlPurposeCall
-		lf.Bandwidth = bandwidthCode(e.cfg.Bandwidth)
+		if c.Bandwidth != 0 {
+			lf.Bandwidth = c.Bandwidth
+		} else {
+			lf.Bandwidth = bandwidthCode(e.cfg.Bandwidth)
+		}
 	case proto.FrameCONACK:
 		lf.Purpose = phy.FSKCtrlPurposeAnswer
 		lf.FirstGear = int(c.Gear & 15)

@@ -149,7 +149,9 @@ func (e *Engine) lookingForData() bool {
 }
 
 func (e *Engine) trimIdleRX() {
-	if e.fskLock {
+	// The FSK receiver keeps its own ring, so a held FSK lock does not need
+	// this buffer. A data chirp lock still keeps its audio.
+	if e.rxLockChirp {
 		return
 	}
 	keep := chirpPreRollSamples + proto.ChirpSamples
@@ -283,8 +285,9 @@ func (e *Engine) consumeRX() {
 				return
 			}
 			if e.chirpInFSKGuard(r.Offset) {
-				// Control-frame tones can look like a chirp. Keep the buffer
-				// so a data chirp that follows the control frame is not lost.
+				// Control-frame tones can look like a chirp. Do not let a
+				// rejected candidate leave the buffer past the 2 s search window.
+				e.trimIdleRX()
 				return
 			}
 			// Decide inside-burst before the pre-roll slice moves rxBufStart.
@@ -344,6 +347,7 @@ func (e *Engine) consumeRX() {
 			e.rxLockDouble = false
 			e.rxLockBW = r.BW
 			e.rxLockEnergy = chirpEnergy(e.rxPCM, peak)
+			e.rxLockInside = inside
 			e.rxWaitLen = 0
 			e.rxTriedLen = 0
 			e.rxScanLen = 0
@@ -386,6 +390,20 @@ func (e *Engine) consumeRX() {
 					e.rxLockPeak = r.Peak
 					e.rxLockBW = r.BW
 					e.rxLockEnergy = chirpEnergy(e.rxPCM, off)
+					// Refresh may update timing and CFO. Apply the same
+					// inside-burst SNR rule decided at the initial lock.
+					if e.rxLockInside {
+						if e.preBurstOK {
+							in := syncx.DetectInsideBurst(e.rxPCM, 0.18, e.preBurst)
+							if in.Found && absInt(in.Offset-off) <= 48 {
+								r.SNRDb, r.SNRValid = in.SNRDb, in.SNRValid
+							} else {
+								r.SNRValid = false
+							}
+						} else {
+							r.SNRValid = false
+						}
+					}
 					// Refresh may replace the stored SNR. Emit only if the first
 					// detection of this frame had no valid value.
 					e.applyChirpSNR(r)
@@ -444,6 +462,7 @@ func (e *Engine) consumeRX() {
 			}
 			e.markFrameEnd(need)
 			e.acceptData(dec)
+			e.clearFSKInsideData(e.rxLockAbs, e.rxLockAbs+int64(need))
 			e.setRXLock(false)
 			e.discardRX(need)
 			continue
@@ -494,6 +513,7 @@ func (e *Engine) consumeRX() {
 			}
 			e.markFrameEnd(need)
 			e.acceptData(dec)
+			e.clearFSKInsideData(e.rxLockAbs, e.rxLockAbs+int64(need))
 			e.setRXLock(false)
 			e.discardRX(need)
 			continue
