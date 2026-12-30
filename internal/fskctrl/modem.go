@@ -1,0 +1,225 @@
+package fskctrl
+
+import "math"
+
+func raisedCosine(u float64) float64 {
+	if u <= 0 {
+		return 0
+	}
+	if u >= 1 {
+		return 1
+	}
+	return 0.5 * (1 - math.Cos(math.Pi*u))
+}
+
+func fadeGain(n, total int) float64 {
+	g := 1.0
+	if n < FadeSamp {
+		u := 0.0
+		if FadeSamp > 1 {
+			u = float64(n) / float64(FadeSamp-1)
+		}
+		g *= raisedCosine(u)
+	}
+	if n >= total-FadeSamp {
+		k := total - 1 - n
+		u := 0.0
+		if FadeSamp > 1 {
+			u = float64(k) / float64(FadeSamp-1)
+		}
+		g *= raisedCosine(u)
+	}
+	return g
+}
+
+func instFreq(tones []int, n int, cfoHz float64) float64 {
+	nsym := len(tones)
+	s := n / SymSamp
+	if s >= nsym {
+		s = nsym - 1
+	}
+	pos := n % SymSamp
+	fCur := ToneHz(tones[s], cfoHz)
+	// Frequency ramp is centred on each symbol boundary: last 24 samples of
+	// the previous symbol and first 24 samples of the new symbol.
+	if pos >= SymSamp-FadeSamp && s+1 < nsym {
+		k := pos - (SymSamp - FadeSamp) // 0..23
+		u := float64(k) / float64(RampSamp-1)
+		fNext := ToneHz(tones[s+1], cfoHz)
+		return fCur + raisedCosine(u)*(fNext-fCur)
+	}
+	if pos < FadeSamp && s > 0 {
+		k := FadeSamp + pos // 24..47
+		u := float64(k) / float64(RampSamp-1)
+		fPrev := ToneHz(tones[s-1], cfoHz)
+		return fPrev + raisedCosine(u)*(fCur-fPrev)
+	}
+	return fCur
+}
+
+// ModulateTones generates CPFSK audio for a tone sequence. cfoHz shifts every tone.
+func ModulateTones(tones []int, cfoHz float64) []float64 {
+	if len(tones) == 0 {
+		return nil
+	}
+	total := len(tones) * SymSamp
+	out := make([]float64, total)
+	phase := 0.0
+	peak := PeakAmp
+	for n := 0; n < total; n++ {
+		f := instFreq(tones, n, cfoHz)
+		out[n] = fadeGain(n, total) * peak * math.Sin(phase)
+		phase += 2 * math.Pi * f / float64(SampleRate)
+	}
+	return out
+}
+
+// Modulate encodes payload bits and returns CPFSK samples.
+func Modulate(length Length, payload []byte) ([]float64, error) {
+	ch, err := EncodeChain(length, payload)
+	if err != nil {
+		return nil, err
+	}
+	return ModulateTones(ch.Tones, 0), nil
+}
+
+type toneTables struct {
+	cos [NTones][SymSamp]float64
+	sin [NTones][SymSamp]float64
+}
+
+func makeTables(cfoHz float64) *toneTables {
+	t := &toneTables{}
+	for k := 0; k < NTones; k++ {
+		w := 2 * math.Pi * ToneHz(k, cfoHz) / float64(SampleRate)
+		for n := 0; n < SymSamp; n++ {
+			ang := w * float64(n)
+			t.cos[k][n] = math.Cos(ang)
+			t.sin[k][n] = math.Sin(ang)
+		}
+	}
+	return t
+}
+
+func toneEnergies(seg []float64, tab *toneTables, out *[NTones]float64) {
+	for k := 0; k < NTones; k++ {
+		var re, im float64
+		c := tab.cos[k][:]
+		s := tab.sin[k][:]
+		for n := 0; n < SymSamp; n++ {
+			x := seg[n]
+			re += x * c[n]
+			im += x * s[n]
+		}
+		out[k] = re*re + im*im
+	}
+}
+
+func normalizeEnergies(e *[NTones]float64) {
+	var sum float64
+	for k := 0; k < NTones; k++ {
+		sum += e[k]
+	}
+	if sum < 1e-30 {
+		for k := 0; k < NTones; k++ {
+			e[k] = 1.0 / float64(NTones)
+		}
+		return
+	}
+	inv := 1.0 / sum
+	for k := 0; k < NTones; k++ {
+		e[k] *= inv
+	}
+}
+
+func symbolSoftBits(norm *[NTones]float64) [4]float64 {
+	// Positive LLR means bit 0, matching fec.ConvDecode.
+	var llr [4]float64
+	for b := 0; b < 4; b++ {
+		max0 := -1.0
+		max1 := -1.0
+		shift := 3 - b
+		for v := 0; v < 16; v++ {
+			m := norm[grayMap(v)]
+			if (v>>shift)&1 == 0 {
+				if m > max0 {
+					max0 = m
+				}
+			} else if m > max1 {
+				max1 = m
+			}
+		}
+		llr[b] = max0 - max1
+	}
+	return llr
+}
+
+func hardTone(norm *[NTones]float64) int {
+	best := 0
+	for k := 1; k < NTones; k++ {
+		if norm[k] > norm[best] {
+			best = k
+		}
+	}
+	return best
+}
+
+// DemodSymbolEnergies returns per-symbol normalized 16-tone energies.
+func DemodSymbolEnergies(samples []float64, start int, nsym int, cfoHz float64) [][NTones]float64 {
+	tab := makeTables(cfoHz)
+	out := make([][NTones]float64, nsym)
+	for s := 0; s < nsym; s++ {
+		off := start + s*SymSamp
+		if off < 0 || off+SymSamp > len(samples) {
+			break
+		}
+		var e [NTones]float64
+		toneEnergies(samples[off:off+SymSamp], tab, &e)
+		normalizeEnergies(&e)
+		out[s] = e
+	}
+	return out
+}
+
+func dataSoftFromEnergies(length Length, energies [][NTones]float64) []float64 {
+	pos := dataPositions(length)
+	soft := make([]float64, length.CodedBits())
+	for i, p := range pos {
+		llr := symbolSoftBits(&energies[p])
+		copy(soft[i*4:], llr[:])
+	}
+	return soft
+}
+
+func estimateSNR(length Length, energies [][NTones]float64) float64 {
+	var acc float64
+	n := 0
+	for _, g := range syncGroups(length) {
+		for i, tone := range g.tones {
+			e := energies[g.pos+i]
+			sig := e[tone]
+			noise := 0.0
+			for k := 0; k < NTones; k++ {
+				if k != tone {
+					noise += e[k]
+				}
+			}
+			noise /= 15
+			if noise < 1e-12 {
+				noise = 1e-12
+			}
+			acc += sig / noise
+			n++
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	toneSNR := acc / float64(n)
+	// Scale tone-bin SNR to a 2500 Hz noise bandwidth.
+	snr2500 := toneSNR * (ToneSpace / 2500.0)
+	if snr2500 < 1e-12 {
+		snr2500 = 1e-12
+	}
+	return 10 * math.Log10(snr2500)
+}
