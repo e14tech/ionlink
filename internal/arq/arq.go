@@ -222,6 +222,10 @@ type Engine struct {
 	rxGuessGear     int
 	rxWholeList     bool
 	rxRecovering    bool
+	rxFailDec       phy.DecodeResult
+	rxFailNeed      int
+	rxFailGear      int
+	rxFailHave      bool
 	statusHost      bool
 	discQuietSamp   int64
 	discJitter      int64
@@ -765,6 +769,10 @@ func (e *Engine) setRXLock(on bool) {
 		e.rxCtrlRetry = false
 		e.rxCtrlTried = false
 		e.rxTriedGears = 0
+		e.rxFailHave = false
+		e.rxFailDec = phy.DecodeResult{}
+		e.rxFailNeed = 0
+		e.rxFailGear = -1
 	}
 	e.rxLock = on
 }
@@ -1867,7 +1875,9 @@ func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult
 		return phy.DecodeResult{}, 0, false
 	}
 	waitGear := e.gear
-	if e.rxExpectGear >= 0 && e.gearInBand(e.rxExpectGear) {
+	if e.rxBurstGear >= 0 && e.gearInBand(e.rxBurstGear) {
+		waitGear = e.rxBurstGear
+	} else if e.rxExpectGear >= 0 && e.gearInBand(e.rxExpectGear) {
 		waitGear = e.rxExpectGear
 	} else if !e.gearInBand(waitGear) {
 		waitGear = e.firstInBandGear()
@@ -1876,6 +1886,7 @@ func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult
 	var failed phy.DecodeResult
 	failNeed := 0
 	tried := false
+	keepGear := waitGear
 	for _, g := range e.rxCandidateGears() {
 		n := phy.FrameSamples(g)
 		if peak+n > len(aligned) {
@@ -1890,8 +1901,11 @@ func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult
 				continue
 			}
 			got := phy.DecodeDataFrame(aligned[off:off+n], g, nil)
-			if d == 0 && (!tried || g == waitGear) {
+			if d == 0 && (!tried || g == keepGear) {
 				failed, failNeed, tried = got, off+n, true
+			}
+			if d == 0 && g == keepGear && len(got.LLR) > 0 {
+				e.rxFailDec, e.rxFailNeed, e.rxFailGear, e.rxFailHave = got, off+n, g, true
 			}
 			if got.OK {
 				e.incomingG = g
@@ -1903,14 +1917,37 @@ func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult
 			e.rxTriedGears |= 1 << uint(g)
 		}
 	}
+	if e.rxFailHave && e.rxFailGear == keepGear && len(e.rxFailDec.LLR) > 0 {
+		failed, failNeed, tried = e.rxFailDec, e.rxFailNeed, true
+	}
 	if !tried && !e.rxBulk && peak+waitNeed <= len(aligned) {
-		return failed, peak + waitNeed, true
+		off := peak
+		if off >= 0 && off+waitNeed <= len(aligned) {
+			got := phy.DecodeDataFrame(aligned[off:off+waitNeed], waitGear, nil)
+			if got.OK {
+				e.incomingG = waitGear
+				e.rxExpectGear = -1
+				return got, off + waitNeed, true
+			}
+			if len(got.LLR) > 0 {
+				e.rxFailDec, e.rxFailNeed, e.rxFailGear, e.rxFailHave = got, off+waitNeed, waitGear, true
+				return got, off + waitNeed, true
+			}
+		}
+		return phy.DecodeResult{}, 0, false
 	}
 	if peak+waitNeed > len(aligned) {
 		return failed, failNeed, false
 	}
 	if !tried {
-		return e.decodeAnyGear(aligned, peak)
+		dec, need, ready := e.decodeAnyGear(aligned, peak)
+		if ready && !dec.OK && len(dec.LLR) == 0 {
+			return phy.DecodeResult{}, 0, false
+		}
+		return dec, need, ready
+	}
+	if !failed.OK && len(failed.LLR) == 0 {
+		return phy.DecodeResult{}, 0, false
 	}
 	return failed, failNeed, true
 }
@@ -1991,6 +2028,9 @@ func (e *Engine) rxCandidateGears() []int {
 			}
 		}
 		order = append(order, g)
+	}
+	if e.rxBurstGear >= 0 {
+		add(e.rxBurstGear)
 	}
 	if e.rxExpectGear >= 0 {
 		add(e.rxExpectGear)

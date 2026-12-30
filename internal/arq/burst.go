@@ -345,6 +345,7 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 		at = e.lockChirpAbs()
 	}
 	e.maybeStartNewBurst(at, g, true)
+	e.rxDecodeAbs = at
 	e.startBurstRX()
 	e.rxOpen = true
 	e.gotData = true
@@ -1039,6 +1040,9 @@ func (e *Engine) maybeStartNewBurst(at int64, gear int, decoded bool) {
 }
 
 func (e *Engine) startsNewBurst(at int64, gear int, decoded bool) bool {
+	if decoded && e.decodedInsideBurst(at) {
+		return false
+	}
 	if e.cfg.Bandwidth == 500 {
 		if e.rxBurstEarliest != 0 && e.framesOverlap(at, e.rxBurstEarliest, gear) {
 			return false
@@ -1060,18 +1064,35 @@ func (e *Engine) startsNewBurst(at int64, gear int, decoded bool) bool {
 	if end > 0 && at > end+slotTolSamples {
 		return true
 	}
-	_ = decoded
 	return false
 }
 
-func (e *Engine) closeBurstBeforeNew() {
-	if !e.rxBurstDecoded && len(e.rxPendSoft) > 0 {
-		e.finishSilentBurst()
-		return
+func (e *Engine) decodedInsideBurst(at int64) bool {
+	if !e.rxBurstActive {
+		return false
 	}
-	if e.rxBurstDecoded && e.rxBurstKnown {
-		e.closeRXBurst()
-		return
+	var end int64
+	if e.rxBurstDecoded && e.rxBurstGear >= 0 {
+		end = e.rxLastDecodeAbs + int64((1+e.rxLastLeft)*phy.FrameSamples(e.rxBurstGear))
+	} else {
+		end = e.burstPossibleEnd()
+	}
+	start := e.rxBurstEarliest
+	if e.rxFirstLock != 0 && (start == 0 || e.rxFirstLock < start) {
+		start = e.rxFirstLock
+	}
+	if end <= 0 {
+		return false
+	}
+	return at+slotTolSamples >= start && at <= end+slotTolSamples
+}
+
+func (e *Engine) closeBurstBeforeNew() {
+	// A new burst closes the old one without a reply. The next reply covers
+	// any bytes kept from the old burst.
+	if len(e.rxPendSoft) > 0 {
+		recs := e.placePendingSoft()
+		e.deliverRecovered(recs)
 	}
 	e.clearBurstRX()
 }
