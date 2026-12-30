@@ -36,9 +36,7 @@ func TestHARQSeqIgnoresOutOfWindowHeader(t *testing.T) {
 	e.startBurstRX()
 	e.rxOpen = true
 	llr := make([]float64, 64)
-	e.rxPendSoft = []softPend{{at: 2000, gear: 3, llr: llr, peak: 80}}
-	e.rxGuessGear = 3
-	e.rxBurstEarliest = 2000
+	e.noteRXBurst(phy.DecodeResult{Gear: 3, LLR: llr, Header: phy.DataHeader{Seq: 40}})
 	e.finishSilentBurst()
 	if _, ok := e.rxHARQ[5]; !ok {
 		t.Fatal("out-of-window failed copy was not filed under expected 5")

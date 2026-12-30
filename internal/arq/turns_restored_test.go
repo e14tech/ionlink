@@ -49,6 +49,17 @@ func TestPrevBurstNDoesNotCauseEarlyReply(t *testing.T) {
 	rx.state, rx.session = StateConnected, 7
 	rx.setTurn(turnListener)
 	rx.rxBurstKnown = false
+	// A previous burst is received first so a leftover burst length cannot
+	// make the next reply early.
+	prev := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	prev.state, prev.session = StateConnected, 7
+	prev.setTurn(turnHolder)
+	prev.Write(payloadN(proto.MaxPayload(5), 1))
+	if b0 := prev.PullTX(); len(b0) > 0 {
+		rx.PushRX(b0)
+		rx.PushRX(make([]float64, proto.SampleRate))
+		_ = rx.PullTX()
+	}
 	tx := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 	tx.state, tx.session = StateConnected, 7
 	tx.setTurn(turnHolder)

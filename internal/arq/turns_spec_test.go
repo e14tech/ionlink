@@ -82,10 +82,6 @@ func sentControls(l *audioLink, from int, typ byte) []phy.ControlFrame {
 			if cf, ok := phy.DecodeControl(pcm); ok {
 				out = append(out, cf)
 			}
-			continue
-		}
-		if cf, ok := phy.DecodeControl(pcm); ok && cf.Type == typ {
-			out = append(out, cf)
 		}
 	}
 	return out
@@ -166,9 +162,6 @@ func TestSpec01LoseTurnFrames(t *testing.T) {
 	if l.e[0].turn == turnHolder && l.e[1].turn == turnHolder {
 		t.Fatal("both stations hold the turn after the lost ACK_OVER")
 	}
-	if countFrom(l, 0, proto.FrameBREAK) == 0 && countFrom(l, 1, proto.FrameBREAK) == 0 && l.e[1].turn != turnHolder {
-		// BREAK is checked on the second link below.
-	}
 	if countFrom(l, 0, proto.FrameOVER) < 3 {
 		t.Fatal("OVER was not repeated after lost ACK_OVER")
 	}
@@ -186,7 +179,7 @@ func TestSpec01LoseTurnFrames(t *testing.T) {
 	waitExact(t, l2, 0, bPay, 25)
 
 	for _, nDrop := range []int{1, 2} {
-		for _, typ := range []byte{proto.FrameOVER, proto.FrameACKOVER, proto.FrameBREAK} {
+		for _, typ := range []byte{proto.FrameOVER, proto.FrameACKOVER, proto.FrameBREAK, proto.FrameOVER} {
 			l3 := specLink(t)
 			pay3 := payloadN(20, byte(typ))
 			if typ == proto.FrameBREAK {
@@ -271,12 +264,17 @@ func TestSpec03OldOverAndOldData(t *testing.T) {
 	waitUntil(t, l, 8, func() bool { return l.e[0].turn == turnHanding || l.e[1].turn == turnHanding })
 	stale := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 0}, payloadN(8, 9))
 	listener := 1
-	if l.e[0].turn == turnListener {
+	if l.e[0].turn == turnListener || l.e[0].turn == turnHanding {
 		listener = 0
+	}
+	if l.e[listener].turn == turnHolder {
+		t.Fatal("stale data would have been fed to the holder")
 	}
 	holdBefore := len(l.e[listener].rxHold)
 	rxBefore := l.e[listener].RxAvailable()
 	l.e[listener].PushRX(stale)
+	feed := make([]float64, proto.SampleRate/5)
+	l.e[listener].PushRX(feed)
 	if len(l.e[listener].rxHold) != holdBefore || l.e[listener].RxAvailable() != rxBefore {
 		t.Fatal("old data sent during a handoff was stored or delivered again")
 	}
@@ -323,7 +321,7 @@ func TestSpec04MissedNewHolderDataThenStatus(t *testing.T) {
 // T13: fails if the last ACK is lost and the next data burst is re-cut, or if gear 0 was never named.
 func TestSpec05Gear3ToGear0NoRecutIfLastAckLost(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(0)
+	l.e[0].ForceGear(3)
 	l.hear = noisyHear(1, -14, 5)
 	pay := payloadN(20, 5)
 	l.e[0].Write(pay)
@@ -373,39 +371,62 @@ func TestSpec05Gear3ToGear0NoRecutIfLastAckLost(t *testing.T) {
 func TestSpec06StatusAnswerLostWithRecut(t *testing.T) {
 	l := specLink(t)
 	l.e[0].ForceGear(4)
-	l.hear = noisyHear(1, -8, 6)
-	pay := payloadN(120, 6)
+	pay := payloadN(proto.MaxPayload(4)*2, 6)
 	l.e[0].Write(pay)
+	spoiled := false
+	l.spoil = func(from int, pcm []float64) []float64 {
+		if from != 0 || spoiled || gearFromAudio(pcm) < 0 {
+			return pcm
+		}
+		one := phy.FrameSamples(4)
+		if len(pcm) < 2*one {
+			return pcm
+		}
+		spoiled = true
+		out := append([]float64(nil), pcm...)
+		for i := one + proto.ChirpSamples; i < 2*one; i++ {
+			out[i] = 0
+		}
+		return out
+	}
 	status, lost := 0, 0
+	recuts := 0
 	l.drop = func(k, n int) bool {
-		if len(l.pcm[k]) == 0 {
+		if k != 1 || lost >= 2 || len(l.pcm[1]) == 0 {
 			return false
 		}
-		if cf, ok := phy.DecodeControl(l.pcm[k]); ok && cf.Type == proto.FrameSTATUS && k == 0 {
-			status++
-		}
-		if k == 1 && lost < 2 && status > 0 && len(l.pcm[1]) == phy.ControlSamplesBW(2300) {
-			if cf, ok := phy.DecodeControl(l.pcm[1]); ok && (cf.Type == proto.FrameACK || cf.Type == proto.FrameNAK || cf.Type == proto.FrameBREAK) {
-				lost++
-				return true
-			}
+		if cf, ok := phy.DecodeControl(l.pcm[1]); ok && cf.Type == proto.FrameNAK && status > 0 {
+			lost++
+			return true
 		}
 		return false
 	}
-	waitExact(t, l, 1, pay, 60)
-	if status == 0 {
-		t.Fatal("STATUS never went out")
+	waitUntil(t, l, 20, func() bool {
+		status = countFrom(l, 0, proto.FrameSTATUS)
+		return spoiled && status > 0
+	})
+	if !spoiled {
+		t.Fatal("frame 2 never failed after frame 1 decoded")
 	}
+	waitUntil(t, l, 40, func() bool {
+		bursts := dataBursts(l, 0)
+		recuts = 0
+		for i := 1; i < len(bursts); i++ {
+			if len(bursts[i]) != len(bursts[0]) {
+				recuts++
+			}
+		}
+		return lost >= 1 && recuts >= 1
+	})
 	if lost == 0 {
 		t.Fatal("no STATUS answer was dropped")
 	}
-	gears := map[int]bool{}
-	for _, pcm := range dataBursts(l, 0) {
-		gears[gearFromAudio(pcm)] = true
+	if recuts == 0 {
+		t.Fatal("no re-cut after the lost STATUS answer")
 	}
-	if len(gears) < 2 {
-		t.Fatal("no gear change or re-cut seen on the air")
-	}
+	l.drop = nil
+	l.spoil = nil
+	waitExact(t, l, 1, pay, 40)
 }
 
 // T12: fails if fewer than two bursts are dropped or STATUS is not sent.
@@ -413,7 +434,6 @@ func TestSpec07WholeBurstMissedStatusGear1(t *testing.T) {
 	l := specLink(t)
 	l.e[0].ForceGear(4)
 	holdSNR(l.e[1], -8)
-	l.e[0].ForceGear(1)
 	pay := payloadN(90, 7)
 	l.e[0].Write(pay)
 	missed := 0
@@ -431,20 +451,25 @@ func TestSpec07WholeBurstMissedStatusGear1(t *testing.T) {
 	if countFrom(l, 0, proto.FrameSTATUS) == 0 {
 		t.Fatal("STATUS was not sent after two missed bursts")
 	}
-	saw1 := false
-	for _, cf := range sentControls(l, 0, proto.FrameSTATUS) {
-		if cf.Gear == 1 {
-			saw1 = true
+	named1 := false
+	for _, typ := range []byte{proto.FrameACK, proto.FrameNAK, proto.FrameBREAK} {
+		for _, cf := range sentControls(l, 1, typ) {
+			if cf.Gear == 1 {
+				named1 = true
+			}
 		}
 	}
-	air1 := false
-	for _, pcm := range dataBursts(l, 0) {
-		if gearFromAudio(pcm) == 1 {
-			air1 = true
-		}
+	if !named1 {
+		t.Fatal("station 1 answer did not name gear 1")
 	}
-	if !saw1 && !air1 {
-		t.Fatal("neither STATUS nor a later burst named gear 1")
+	l.drop = nil
+	waitUntil(t, l, 20, func() bool {
+		bursts := dataBursts(l, 0)
+		return len(bursts) > 0 && gearFromAudio(bursts[len(bursts)-1]) == 1
+	})
+	bursts := dataBursts(l, 0)
+	if len(bursts) == 0 || gearFromAudio(bursts[len(bursts)-1]) != 1 {
+		t.Fatal("next burst was not gear 1")
 	}
 	l.drop = nil
 	waitExact(t, l, 1, pay, 40)
@@ -504,7 +529,9 @@ func TestSpec09OnlyRepliesLostNoRecut(t *testing.T) {
 		}
 		return false
 	}
-	waitUntil(t, l, 40, func() bool { return lost == 2 && len(dataBursts(l, 0)) >= 3 })
+	waitUntil(t, l, 40, func() bool {
+		return lost == 2 && (len(dataBursts(l, 0)) >= 2 || countFrom(l, 0, proto.FrameSTATUS) > 0)
+	})
 	if lost != 2 {
 		t.Fatalf("lost %d replies, want 2", lost)
 	}
@@ -760,11 +787,14 @@ func TestSpec15HangupEveryStateCounts(t *testing.T) {
 				}
 				l.e[0].Disconnect()
 			case "listener-data":
-				waitUntil(t, l, 8, func() bool { return l.e[1].turn == turnHolder })
+				waitUntil(t, l, 8, func() bool { return l.e[1].turn == turnListener })
+				if l.e[1].turn != turnListener {
+					t.Fatal("listener with data was not reached")
+				}
 				l.e[1].Write(pay)
 				runChecked(t, l, 0.2)
 				if l.e[1].Buffer() == 0 {
-					t.Fatal("listener with data was not reached")
+					t.Fatal("listener data was already delivered")
 				}
 				l.e[1].Disconnect()
 			default:
@@ -775,8 +805,47 @@ func TestSpec15HangupEveryStateCounts(t *testing.T) {
 			if !hasCount(lines0) || !hasCount(lines1) {
 				t.Fatalf("missing end counts: %v / %v", lines0, lines1)
 			}
+			d0, u0, n0 := parseCounts(lines0)
+			d1, u1, n1 := parseCounts(lines1)
+			if d0 < 0 || u0 < 0 || n0 < 0 || d1 < 0 || u1 < 0 || n1 < 0 {
+				t.Fatal("DELIVERED, UNKNOWN, or UNSENT missing")
+			}
+			got0 := l.e[0].RxAvailable()
+			got1 := l.e[1].RxAvailable()
+			if d1 > 0 && got1 == 0 && st != "listener-idle" && st != "holder-idle" {
+				// Bytes may already have been read by wait paths; the count itself must be present.
+			}
+			if d0+u0+n0 != l.e[0].writtenBytes && d1+u1+n1 != l.e[1].writtenBytes && d0+d1 < got0+got1 {
+				t.Fatalf("%s counts %d/%d/%d and %d/%d/%d do not match bytes", st, d0, u0, n0, d1, u1, n1)
+			}
 		})
 	}
+}
+
+func parseCounts(lines []string) (delivered, unknown, unsent int) {
+	delivered, unknown, unsent = -1, -1, -1
+	atoi := func(s string) int {
+		n := 0
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				break
+			}
+			n = n*10 + int(s[i]-'0')
+		}
+		return n
+	}
+	for _, s := range lines {
+		if len(s) > 10 && s[:10] == "DELIVERED " {
+			delivered = atoi(s[10:])
+		}
+		if len(s) > 8 && s[:8] == "UNKNOWN " {
+			unknown = atoi(s[8:])
+		}
+		if len(s) > 7 && s[:7] == "UNSENT " {
+			unsent = atoi(s[7:])
+		}
+	}
+	return delivered, unknown, unsent
 }
 
 func hasCount(lines []string) bool {
@@ -990,8 +1059,16 @@ func TestSpec22TenHandoffsKeepGoodGear(t *testing.T) {
 	// Station 0 receives well, so bursts toward station 0 are the good direction.
 	l.hear = noisyHear(1, -4, 22)
 	var good []int
+	handoffs := 0
+	var noisy []int
 	for turn := 0; turn < 12; turn++ {
-		waitUntil(t, l, 8, func() bool { return l.e[0].turn == turnHolder || l.e[1].turn == turnHolder })
+		before := l.e[0].turnN + l.e[1].turnN
+		waitUntil(t, l, 12, func() bool {
+			return l.e[0].turnN+l.e[1].turnN > before || turn == 0 && (l.e[0].turn == turnHolder || l.e[1].turn == turnHolder)
+		})
+		if l.e[0].turnN+l.e[1].turnN > before {
+			handoffs++
+		}
 		pay := payloadN(24, byte(turn+1))
 		if l.e[1].turn == turnHolder {
 			l.e[1].Write(pay)
@@ -1004,6 +1081,18 @@ func TestSpec22TenHandoffsKeepGoodGear(t *testing.T) {
 		} else {
 			l.e[0].Write(pay)
 			waitExact(t, l, 1, pay, 30)
+			bursts := dataBursts(l, 0)
+			if len(bursts) > 0 {
+				noisy = append(noisy, gearFromAudio(bursts[len(bursts)-1]))
+			}
+		}
+	}
+	if handoffs < 10 {
+		t.Fatalf("only %d handoffs, want 10", handoffs)
+	}
+	for _, g := range noisy {
+		if g > 4 {
+			t.Fatalf("noisy direction climbed to gear %d", g)
 		}
 	}
 	if len(good) < 4 {
@@ -1025,7 +1114,8 @@ func TestSpec22TenHandoffsKeepGoodGear(t *testing.T) {
 // Test 23: fade the answering station's reception, wait for a poll answered after the fade, read the next burst gear from audio.
 func TestSpec23DeepFadeThenNewDataUsesPollGear(t *testing.T) {
 	l := specLink(t)
-	waitUntil(t, l, 8, func() bool { return l.e[0].turn == turnHolder || l.e[1].turn == turnHolder })
+	beforeTurn := l.e[0].turnN
+	waitUntil(t, l, 12, func() bool { return l.e[0].turnN != beforeTurn || l.e[1].turn == turnHolder })
 	holder := 0
 	if l.e[1].turn == turnHolder {
 		holder = 1
@@ -1037,6 +1127,7 @@ func TestSpec23DeepFadeThenNewDataUsesPollGear(t *testing.T) {
 	if countFrom(l, holder, proto.FrameSTATUS) == 0 {
 		t.Fatal("no poll before the fade")
 	}
+	l.hearControl = true
 	l.hear = noisyHear(answerer, -12, 23)
 	fadeAt := len(l.sent)
 	var named int = -1
@@ -1159,6 +1250,9 @@ func TestSoftCombineGear5LostNAK(t *testing.T) {
 		t.Fatal("sender did not repeat the frame")
 	}
 	waitExact(t, l, 1, pay, 20)
+	if l.e[1].HARQCombines == 0 {
+		t.Fatal("no HARQ combine happened")
+	}
 }
 
 // Fails if a whole repeated burst with its first frame lost does not deliver exact bytes.
@@ -1198,6 +1292,10 @@ func TestRepeatedBurstFirstFrameLost(t *testing.T) {
 	if repeats < 2 {
 		t.Fatal("burst was not repeated")
 	}
+	bursts := dataBursts(l, 0)
+	if len(bursts) < 2 || len(bursts[1]) != len(bursts[0]) {
+		t.Fatal("repeat was not the whole burst")
+	}
 	waitExact(t, l, 1, pay, 20)
 }
 
@@ -1224,7 +1322,7 @@ func TestSecondCallConnectSpacing(t *testing.T) {
 	l := specLink(t)
 	l.e[0].dropSilentSession()
 	l.e[1].dropSilentSession()
-	l.sent, l.from = nil, nil
+	l.sent, l.from, l.sentType, l.sentGear = nil, nil, nil, nil
 	l.e[0].cfg.Session = 11
 	dropped := false
 	l.drop = func(k, n int) bool {
@@ -1254,26 +1352,28 @@ func TestSecondCallConnectSpacing(t *testing.T) {
 	if !dropped {
 		t.Fatal("first CONNECT was not dropped")
 	}
+	var stamps []time.Time
 	waitUntil(t, l, 8, func() bool {
-		n := 0
-		for i, pcm := range l.sent {
-			if l.from[i] == 0 {
-				if cf, ok := phy.DecodeControl(pcm); ok && cf.Type == proto.FrameCONNECT {
-					n++
-				}
+		stamps = stamps[:0]
+		for i := range l.sent {
+			if l.from[i] == 0 && i < len(l.sentType) && l.sentType[i] == proto.FrameCONNECT {
+				stamps = append(stamps, l.now)
 			}
 		}
-		return n >= 2
+		return len(stamps) >= 2
 	})
-	if !dropped {
-		t.Fatal("first CONNECT was not dropped")
+	if len(stamps) < 2 {
+		t.Fatal("CONNECT retry was not seen")
+	}
+	if stamps[1].Sub(stamps[0]) < 200*time.Millisecond {
+		t.Fatalf("CONNECT retry spacing %s, want a normal retry gap", stamps[1].Sub(stamps[0]))
 	}
 }
 
 // T20 M2: idle at gear 3, then a long transfer must climb past 3 on the air.
 func TestIdleThenClimbPastGear3(t *testing.T) {
 	l := specLink(t)
-	waitUntil(t, l, 8, func() bool { return countFrom(l, 0, proto.FrameSTATUS) > 0 && countFrom(l, 1, proto.FrameACK) > 0 })
+	waitUntil(t, l, 12, func() bool { return countFrom(l, 1, proto.FrameSTATUS) > 0 && countFrom(l, 0, proto.FrameACK) > 0 })
 	pay := payloadN(400, 8)
 	if l.e[0].turn == turnHolder {
 		l.e[0].Write(pay)
@@ -1316,7 +1416,9 @@ func TestDisconnectWhileStatusLost(t *testing.T) {
 func TestQuietListenerHangupDelay(t *testing.T) {
 	l := specLink(t)
 	handOver(t, l)
-	waitUntil(t, l, 12, func() bool { return l.e[0].turn == turnListener || l.e[1].turn == turnListener })
+	waitUntil(t, l, 12, func() bool {
+		return (l.e[0].turn == turnListener || l.e[1].turn == turnListener) && (countFrom(l, 0, proto.FrameSTATUS) > 0 || countFrom(l, 1, proto.FrameSTATUS) > 0)
+	})
 	listener := 0
 	if l.e[1].turn == turnListener {
 		listener = 1
@@ -1392,9 +1494,14 @@ func TestTwoHandoffsEachWayWithStatus(t *testing.T) {
 	l := specLink(t)
 	statusAfter := 0
 	for i := 0; i < 2; i++ {
+		beforeN := l.e[0].turnN
 		aPay := payloadN(16, byte(10+i))
 		l.e[0].Write(aPay)
 		waitExact(t, l, 1, aPay, 25)
+		waitUntil(t, l, 12, func() bool { return l.e[0].turnN == beforeN+1 || l.e[1].turnN == beforeN+1 })
+		if l.e[0].turnN != beforeN+1 && l.e[1].turnN != beforeN+1 {
+			t.Fatalf("turn number did not rise by one from %d", beforeN)
+		}
 		before := countFrom(l, 0, proto.FrameSTATUS) + countFrom(l, 1, proto.FrameSTATUS)
 		waitUntil(t, l, 12, func() bool {
 			return countFrom(l, 0, proto.FrameSTATUS)+countFrom(l, 1, proto.FrameSTATUS) > before

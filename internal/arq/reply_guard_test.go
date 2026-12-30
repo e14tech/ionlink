@@ -43,9 +43,8 @@ func TestResendDropsOldAudio(t *testing.T) {
 	a.rxPCM = append([]float64(nil), nak...)
 	a.rxScanLen = len(a.rxPCM)
 	a.rxSamples += 12 * proto.SampleRate
-	_ = a.PullTX()
+	n := len(a.PullTX())
 	a.rxSamples += proto.SampleRate
-	n := 0
 	for i := 0; i < 200 && n == 0; i++ {
 		n = len(a.PullTX())
 		now = now.Add(30 * time.Millisecond)

@@ -37,11 +37,12 @@ type audioLink struct {
 	// hear, when set, impairs audio arriving at station to.
 	hear func(to int, pcm []float64) []float64
 	// sent records each transmission so tests can decode what went on the air.
-	sent     [][]float64
-	from     []int
-	sentType []byte
-	sentGear []int
-	dataTX   [2]bool
+	sent        [][]float64
+	from        []int
+	sentType    []byte
+	sentGear    []int
+	dataTX      [2]bool
+	hearControl bool
 }
 
 func newAudioLink() *audioLink {
@@ -60,6 +61,13 @@ func (l *audioLink) run(sec float64) {
 		for k := range l.e {
 			if l.pcm[k] == nil {
 				if tx := l.e[k].PullTX(); len(tx) > 0 {
+					// Classify before spoiling so a spoiled first frame still counts as data.
+					typ, gear := byte(0), -1
+					if cf, ok := phy.DecodeControl(tx); ok {
+						typ = cf.Type
+					} else {
+						gear = gearFromAudio(tx)
+					}
 					if l.spoil != nil {
 						tx = l.spoil(k, tx)
 					}
@@ -69,12 +77,6 @@ func (l *audioLink) run(sec float64) {
 					cp := append([]float64(nil), tx...)
 					l.sent = append(l.sent, cp)
 					l.from = append(l.from, k)
-					typ, gear := byte(0), -1
-					if cf, ok := phy.DecodeControl(cp); ok {
-						typ = cf.Type
-					} else {
-						gear = gearFromAudio(cp)
-					}
 					l.sentType = append(l.sentType, typ)
 					l.sentGear = append(l.sentGear, gear)
 					l.dataTX[k] = gear >= 0
@@ -98,7 +100,7 @@ func (l *audioLink) run(sec float64) {
 		for k := range l.e {
 			if !on[k] {
 				in := c[1-k]
-				if l.hear != nil && l.dataTX[1-k] {
+				if l.hear != nil && (l.dataTX[1-k] || l.hearControl) {
 					in = l.hear(k, in)
 				}
 				l.e[k].PushRX(in)
