@@ -23,6 +23,10 @@ type mfskParams struct {
 	toneSpace  float64
 	cztDFHz    float64
 	hann       []float64
+	// silentZero makes coarse spectrogram silent symbols score 0.
+	// Gear L uses this so silent sync symbols match gearLExpectedToneShare.
+	// The control receiver keeps the 1/nTones fill from mfskNormalizeEnergies.
+	silentZero bool
 }
 
 var (
@@ -38,7 +42,8 @@ var (
 		nTones:     32,
 		bitsPerSym: 5,
 		toneSpace:  15.625,
-		cztDFHz:    0.125,
+		cztDFHz:    0.625,
+		silentZero: true,
 	}
 )
 

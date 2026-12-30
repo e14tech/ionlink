@@ -390,15 +390,21 @@ func TestFSKCtrlSNRValidNearZero(t *testing.T) {
 	if !res.SNRValid {
 		t.Fatal("SNRValid should be true even near 0 dB")
 	}
+	if math.Abs(res.SNRDB) > 3 {
+		t.Fatalf("near-zero SNR estimate %.2f", res.SNRDB)
+	}
+	_, valid := fskCtrlEstimateSNR(FSKCtrlLengthShort, nil, nil)
+	if valid {
+		t.Fatal("SNRValid should be false when the estimate was not computed")
+	}
+	zero := FSKCtrlDetection{}
+	if zero.SNRValid {
+		t.Fatal("zero detection must report SNRValid false")
+	}
 }
 
 func TestFSKCtrlLLRWeightingsRoundTrip(t *testing.T) {
-	defer func() { fskCtrlDecodeWeighting = fskCtrlLlrOld }()
-	if fskCtrlDecodeWeighting != fskCtrlLlrOld {
-		t.Fatal("default weighting is not the original normalized energies")
-	}
 	for _, w := range []fskCtrlLlrWeighting{fskCtrlLlrOld, fskCtrlLlrRaw, fskCtrlLlrHybrid} {
-		fskCtrlDecodeWeighting = w
 		for _, length := range []FSKCtrlLength{FSKCtrlLengthShort, FSKCtrlLengthLong} {
 			pay := fskCtrlGoldenShortPayload()
 			if length == FSKCtrlLengthLong {
@@ -408,18 +414,28 @@ func TestFSKCtrlLLRWeightingsRoundTrip(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			res, err := DecodeAtFSKCtrl(audio, FSKCtrlDetection{Length: length, Start: 0})
+			res, err := fskCtrlDecodeAtWeighting(audio, FSKCtrlDetection{Length: length, Start: 0}, w)
 			if err != nil || !fskCtrlBitsEqual(res.Payload, pay) {
 				t.Fatalf("weight %d %s clean: %v", w, length, err)
 			}
 			rng := rand.New(rand.NewSource(8 + int64(w)))
 			noisy := append([]float64(nil), audio...)
 			fskCtrlAddAWGN2500(noisy, -8, rng)
-			res, err = DecodeAtFSKCtrl(noisy, FSKCtrlDetection{Length: length, Start: 0})
+			res, err = fskCtrlDecodeAtWeighting(noisy, FSKCtrlDetection{Length: length, Start: 0}, w)
 			if err != nil || !fskCtrlBitsEqual(res.Payload, pay) {
 				t.Fatalf("weight %d %s -8 dB: %v", w, length, err)
 			}
 		}
+	}
+	// Production decode stays on the original normalized energies.
+	pay := fskCtrlGoldenShortPayload()
+	audio, err := ModulateFSKCtrl(FSKCtrlLengthShort, pay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := DecodeAtFSKCtrl(audio, FSKCtrlDetection{Length: FSKCtrlLengthShort, Start: 0})
+	if err != nil || !fskCtrlBitsEqual(res.Payload, pay) {
+		t.Fatalf("production decode: %v", err)
 	}
 }
 
@@ -435,9 +451,7 @@ func TestFSKCtrlHybridSoftBitsClipped(t *testing.T) {
 		raw[30][k] = 1
 	}
 	raw[30][3] = 1e6
-	fskCtrlDecodeWeighting = fskCtrlLlrHybrid
-	defer func() { fskCtrlDecodeWeighting = fskCtrlLlrOld }()
-	soft := fskCtrlDataSoftFromRaw(FSKCtrlLengthShort, raw)
+	soft := fskCtrlDataSoftFromRawWeight(FSKCtrlLengthShort, raw, fskCtrlLlrHybrid)
 	for i, v := range soft {
 		if v > fskCtrlHybridClip+1e-9 || v < -fskCtrlHybridClip-1e-9 {
 			t.Fatalf("soft bit %d = %g exceeds clip", i, v)
@@ -653,16 +667,77 @@ func TestFSKCtrlFlushRunsPendingTimedSearch(t *testing.T) {
 }
 
 func TestFSKCtrlEventHistoryTrimmedByAge(t *testing.T) {
-	rx := NewFSKCtrlReceiver()
-	rx.nfed = fskCtrlRxRetainSamples + 5000
-	for i := 0; i < 200; i++ {
-		rx.heard = append(rx.heard, fskCtrlHeardFrame{start: i * 10})
-		rx.arriving = append(rx.arriving, fskCtrlHeardFrame{start: i * 10})
-		rx.cancels = append(rx.cancels, fskCtrlHeardFrame{start: i * 10})
+	pay := fskCtrlGoldenShortPayload()
+	audio, err := ModulateFSKCtrl(FSKCtrlLengthShort, pay)
+	if err != nil {
+		t.Fatal(err)
 	}
-	rx.trimHeard()
-	if len(rx.heard) > 8 || len(rx.arriving) > 8 || len(rx.cancels) > 8 {
-		t.Fatalf("history not trimmed: heard=%d arriving=%d cancels=%d", len(rx.heard), len(rx.arriving), len(rx.cancels))
+	rx := NewFSKCtrlReceiver()
+	lead := make([]float64, 800)
+	_ = rx.Feed(append(lead, audio...))
+	found := false
+	for _, e := range rx.Flush() {
+		if e.Kind == FSKCtrlEventFrame {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("expected a frame before history trim")
+	}
+	if len(rx.heard) == 0 {
+		t.Fatal("heard history empty after a decoded frame")
+	}
+	silence := make([]float64, 360)
+	need := fskCtrlRxRetainSamples + 2000
+	for n := 0; n < need; n += len(silence) {
+		_ = rx.Feed(silence)
+	}
+	_ = rx.Flush()
+	if len(rx.heard) != 0 || len(rx.arriving) != 0 || len(rx.cancels) != 0 {
+		t.Fatalf("history not trimmed through Feed/Flush: heard=%d arriving=%d cancels=%d", len(rx.heard), len(rx.arriving), len(rx.cancels))
+	}
+}
+
+func TestFSKCtrlLateArmTimedReply(t *testing.T) {
+	pay := fskCtrlGoldenShortPayload()
+	audio, err := ModulateFSKCtrl(FSKCtrlLengthShort, pay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trueStart := 8000
+	buf := fskCtrlConcatLead(make([]float64, trueStart), audio)
+	rx := NewFSKCtrlReceiver()
+	// Feed part of the reply before the timed search is armed.
+	rx.Feed(buf[:trueStart+len(audio)/3])
+	rx.ArmTimedReply(trueStart)
+	rx.Feed(buf[trueStart+len(audio)/3:])
+	found := false
+	for _, e := range rx.Flush() {
+		if e.Kind == FSKCtrlEventFrame && fskCtrlBitsEqual(e.Result.Payload, pay) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("late ArmTimedReply did not decode the reply")
+	}
+}
+
+func TestFSKCtrlTimedSearchStartClamped(t *testing.T) {
+	pay := fskCtrlGoldenShortPayload()
+	audio, err := ModulateFSKCtrl(FSKCtrlLengthShort, pay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := 8000
+	half := fskCtrlTimedSearchHalfWindow
+	trueStart := expected + half + 12
+	buf := fskCtrlConcatLead(make([]float64, trueStart), audio)
+	d, lo, hi, err := fskCtrlSearchTimedDetection(buf, FSKCtrlLengthShort, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Start < lo || d.Start > hi {
+		t.Fatalf("timed start %d outside [%d, %d]", d.Start, lo, hi)
 	}
 }
 

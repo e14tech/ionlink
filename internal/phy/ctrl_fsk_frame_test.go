@@ -408,6 +408,27 @@ func TestFSKCtrlFieldWidthRejected(t *testing.T) {
 	if _, err := PackFSKCtrlLong(FSKCtrlLongFrame{Purpose: FSKCtrlPurposeStationID, Session: 1, To: "CQ", From: "KE0CPH", Kind: 3}); err == nil {
 		t.Fatal("station-ID kind 3 should be rejected")
 	}
+	from, err := PackFSKCtrlCallsign("KE0CPH")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []int{2, 3} {
+		payload := make([]byte, fskCtrlLongPayloadBits)
+		fskCtrlPutBits(payload, 0, FSKCtrlVersionV070, 4)
+		fskCtrlPutBits(payload, 4, FSKCtrlPurposeStationID, 2)
+		fskCtrlPutBits(payload, 6, 7, 8)
+		// Non-callsign ToRaw: reserved callsign value 0.
+		fskCtrlPutBits64(payload, 14, 0, 41)
+		fskCtrlPutBits64(payload, 55, from, 41)
+		fskCtrlPutBits(payload, 96, kind<<6, 8)
+		got, err := UnpackFSKCtrlLong(payload)
+		if err != nil {
+			t.Fatalf("kind %d unpack: %v", kind, err)
+		}
+		if !got.Reserved || got.Kind != kind {
+			t.Fatalf("kind %d: %+v", kind, got)
+		}
+	}
 	if _, err := PackFSKCtrlLong(FSKCtrlLongFrame{
 		Purpose: FSKCtrlPurposeStationID, Session: 1, From: "KE0CPH", Kind: FSKCtrlIDKindACKID,
 		Inner: FSKCtrlAckIDInner{Type: FSKCtrlShortACK, Gear: 1, Spare: 1},

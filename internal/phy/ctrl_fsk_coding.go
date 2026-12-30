@@ -161,9 +161,6 @@ const (
 	fskCtrlLlrHybrid
 )
 
-// decodeWeighting is an unexported test switch. Production decode uses llrOld.
-var fskCtrlDecodeWeighting = fskCtrlLlrOld
-
 // hybridClip is the symmetric clip applied to hybrid soft bits, in
 // noise-normalized energy units. One constant is used for both lengths.
 const fskCtrlHybridClip = 20.0
@@ -176,7 +173,11 @@ const fskCtrlHybridClip = 20.0
 const fskCtrlHybridMin8Mean = 0.33712814962814963
 
 func fskCtrlDataSoftFromRaw(length FSKCtrlLength, raw [][fskCtrlNTones]float64) []float64 {
-	switch fskCtrlDecodeWeighting {
+	return fskCtrlDataSoftFromRawWeight(length, raw, fskCtrlLlrOld)
+}
+
+func fskCtrlDataSoftFromRawWeight(length FSKCtrlLength, raw [][fskCtrlNTones]float64, weighting fskCtrlLlrWeighting) []float64 {
+	switch weighting {
 	case fskCtrlLlrRaw:
 		return fskCtrlDataSoftRaw(length, raw)
 	case fskCtrlLlrHybrid:

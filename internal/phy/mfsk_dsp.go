@@ -66,8 +66,18 @@ func (b *mfskSpecBank) fillNorm(seg []float64) {
 			im := imag(z)
 			e[k] = re*re + im*im
 		}
-		mfskNormalizeEnergies(e)
+		var sum float64
+		for k := 0; k < nTones; k++ {
+			sum += e[k]
+		}
 		base := ci * nTones
+		if b.p.silentZero && sum < 1e-30 {
+			for k := 0; k < nTones; k++ {
+				b.normed[base+k] = 0
+			}
+			continue
+		}
+		mfskNormalizeEnergies(e)
 		for k := 0; k < nTones; k++ {
 			b.normed[base+k] = float32(e[k])
 		}

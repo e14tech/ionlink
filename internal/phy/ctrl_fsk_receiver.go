@@ -676,7 +676,7 @@ func (r *FSKCtrlReceiver) maybeCandidates() {
 		if c.tryLong && !c.middleDone && r.nfed >= c.start+fskCtrlLongMiddleReadySamples() {
 			r.checkpointLong(c)
 		}
-		wait := fskCtrlRefineTimeSpan + fskCtrlCoarseHop
+		wait := fskCtrlRefineTimeSpan + 2*fskCtrlCoarseHop
 		if !c.closed && c.tryShort && !c.shortTried && (r.flush || r.nfed >= c.start+FSKCtrlShortSamples+wait) && r.nfed >= c.start+FSKCtrlShortSamples {
 			c.shortTried = true
 			if r.tryCandidateLength(c, FSKCtrlLengthShort) {
@@ -973,6 +973,12 @@ func (r *FSKCtrlReceiver) runTimed(length FSKCtrlLength, lo, hi int) {
 	}
 	d := fskCtrlRefinePeakWindow(buf, p, cfos[p.cfoIdx], length, 0, hi-lo)
 	d.Start += lo
+	if d.Start < lo {
+		d.Start = lo
+	}
+	if d.Start > hi {
+		d.Start = hi
+	}
 	res, err := r.decodeAbs(d)
 	if err != nil {
 		return
