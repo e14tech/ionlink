@@ -61,20 +61,20 @@ func findPeaks(samples []float64, startLo, startHi int, minScore float64, cfos [
 	}
 	var peaks []peak
 	first := startLo
-	if rem := first % coarseHop; rem != 0 {
-		first += coarseHop - rem
+	if rem := first % coarseDecim; rem != 0 {
+		first += coarseDecim - rem
 	}
-	for start := first; start <= startHi; start += coarseHop {
+	for start := first; start <= startHi; start += coarseDecim {
 		sc := bestScore[start-startLo]
 		if sc < minScore {
 			continue
 		}
 		left, right := -1.0, -1.0
-		if start-coarseHop >= startLo {
-			left = bestScore[start-coarseHop-startLo]
+		if start-coarseDecim >= startLo {
+			left = bestScore[start-coarseDecim-startLo]
 		}
-		if start+coarseHop <= startHi {
-			right = bestScore[start+coarseHop-startLo]
+		if start+coarseDecim <= startHi {
+			right = bestScore[start+coarseDecim-startLo]
 		}
 		if sc+1e-12 < left || sc+1e-12 < right {
 			continue
@@ -168,7 +168,7 @@ func refinePeak(samples []float64, s *spec, p peak, startLo, startHi int, withSN
 		}
 	}
 
-	for ds := -coarseHop; ds <= coarseHop; ds++ {
+	for ds := -coarseDecim; ds <= coarseDecim; ds++ {
 		try(p.start+ds, bestCFO)
 	}
 	cfo0 := bestCFO
@@ -262,7 +262,7 @@ func DetectType(samples []float64, t Type) []Detection {
 	if s == nil {
 		return nil
 	}
-	return detectTypeRange(samples, t, 0, len(samples)-s.samples(), s.idleThresh, true)
+	return detectTypeRange(samples, t, 0, len(samples)-s.samples(), IdleThreshold(t), true)
 }
 
 // Detect searches independently for every OFDM reply type.

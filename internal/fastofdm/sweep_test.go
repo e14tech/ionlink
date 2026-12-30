@@ -28,7 +28,8 @@ import (
 // Overrides for every sweep:
 //
 //	IONLINK_OFDM_TYPES, IONLINK_OFDM_CHANNELS, IONLINK_OFDM_TRIALS,
-//	IONLINK_OFDM_SNR_MIN, IONLINK_OFDM_SNR_MAX, IONLINK_OFDM_CSV
+//	IONLINK_OFDM_SNR_MIN, IONLINK_OFDM_SNR_MAX, IONLINK_OFDM_CSV,
+//	IONLINK_OFDM_THRESH
 //
 // Invalid overrides fail the test. Selecting a subset does not change the
 // seeds or generated audio of the remaining types and channels.
@@ -51,6 +52,8 @@ type sweepConfig struct {
 	snrSet    bool
 	csvPrefix string
 	mixup     bool
+	thresh    float64
+	threshSet bool
 }
 
 func defaultSweep() sweepConfig {
@@ -131,6 +134,17 @@ func parseSweepOverrides(defTypes []string, defChannels []string, defTrials int,
 			return cfg, fmt.Errorf("IONLINK_OFDM_CSV is empty")
 		}
 		cfg.csvPrefix = s
+	}
+	if s, ok := lookupEnv("IONLINK_OFDM_THRESH"); ok {
+		v, err := parseFiniteFloat("IONLINK_OFDM_THRESH", s)
+		if err != nil {
+			return cfg, err
+		}
+		if v <= 0 || v > 1 {
+			return cfg, fmt.Errorf("IONLINK_OFDM_THRESH=%q is outside (0, 1]", s)
+		}
+		cfg.thresh = v
+		cfg.threshSet = true
 	}
 	return cfg, nil
 }
@@ -281,8 +295,8 @@ func mustSweepConfig(t *testing.T, defTypes []string, defChannels []string, defT
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("effective types %v channels %v trials %d snr %.1f..%.1f snrSet=%v csv %q",
-		cfg.types, cfg.channels, cfg.trials, cfg.snrMin, cfg.snrMax, cfg.snrSet, cfg.csvPrefix)
+	t.Logf("effective types %v channels %v trials %d snr %.1f..%.1f snrSet=%v csv %q threshSet=%v thresh=%.3f OQ=%.3f OB=%.3f",
+		cfg.types, cfg.channels, cfg.trials, cfg.snrMin, cfg.snrMax, cfg.snrSet, cfg.csvPrefix, cfg.threshSet, cfg.thresh, IdleThreshold(TypeOQ), IdleThreshold(TypeOB))
 	return cfg
 }
 
@@ -740,12 +754,15 @@ func writeCSV(t *testing.T, cfg sweepConfig, name string, rows [][]string) {
 	w.Flush()
 }
 
-func decodeNamedTrueStart(name string, clip []float64, start int, cfo float64) (ok bool, wrong bool, dd bool, snr float64, snrOK bool, freq float64) {
+func decodeNamedTrueStart(name string, clip []float64, start int, cfo float64, pay []byte) (ok bool, wrong bool, dd bool, snr float64, snrOK bool, freq float64) {
 	switch name {
 	case "F8":
 		got, err := fskfast.DecodeAt(clip, fskfast.Detection{Type: fskfast.TypeF8, Start: start, FreqHz: cfo})
 		if err != nil {
 			return false, false, false, 0, false, cfo
+		}
+		if !bitsEqual(got.Payload, pay) {
+			return false, true, got.Iterative, got.SNRDB, got.SNRValid, got.FreqHz
 		}
 		return true, false, got.Iterative, got.SNRDB, got.SNRValid, got.FreqHz
 	case "OQ", "OB":
@@ -756,6 +773,9 @@ func decodeNamedTrueStart(name string, clip []float64, start int, cfo float64) (
 		got, err := DecodeAt(clip, Detection{Type: typ, Start: start, FreqHz: cfo})
 		if err != nil {
 			return false, false, false, 0, false, cfo
+		}
+		if !bitsEqual(got.Payload, pay) {
+			return false, true, got.DecisionDirected, got.SNRDB, got.SNRValid, got.FreqHz
 		}
 		return true, false, got.DecisionDirected, got.SNRDB, got.SNRValid, got.FreqHz
 	}
@@ -834,27 +854,45 @@ func TestSweepOFDMBlind(t *testing.T) {
 	runRateSweep(t, "blind", cfg, false, true)
 }
 
+const paprPayloads = 128
+
+func paprPayload(i int) []byte {
+	rng := rand.New(rand.NewSource(0x50415052 + int64(i)))
+	bits := make([]byte, shortPayloadBits)
+	for j := range bits {
+		bits[j] = byte(rng.Intn(2))
+	}
+	return bits
+}
+
+func measuredPAPRStats() (median, p95 map[string]float64) {
+	median = map[string]float64{}
+	p95 = map[string]float64{}
+	vals := map[string][]float64{"F8": {}, "OQ": {}, "OB": {}}
+	for i := 0; i < paprPayloads; i++ {
+		p := paprPayload(i)
+		if a, err := fskfast.Modulate(fskfast.TypeF8, p); err == nil {
+			vals["F8"] = append(vals["F8"], envelopePAPR(a))
+		}
+		if a, err := Modulate(TypeOQ, p); err == nil {
+			vals["OQ"] = append(vals["OQ"], envelopePAPR(a))
+		}
+		if a, err := Modulate(TypeOB, p); err == nil {
+			vals["OB"] = append(vals["OB"], envelopePAPR(a))
+		}
+	}
+	for _, name := range compareTypes {
+		median[name] = percentile(vals[name], 0.50)
+		p95[name] = percentile(vals[name], 0.95)
+	}
+	return median, p95
+}
+
 func logPAPRSummary(t *testing.T) {
 	t.Helper()
-	pay := goldenShort()
-	var oq, ob []float64
-	rng := rand.New(rand.NewSource(11))
-	for i := 0; i < 32; i++ {
-		p := make([]byte, shortPayloadBits)
-		for j := range p {
-			p[j] = byte(rng.Intn(2))
-		}
-		a, _ := Modulate(TypeOQ, p)
-		b, _ := Modulate(TypeOB, p)
-		oq = append(oq, envelopePAPR(a))
-		ob = append(ob, envelopePAPR(b))
-	}
-	f8, err := fskfast.Modulate(fskfast.TypeF8, pay)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("whole-frame envelope PAPR F8 %.2f dB; O-Q median %.2f p95 %.2f; O-B median %.2f p95 %.2f",
-		envelopePAPR(f8), percentile(oq, 0.50), percentile(oq, 0.95), percentile(ob, 0.50), percentile(ob, 0.95))
+	med, p95 := measuredPAPRStats()
+	t.Logf("whole-frame envelope PAPR over %d payloads: F8 median %.2f p95 %.2f; O-Q median %.2f p95 %.2f; O-B median %.2f p95 %.2f",
+		paprPayloads, med["F8"], p95["F8"], med["OQ"], p95["OQ"], med["OB"], p95["OB"])
 }
 
 func runRateSweep(t *testing.T, kind string, cfg sweepConfig, timed, blind bool) {
@@ -872,7 +910,7 @@ func runRateSweep(t *testing.T, kind string, cfg sweepConfig, timed, blind bool)
 	for _, typ := range cfg.types {
 		cross[typ] = map[string][]ratePoint{}
 	}
-	papr := measuredPAPR()
+	papr, _ := measuredPAPRStats()
 	for _, ch := range cfg.channels {
 		levels := defaultSNRGrid(-14, 10, 2)
 		if cfg.snrSet {
@@ -963,21 +1001,6 @@ func runRateSweep(t *testing.T, kind string, cfg sweepConfig, timed, blind bool)
 	}
 }
 
-func measuredPAPR() map[string]float64 {
-	pay := goldenShort()
-	out := map[string]float64{}
-	if a, err := fskfast.Modulate(fskfast.TypeF8, pay); err == nil {
-		out["F8"] = envelopePAPR(a)
-	}
-	if a, err := Modulate(TypeOQ, pay); err == nil {
-		out["OQ"] = envelopePAPR(a)
-	}
-	if a, err := Modulate(TypeOB, pay); err == nil {
-		out["OB"] = envelopePAPR(a)
-	}
-	return out
-}
-
 func alignTraceTrials(tr pairedTrace, trialIDs, starts []int, cfos []float64, pays [][]byte, ti, trials int) pairedTrace {
 	tr.start = make([]int, trials)
 	tr.offset = make([]int, trials)
@@ -1005,6 +1028,7 @@ type rateAcc struct {
 	perTrace                    map[string]map[float64][]int
 	paired                      map[float64]map[string][]bool
 	n                           map[float64]int
+	rows                        map[float64][][]string
 }
 
 func newRateAcc(cfg sweepConfig) *rateAcc {
@@ -1014,7 +1038,7 @@ func newRateAcc(cfg sweepConfig) *rateAcc {
 		dd: map[string]map[float64]int{}, sync: map[string]map[float64]int{},
 		capHit: map[string]map[float64]int{}, snrErr: map[string]map[float64][]float64{},
 		perTrace: map[string]map[float64][]int{}, paired: map[float64]map[string][]bool{},
-		n: map[float64]int{},
+		n: map[float64]int{}, rows: map[float64][][]string{},
 	}
 }
 
@@ -1087,6 +1111,8 @@ func runOneRatePointAcc(t *testing.T, kind string, cfg sweepConfig, ch string, t
 		snrOK                       map[string]bool
 		have                        map[string]bool
 		trace                       int
+		traceOff                    int
+		trial                       int
 		err                         error
 	}
 	res := make([]trialOut, len(trialIDs))
@@ -1098,13 +1124,15 @@ func runOneRatePointAcc(t *testing.T, kind string, cfg sweepConfig, ch string, t
 			freq: map[string]float64{}, snrErr: map[string]float64{}, snrOK: map[string]bool{},
 			have: map[string]bool{},
 		}
+		out.trial = trial
 		if ch != "awgn" {
-			_, _, _, _, ok := tr.trial(trial)
+			_, st, _, _, ok := tr.trial(trial)
 			if !ok || tr.traceOf[trial] < 0 {
 				res[i] = out
 				return
 			}
 			out.trace = tr.traceOf[trial]
+			out.traceOff = st
 		}
 		for _, name := range cfg.types {
 			var clip []float64
@@ -1150,24 +1178,31 @@ func runOneRatePointAcc(t *testing.T, kind string, cfg sweepConfig, ch string, t
 				_ = cfo
 				_ = start
 			} else if blind {
-				_, capHit, _, _, best := detectNamed(name, clip)
-				out.capHit[name] = capHit
-				out.start[name] = best
-				out.have[name] = true
 				switch name {
 				case "F8":
 					ds := fskfast.DetectType(clip, fskfast.TypeF8)
+					out.capHit[name] = len(ds) >= 8
+					if len(ds) > 0 {
+						out.start[name] = ds[0].Start
+						out.freq[name] = ds[0].FreqHz
+						out.have[name] = true
+					}
 					for _, d := range ds {
 						if absInt(d.Start-start) <= 192 {
 							out.sync[name] = true
 						}
-					}
-					for _, r := range fskfast.DecodeTypes(clip, []fskfast.Type{fskfast.TypeF8}, fskfast.Options{}) {
-						if bitsEqual(r.Payload, pay) {
+						got, err := fskfast.DecodeAt(clip, d)
+						if err != nil {
+							continue
+						}
+						if bitsEqual(got.Payload, pay) {
 							out.ok[name] = true
-							out.dd[name] = r.Iterative
-							if r.SNRValid {
-								out.snrErr[name] = r.SNRDB - snr
+							out.dd[name] = got.Iterative
+							out.start[name] = got.Start
+							out.freq[name] = got.FreqHz
+							out.have[name] = true
+							if got.SNRValid {
+								out.snrErr[name] = got.SNRDB - snr
 								out.snrOK[name] = true
 							}
 						} else {
@@ -1180,17 +1215,28 @@ func runOneRatePointAcc(t *testing.T, kind string, cfg sweepConfig, ch string, t
 						typ = TypeOB
 					}
 					ds := DetectType(clip, typ)
+					out.capHit[name] = len(ds) >= maxCandidates
+					if len(ds) > 0 {
+						out.start[name] = ds[0].Start
+						out.freq[name] = ds[0].FreqHz
+						out.have[name] = true
+					}
 					for _, d := range ds {
 						if absInt(d.Start-start) <= symbolLen {
 							out.sync[name] = true
 						}
-					}
-					for _, r := range decodeDetections(clip, ds, Options{}) {
-						if bitsEqual(r.Payload, pay) {
+						got, err := DecodeAt(clip, d)
+						if err != nil {
+							continue
+						}
+						if bitsEqual(got.Payload, pay) {
 							out.ok[name] = true
-							out.dd[name] = r.DecisionDirected
-							if r.SNRValid {
-								out.snrErr[name] = r.SNRDB - snr
+							out.dd[name] = got.DecisionDirected
+							out.start[name] = got.Start
+							out.freq[name] = got.FreqHz
+							out.have[name] = true
+							if got.SNRValid {
+								out.snrErr[name] = got.SNRDB - snr
 								out.snrOK[name] = true
 							}
 						} else {
@@ -1199,36 +1245,16 @@ func runOneRatePointAcc(t *testing.T, kind string, cfg sweepConfig, ch string, t
 					}
 				}
 			} else {
-				good, _, dd, est, estOK, freq := decodeNamedTrueStart(name, clip, start, cfo)
+				good, wrong, dd, est, estOK, freq := decodeNamedTrueStart(name, clip, start, cfo, pay)
 				out.ok[name] = good
+				out.wrong[name] = wrong
 				out.dd[name] = dd
 				out.start[name] = start
 				out.freq[name] = freq
 				out.have[name] = true
-				if good {
-					// payload check
-					switch name {
-					case "F8":
-						got, err := fskfast.DecodeAt(clip, fskfast.Detection{Type: fskfast.TypeF8, Start: start, FreqHz: cfo})
-						out.ok[name] = err == nil && bitsEqual(got.Payload, pay)
-						if err == nil && !bitsEqual(got.Payload, pay) {
-							out.wrong[name] = true
-						}
-					default:
-						typ := TypeOQ
-						if name == "OB" {
-							typ = TypeOB
-						}
-						got, err := DecodeAt(clip, Detection{Type: typ, Start: start, FreqHz: cfo})
-						out.ok[name] = err == nil && bitsEqual(got.Payload, pay)
-						if err == nil && !bitsEqual(got.Payload, pay) {
-							out.wrong[name] = true
-						}
-					}
-					if out.ok[name] && estOK {
-						out.snrErr[name] = est - snr
-						out.snrOK[name] = true
-					}
+				if good && estOK {
+					out.snrErr[name] = est - snr
+					out.snrOK[name] = true
 				}
 			}
 		}
@@ -1270,6 +1296,21 @@ func runOneRatePointAcc(t *testing.T, kind string, cfg sweepConfig, ch string, t
 				acc.snrErr[name][snr] = append(acc.snrErr[name][snr], r.snrErr[name])
 			}
 			acc.paired[snr][name] = append(acc.paired[snr][name], r.ok[name])
+			outcome := "lost"
+			if r.ok[name] {
+				outcome = "ok"
+			} else if r.wrong[name] {
+				outcome = "wrong"
+			}
+			startStr, freqStr := "", ""
+			if r.have[name] {
+				startStr = strconv.Itoa(r.start[name])
+				freqStr = fmt.Sprintf("%.2f", r.freq[name])
+			}
+			acc.rows[snr] = append(acc.rows[snr], []string{
+				kind, ch, strconv.Itoa(r.trial), strconv.Itoa(r.trace), strconv.Itoa(r.traceOff),
+				name, fmt.Sprintf("%.1f", snr), name, outcome, startStr, freqStr, strconv.FormatBool(r.dd[name]),
+			})
 		}
 	}
 }
@@ -1280,7 +1321,6 @@ func flushRatePoint(t *testing.T, kind string, cfg sweepConfig, ch string, snr f
 	if n == 0 {
 		return
 	}
-	var csvRows [][]string
 	for _, name := range cfg.types {
 		acc.ensure(name, snr)
 		rate := float64(acc.ok[name][snr]) / float64(n)
@@ -1303,10 +1343,9 @@ func flushRatePoint(t *testing.T, kind string, cfg sweepConfig, ch string, snr f
 			t.Logf("  per-trace success %v", acc.perTrace[name][snr])
 		}
 		_ = timed
-		csvRows = append(csvRows, []string{kind, ch, "", "", "", name, fmt.Sprintf("%.1f", snr), name, fmt.Sprintf("%.3f", rate), "", "", ""})
 	}
 	printPairedCounts(t, kind, ch, snr, cfg.types, acc)
-	writeCSV(t, cfg, fmt.Sprintf("%s_%s_%.0f", kind, ch, snr), csvRows)
+	writeCSV(t, cfg, fmt.Sprintf("%s_%s_%.0f", kind, ch, snr), acc.rows[snr])
 }
 
 func printPairedCounts(t *testing.T, kind, ch string, snr float64, types []string, acc *rateAcc) {
@@ -1609,7 +1648,11 @@ func TestSweepOFDMMixup(t *testing.T) {
 						out.wrong = true
 						out.cells[recv] = "wrong"
 					}
-					for _, r := range fskfast.DecodeTypes(clip, []fskfast.Type{fskfast.TypeF8}, fskfast.Options{}) {
+					for _, d := range f8d {
+						r, err := fskfast.DecodeAt(clip, d)
+						if err != nil {
+							continue
+						}
 						if snt == "F8" && bitsEqual(r.Payload, pay) {
 							heard = true
 							out.cells["F8"] = "ok"
@@ -1620,20 +1663,40 @@ func TestSweepOFDMMixup(t *testing.T) {
 							}
 						}
 					}
-					for _, r := range DecodeTypes(clip, AllTypes, Options{}) {
-						name := "OQ"
-						if r.Type == TypeOB {
-							name = "OB"
-						}
-						if snt == name && bitsEqual(r.Payload, pay) {
-							heard = true
-							out.cells[name] = "ok"
-						} else {
-							markWrong(name)
-							if payloadSession(r.Payload) == session {
-								out.sessWrong = true
+					tryOFDM := func(ds []Detection, name string) {
+						for _, d := range ds {
+							r, err := DecodeAt(clip, d)
+							if err != nil {
+								continue
+							}
+							if snt == name && bitsEqual(r.Payload, pay) {
+								heard = true
+								out.cells[name] = "ok"
+							} else {
+								markWrong(name)
+								if payloadSession(r.Payload) == session {
+									out.sessWrong = true
+								}
 							}
 						}
+					}
+					// Shared preamble: try both OFDM types at each match.
+					seen := map[int]bool{}
+					var starts []Detection
+					for _, d := range append(append([]Detection{}, oqd...), obd...) {
+						if seen[d.Start] {
+							continue
+						}
+						seen[d.Start] = true
+						starts = append(starts, d)
+					}
+					for _, d := range starts {
+						oq := d
+						oq.Type = TypeOQ
+						ob := d
+						ob.Type = TypeOB
+						tryOFDM([]Detection{oq}, "OQ")
+						tryOFDM([]Detection{ob}, "OB")
 					}
 					out.lost = !heard
 					res[trial] = out

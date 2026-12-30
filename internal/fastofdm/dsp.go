@@ -93,144 +93,45 @@ func clampCFO(cfo, lo, hi float64) float64 {
 	return cfo
 }
 
-func preambleEnergy() float64 {
-	var e float64
-	for _, v := range preambleWave {
-		e += v * v
-	}
-	return e
-}
-
-func windowEnergy(samples []float64, start, n int) float64 {
-	if start < 0 || start+n > len(samples) {
-		return 0
-	}
-	var e float64
-	for i := 0; i < n; i++ {
-		v := samples[start+i]
-		e += v * v
-	}
-	return e
-}
-
-func mixIQ(samples []float64, cfoHz float64) (iOut, qOut []float64) {
-	n := len(samples)
-	iOut = make([]float64, n)
-	qOut = make([]float64, n)
-	w := -2 * math.Pi * cfoHz / float64(sampleRate)
+func mixAnalytic(analytic []complex128, mixHz float64) []complex128 {
+	out := make([]complex128, len(analytic))
+	w := -2 * math.Pi * mixHz / float64(sampleRate)
 	phase := 0.0
-	for k := 0; k < n; k++ {
-		c := math.Cos(phase)
-		s := math.Sin(phase)
-		iOut[k] = samples[k] * c
-		qOut[k] = samples[k] * s
+	for i, v := range analytic {
+		out[i] = v * dsp.Expj(phase)
 		phase += w
 	}
-	return iOut, qOut
+	return out
 }
 
-func templateIQ(cfoHz float64) (ti, tq []float64) {
-	n := len(preambleWave)
-	ti = make([]float64, n)
-	tq = make([]float64, n)
-	w := 2 * math.Pi * cfoHz / float64(sampleRate)
-	phase := 0.0
-	for k := 0; k < n; k++ {
-		// Mix the known preamble up to cfoHz so a received frame at that
-		// offset matches the template.
-		a := preambleAnalytic[k]
-		rot := dsp.Expj(phase)
-		v := a * rot
-		ti[k] = real(v)
-		tq[k] = imag(v)
-		phase += w
-	}
-	return ti, tq
-}
-
-func corrAt(samples []float64, start int, ti, tq []float64) float64 {
-	n := len(ti)
-	if start < 0 || start+n > len(samples) {
+func normCorr(rx, tmpl []complex128) float64 {
+	if len(rx) != len(tmpl) || len(rx) == 0 {
 		return 0
 	}
-	var ci, cq float64
-	for k := 0; k < n; k++ {
-		x := samples[start+k]
-		ci += x * ti[k]
-		cq += x * tq[k]
+	var c complex128
+	var er, et float64
+	for i := range rx {
+		c += rx[i] * dsp.Conj(tmpl[i])
+		er += dsp.Mag2(rx[i])
+		et += dsp.Mag2(tmpl[i])
 	}
-	en := windowEnergy(samples, start, n)
-	if en < minCorrEnergy() {
+	if er < 1e-18 || et < 1e-18 {
 		return 0
 	}
-	den := math.Sqrt(en * preambleEnergy())
-	if den < 1e-18 {
-		return 0
-	}
-	sc := math.Hypot(ci, cq) / den
+	sc := dsp.Mag(c) / math.Sqrt(er*et)
 	if sc > 1 {
 		sc = 1
 	}
 	return sc
 }
 
-func minCorrEnergy() float64 {
-	// Reject near-silent windows so a partial overlap cannot inflate the
-	// normalized preamble score.
-	return 1e-4 * preambleEnergy()
-}
-
 func scoreExact(samples []float64, start int, cfoHz float64) float64 {
-	ti, tq := templateIQ(cfoHz)
-	return corrAt(samples, start, ti, tq)
-}
-
-func slidingEnergy(samples []float64, n int) []float64 {
-	if len(samples) < n {
-		return nil
+	if start < 0 || start+preambleSamples > len(samples) {
+		return 0
 	}
-	out := make([]float64, len(samples)-n+1)
-	var e float64
-	for i := 0; i < n; i++ {
-		e += samples[i] * samples[i]
-	}
-	out[0] = e
-	for s := 1; s < len(out); s++ {
-		e += samples[s+n-1]*samples[s+n-1] - samples[s-1]*samples[s-1]
-		if e < 0 {
-			e = 0
-		}
-		out[s] = e
-	}
-	return out
-}
-
-func fftCorr(rx, tmpl []float64) []float64 {
-	n := len(rx)
-	m := len(tmpl)
-	if n < m {
-		return nil
-	}
-	L := dsp.NextPow2(n + m - 1)
-	a := make([]complex128, L)
-	b := make([]complex128, L)
-	for i, v := range rx {
-		a[i] = complex(v, 0)
-	}
-	for i, v := range tmpl {
-		b[i] = complex(v, 0)
-	}
-	dsp.FFT(a)
-	dsp.FFT(b)
-	for i := 0; i < L; i++ {
-		a[i] *= dsp.Conj(b[i])
-	}
-	dsp.IFFT(a)
-	out := make([]float64, n-m+1)
-	for i := range out {
-		out[i] = real(a[i])
-	}
-	return out
+	rx := mixAnalytic(dsp.Hilbert(samples[start:start+preambleSamples]), slotCenterHz+cfoHz)
+	tmpl := mixAnalytic(preambleAnalytic, slotCenterHz)
+	return normCorr(rx, tmpl)
 }
 
 func mixDecimate(analytic []complex128, mixHz float64, decim int) []complex128 {
@@ -296,8 +197,10 @@ func slidingEnergyComplex(x []complex128, n int) []float64 {
 }
 
 func coarseCorrScores(analytic []complex128, cfoHz float64) []float64 {
-	rx := mixDecimate(analytic, cfoHz, coarseDecim)
-	tmpl := mixDecimate(preambleAnalytic, 0, coarseDecim)
+	// Mix the 1500 Hz slot to baseband before the 8-sample average.
+	// Averaging the passband waveform would null 1500 Hz.
+	rx := mixDecimate(analytic, slotCenterHz+cfoHz, coarseDecim)
+	tmpl := mixDecimate(preambleAnalytic, slotCenterHz, coarseDecim)
 	corr := fftCorrComplex(rx, tmpl)
 	if corr == nil {
 		return nil
@@ -320,43 +223,6 @@ func coarseCorrScores(analytic []complex128, cfoHz float64) []float64 {
 		out[i] = sc
 	}
 	return out
-}
-
-func corrScores(samples []float64, cfoHz float64) []float64 {
-	ti, tq := templateIQ(cfoHz)
-	ci := fftCorr(samples, ti)
-	cq := fftCorr(samples, tq)
-	if ci == nil || cq == nil {
-		return nil
-	}
-	en := slidingEnergy(samples, preambleSamples)
-	pe := preambleEnergy()
-	out := make([]float64, len(ci))
-	for i := range out {
-		if en[i] < minCorrEnergy() {
-			continue
-		}
-		den := math.Sqrt(en[i] * pe)
-		if den < 1e-18 {
-			continue
-		}
-		sc := math.Hypot(ci[i], cq[i]) / den
-		if sc > 1 {
-			sc = 1
-		}
-		out[i] = sc
-	}
-	return out
-}
-
-func wrapPi(p float64) float64 {
-	for p > math.Pi {
-		p -= 2 * math.Pi
-	}
-	for p < -math.Pi {
-		p += 2 * math.Pi
-	}
-	return p
 }
 
 func medianFloat(v []float64) float64 {

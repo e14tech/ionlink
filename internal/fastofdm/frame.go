@@ -10,10 +10,13 @@ package fastofdm
 import (
 	"fmt"
 	"math"
+	"os"
+	"strconv"
 )
 
 const (
 	sampleRate   = 12000
+	slotCenterHz = 1500.0
 	fftSize      = 256
 	cpLen        = 64
 	symbolLen    = fftSize + cpLen // 320 samples, 26.667 ms
@@ -36,7 +39,6 @@ const (
 	preambleSyms    = 6
 	preambleSamples = preambleSyms * symbolLen // 1920
 	coarseDecim     = 8
-	coarseHop       = 16
 	coarseCFOStep   = 2.0
 	refineCFOStep   = 0.5
 	maxCandidates   = 8
@@ -132,12 +134,28 @@ func PayloadBits(t Type) int {
 }
 
 // IdleThreshold returns the provisional idle preamble-correlation threshold.
+// IONLINK_OFDM_THRESH overrides it when set to a finite value in (0, 1].
 func IdleThreshold(t Type) float64 {
 	s := specOf(t)
 	if s == nil {
 		return 0
 	}
+	if v, ok := threshOverride(); ok {
+		return v
+	}
 	return s.idleThresh
+}
+
+func threshOverride() (float64, bool) {
+	s, ok := os.LookupEnv("IONLINK_OFDM_THRESH")
+	if !ok {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || !finite(v) || v <= 0 || v > 1 {
+		return 0, false
+	}
+	return v, true
 }
 
 // KnownSequence returns a copy of the length-9 Zadoff-Chu known sequence.
@@ -171,7 +189,7 @@ func init() {
 		totalSyms:  14, // 6 preamble + 7 data + 1 postamble
 		repeatBits: 14,
 		positions:  63,
-		idleThresh: 0.28,
+		idleThresh: 0.27,
 	}
 	specOB = spec{
 		typ:        TypeOB,
@@ -180,7 +198,7 @@ func init() {
 		totalSyms:  21, // 6 preamble + 6 data + midamble + 7 data + postamble
 		repeatBits: 5,
 		positions:  117,
-		idleThresh: 0.28,
+		idleThresh: 0.27,
 	}
 	fillLayout(&specOQ)
 	fillLayout(&specOB)

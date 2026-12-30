@@ -27,9 +27,8 @@ type Result struct {
 
 type chanEst struct {
 	h     [][]complex128 // [sym][bin]
-	noise float64
+	noise []float64      // per-bin noise power
 	cfo   float64
-	phase []float64
 }
 
 func knownSign(s *spec, sym int) float64 {
@@ -52,99 +51,138 @@ func estimateKnownH(bins []complex128, sign float64) []complex128 {
 	return h
 }
 
-func corrKnown(bins []complex128, sign float64) complex128 {
+func phaseDelta(h1, h2 []complex128) (float64, float64) {
 	var c complex128
+	var e1, e2 float64
 	for k := 0; k < nBins; k++ {
-		x := knownBins[k] * complex(sign, 0)
-		c += bins[k] * dsp.Conj(x)
+		c += h2[k] * dsp.Conj(h1[k])
+		e1 += dsp.Mag2(h1[k])
+		e2 += dsp.Mag2(h2[k])
 	}
-	return c
+	coh := 0.0
+	if e1 > 0 && e2 > 0 {
+		coh = dsp.Mag(c) / math.Sqrt(e1*e2)
+	}
+	return math.Atan2(imag(c), real(c)), coh
+}
+
+func knownHAt(samples []float64, s *spec, start, sym int, cfo float64) []complex128 {
+	base := removeCFO(samples[start:start+s.samples()], cfo)
+	return estimateKnownH(symbolBins(base, 0, sym), knownSign(s, sym))
+}
+
+func cfoFromDelta(dph, dt float64) float64 {
+	if dt <= 0 || !finite(dph) {
+		return 0
+	}
+	df := dph / (2 * math.Pi * dt)
+	lim := 0.45 / dt // stay inside the unambiguous ±1/(2 dt) range
+	if df > lim {
+		df = lim
+	}
+	if df < -lim {
+		df = -lim
+	}
+	return df
 }
 
 func refineCFOFromKnown(samples []float64, s *spec, start int, cfo float64) float64 {
-	base := removeCFO(samples[start:start+s.samples()], cfo)
-	type obs struct {
-		t   float64
-		ph  float64
-		mag float64
-	}
-	var pts []obs
-	for _, sym := range s.knownAt {
-		bins := symbolBins(base, 0, sym)
-		c := corrKnown(bins, knownSign(s, sym))
-		pts = append(pts, obs{
-			t:   float64(sym*symbolLen) / float64(sampleRate),
-			ph:  math.Atan2(imag(c), real(c)),
-			mag: dsp.Mag(c),
-		})
-	}
-	if len(pts) < 2 {
-		return cfo
-	}
-	// Use the preamble mean phase and the last known symbol.
-	var p0 float64
-	n0 := 0
-	for i, sym := range s.knownAt {
-		if sym >= preambleSyms {
-			break
+	// Stage 1: adjacent preamble symbols, unambiguous about ±18.75 Hz.
+	var sum float64
+	n := 0
+	dtSym := float64(symbolLen) / float64(sampleRate)
+	for sym := 0; sym < preambleSyms-1; sym++ {
+		h1 := knownHAt(samples, s, start, sym, cfo)
+		h2 := knownHAt(samples, s, start, sym+1, cfo)
+		dph, coh := phaseDelta(h1, h2)
+		if coh < 0.25 {
+			continue
 		}
-		p0 += pts[i].ph
-		n0++
+		sum += dph
+		n++
 	}
-	if n0 == 0 {
-		return cfo
+	if n > 0 {
+		cfo += cfoFromDelta(sum/float64(n), dtSym)
 	}
-	p0 /= float64(n0)
-	last := pts[len(pts)-1]
-	dt := last.t - float64((preambleSyms-1)*symbolLen/2)/float64(sampleRate)
-	if dt <= 0 {
-		return cfo
+
+	later := laterKnownSyms(s)
+	prevSym := 2.5
+	prevKnown := -1
+	for _, sym := range later {
+		var prevH []complex128
+		if prevKnown < 0 {
+			prevH = averagePreambleH(samples, s, start, cfo)
+		} else {
+			prevH = smoothH(knownHAt(samples, s, start, prevKnown, cfo))
+		}
+		h := smoothH(knownHAt(samples, s, start, sym, cfo))
+		dt := (float64(sym) - prevSym) * dtSym
+		dph, coh := phaseDelta(prevH, h)
+		if coh >= 0.35 {
+			cfo += cfoFromDelta(dph, dt)
+		}
+		prevKnown = sym
+		prevSym = float64(sym)
 	}
-	dph := wrapPi(last.ph - p0)
-	df := dph / (2 * math.Pi * dt)
-	if !finite(df) {
-		return cfo
-	}
-	if df > 8 {
-		df = 8
-	}
-	if df < -8 {
-		df = -8
-	}
-	return cfo + df
+	return cfo
 }
 
-func interpolateH(s *spec, knownH map[int][]complex128) [][]complex128 {
+func laterKnownSyms(s *spec) []int {
+	var out []int
+	for _, sym := range s.knownAt {
+		if sym >= preambleSyms {
+			out = append(out, sym)
+		}
+	}
+	return out
+}
+
+func averagePreambleH(samples []float64, s *spec, start int, cfo float64) []complex128 {
+	pre := make([]complex128, nBins)
+	for sym := 0; sym < preambleSyms; sym++ {
+		h := knownHAt(samples, s, start, sym, cfo)
+		for k := 0; k < nBins; k++ {
+			pre[k] += h[k]
+		}
+	}
+	inv := complex(1/float64(preambleSyms), 0)
+	for k := 0; k < nBins; k++ {
+		pre[k] *= inv
+	}
+	return pre
+}
+
+func smoothH(h []complex128) []complex128 {
+	// Light 3-bin smoother. A 2 ms path rotates about 0.59 rad per bin,
+	// so the centre weight stays high enough to keep that response.
+	out := make([]complex128, nBins)
+	for k := 0; k < nBins; k++ {
+		var acc complex128
+		var w float64
+		for d, wt := range []float64{0.2, 0.6, 0.2} {
+			j := k + d - 1
+			if j < 0 || j >= nBins {
+				continue
+			}
+			acc += h[j] * complex(wt, 0)
+			w += wt
+		}
+		if w > 0 {
+			out[k] = acc / complex(w, 0)
+		}
+	}
+	return out
+}
+
+func interpolateH(s *spec, pre []complex128, knownH map[int][]complex128) [][]complex128 {
 	out := make([][]complex128, s.totalSyms)
 	for i := 0; i < s.totalSyms; i++ {
 		out[i] = make([]complex128, nBins)
 	}
-	// Average the six preamble estimates into one preamble channel.
-	pre := make([]complex128, nBins)
-	npre := 0
-	for _, sym := range s.knownAt {
-		if sym >= preambleSyms {
-			continue
-		}
-		h := knownH[sym]
-		for k := 0; k < nBins; k++ {
-			pre[k] += h[k]
-		}
-		npre++
-	}
-	if npre > 0 {
-		inv := complex(1/float64(npre), 0)
-		for k := 0; k < nBins; k++ {
-			pre[k] *= inv
-		}
-	}
-	anchors := []int{preambleSyms - 1}
+	anchors := []float64{2.5}
 	anchorH := [][]complex128{pre}
-	for _, sym := range s.knownAt {
-		if sym < preambleSyms {
-			continue
-		}
-		anchors = append(anchors, sym)
+	for _, sym := range laterKnownSyms(s) {
+		anchors = append(anchors, float64(sym))
 		anchorH = append(anchorH, knownH[sym])
 	}
 	for a := 0; a < len(anchors)-1; a++ {
@@ -154,105 +192,82 @@ func interpolateH(s *spec, knownH map[int][]complex128) [][]complex128 {
 		if span <= 0 {
 			continue
 		}
-		for sym := i0; sym <= i1; sym++ {
-			f := float64(sym-i0) / float64(span)
+		start := int(math.Ceil(i0))
+		end := int(math.Floor(i1))
+		for sym := start; sym <= end; sym++ {
+			f := (float64(sym) - i0) / span
 			for k := 0; k < nBins; k++ {
 				out[sym][k] = h0[k]*complex(1-f, 0) + h1[k]*complex(f, 0)
 			}
 		}
 	}
-	for sym := 0; sym < anchors[0]; sym++ {
-		copy(out[sym], anchorH[0])
+	for sym := 0; sym < preambleSyms; sym++ {
+		copy(out[sym], pre)
 	}
-	last := anchors[len(anchors)-1]
+	last := int(anchors[len(anchors)-1])
 	for sym := last; sym < s.totalSyms; sym++ {
 		copy(out[sym], anchorH[len(anchorH)-1])
 	}
 	return out
 }
 
+func preambleNoise(knownH map[int][]complex128) []float64 {
+	noise := make([]float64, nBins)
+	pairs := 0
+	for sym := 0; sym < preambleSyms-1; sym++ {
+		h1, h2 := knownH[sym], knownH[sym+1]
+		if h1 == nil || h2 == nil {
+			continue
+		}
+		for k := 0; k < nBins; k++ {
+			noise[k] += 0.5 * dsp.Mag2(h2[k]-h1[k])
+		}
+		pairs++
+	}
+	for k := 0; k < nBins; k++ {
+		if pairs > 0 {
+			noise[k] /= float64(pairs)
+		}
+		if noise[k] < 1e-12 {
+			noise[k] = 1e-12
+		}
+	}
+	return noise
+}
+
 func estimateChannel(samples []float64, s *spec, start int, cfo float64) chanEst {
 	cfo = refineCFOFromKnown(samples, s, start, cfo)
-	base := removeCFO(samples[start:start+s.samples()], cfo)
 	knownH := map[int][]complex128{}
-	phase := make([]float64, s.totalSyms)
-	var noiseSum float64
-	nNoise := 0
 	for _, sym := range s.knownAt {
-		bins := symbolBins(base, 0, sym)
-		sign := knownSign(s, sym)
-		h := estimateKnownH(bins, sign)
+		h := knownHAt(samples, s, start, sym, cfo)
+		if sym >= preambleSyms {
+			h = smoothH(h)
+		}
 		knownH[sym] = h
-		c := corrKnown(bins, sign)
-		phase[sym] = math.Atan2(imag(c), real(c))
+	}
+	pre := make([]complex128, nBins)
+	for sym := 0; sym < preambleSyms; sym++ {
 		for k := 0; k < nBins; k++ {
-			x := knownBins[k] * complex(sign, 0)
-			e := bins[k] - h[k]*x
-			noiseSum += dsp.Mag2(e)
-			nNoise++
+			pre[k] += knownH[sym][k]
 		}
 	}
-	noise := 1e-6
-	if nNoise > 0 {
-		noise = noiseSum / float64(nNoise)
-		if noise < 1e-12 {
-			noise = 1e-12
-		}
+	inv := complex(1/float64(preambleSyms), 0)
+	for k := 0; k < nBins; k++ {
+		pre[k] *= inv
 	}
-	hAll := interpolateH(s, knownH)
-	// Remaining common phase: interpolate unwrapped known-symbol phases.
-	var knownPh []float64
-	var knownSym []int
-	for _, sym := range s.knownAt {
-		knownSym = append(knownSym, sym)
-		knownPh = append(knownPh, phase[sym])
-	}
-	for i := 1; i < len(knownPh); i++ {
-		for knownPh[i]-knownPh[i-1] > math.Pi {
-			knownPh[i] -= 2 * math.Pi
-		}
-		for knownPh[i]-knownPh[i-1] < -math.Pi {
-			knownPh[i] += 2 * math.Pi
-		}
-	}
-	fullPhase := make([]float64, s.totalSyms)
-	if len(knownSym) > 0 {
-		for sym := 0; sym < s.totalSyms; sym++ {
-			fullPhase[sym] = interpPhase(knownSym, knownPh, sym)
-		}
-	}
-	return chanEst{h: hAll, noise: noise, cfo: cfo, phase: fullPhase}
+	return chanEst{h: interpolateH(s, pre, knownH), noise: preambleNoise(knownH), cfo: cfo}
 }
 
-func interpPhase(syms []int, ph []float64, sym int) float64 {
-	if len(syms) == 0 {
-		return 0
-	}
-	if sym <= syms[0] {
-		return ph[0]
-	}
-	if sym >= syms[len(syms)-1] {
-		return ph[len(ph)-1]
-	}
-	for i := 0; i < len(syms)-1; i++ {
-		if sym >= syms[i] && sym <= syms[i+1] {
-			span := syms[i+1] - syms[i]
-			if span <= 0 {
-				return ph[i]
-			}
-			f := float64(sym-syms[i]) / float64(span)
-			return ph[i]*(1-f) + ph[i+1]*f
-		}
-	}
-	return ph[len(ph)-1]
-}
-
-func mmseEqualize(bins, h []complex128, noise float64) (eq []complex128, rel float64) {
+func mmseEqualize(bins, h []complex128, noise []float64) (eq []complex128, rel float64) {
 	eq = make([]complex128, nBins)
 	var rsum float64
 	for k := 0; k < nBins; k++ {
 		p := dsp.Mag2(h[k])
-		den := p + noise
+		nk := 1e-6
+		if k < len(noise) {
+			nk = noise[k]
+		}
+		den := p + nk
 		if den < 1e-18 {
 			continue
 		}
@@ -262,20 +277,36 @@ func mmseEqualize(bins, h []complex128, noise float64) (eq []complex128, rel flo
 	return eq, rsum / float64(nBins)
 }
 
-func softFromSC(s *spec, sc []complex128, rel float64) []float64 {
-	scale := 2.0 * rel
-	if scale < 1e-6 {
-		scale = 1e-6
+func postMMSESINR(rel float64) float64 {
+	if rel < 1e-6 {
+		rel = 1e-6
 	}
+	if rel > 0.999 {
+		rel = 0.999
+	}
+	sinr := rel / (1 - rel)
+	if sinr > 64 {
+		sinr = 64
+	}
+	return sinr
+}
+
+func softFromSC(s *spec, sc []complex128, rel float64) []float64 {
+	// Remove the MMSE gain bias, then weight by post-MMSE SINR.
+	if rel < 1e-6 {
+		rel = 1e-6
+	}
+	inv := 1 / rel
+	sinr := postMMSESINR(rel)
 	if s.bitsPerSym == 1 {
 		out := make([]float64, nBins)
 		for i, v := range sc {
-			out[i] = scale * real(v)
+			out[i] = 2 * real(v) * inv * sinr
 		}
 		return out
 	}
 	out := make([]float64, nBins*2)
-	q := scale * math.Sqrt2
+	q := math.Sqrt2 * sinr * inv
 	for i, v := range sc {
 		out[2*i] = q * real(v)
 		out[2*i+1] = q * imag(v)
@@ -283,62 +314,53 @@ func softFromSC(s *spec, sc []complex128, rel float64) []float64 {
 	return out
 }
 
-func demodSoft(samples []float64, s *spec, start int, cfo float64) ([]float64, chanEst) {
-	est := estimateChannel(samples, s, start, cfo)
-	base := removeCFO(samples[start:start+s.samples()], est.cfo)
-	resid := residualPhase(base, s, est)
-	soft := make([]float64, 0, s.positions*s.bitsPerSym)
-	for _, sym := range s.dataAt {
-		bins := symbolBins(base, 0, sym)
-		h := alignCommonPhase(est.h[sym], resid[sym])
-		eq, rel := mmseEqualize(bins, h, est.noise)
-		sc := idft9(eq)
-		soft = append(soft, softFromSC(s, sc, rel)...)
+func decideSC(s *spec, v complex128) complex128 {
+	if s.bitsPerSym == 1 {
+		if real(v) >= 0 {
+			return 1
+		}
+		return -1
 	}
-	return soft, est
+	re, im := 1.0, 1.0
+	if real(v) < 0 {
+		re = -1
+	}
+	if imag(v) < 0 {
+		im = -1
+	}
+	g := math.Sqrt2 / 2
+	return complex(re*g, im*g)
 }
 
-func alignCommonPhase(h []complex128, want float64) []complex128 {
+func correctCommonPhase(s *spec, sc []complex128) []complex128 {
 	var c complex128
-	for _, v := range h {
-		c += v
+	for _, v := range sc {
+		c += v * dsp.Conj(decideSC(s, v))
 	}
-	have := math.Atan2(imag(c), real(c))
-	rot := dsp.Expj(want - have)
-	out := make([]complex128, len(h))
-	for i, v := range h {
+	ph := math.Atan2(imag(c), real(c))
+	if math.Abs(ph) > 0.6 {
+		// A large jump is more likely a bad decision than residual phase.
+		return sc
+	}
+	rot := dsp.Expj(-ph)
+	out := make([]complex128, len(sc))
+	for i, v := range sc {
 		out[i] = v * rot
 	}
 	return out
 }
 
-func residualPhase(base []float64, s *spec, est chanEst) []float64 {
-	_ = est
-	knownSym := make([]int, 0, len(s.knownAt))
-	knownPh := make([]float64, 0, len(s.knownAt))
-	for _, sym := range s.knownAt {
+func demodSoft(samples []float64, s *spec, start int, cfo float64) ([]float64, chanEst) {
+	est := estimateChannel(samples, s, start, cfo)
+	base := removeCFO(samples[start:start+s.samples()], est.cfo)
+	soft := make([]float64, 0, s.positions*s.bitsPerSym)
+	for _, sym := range s.dataAt {
 		bins := symbolBins(base, 0, sym)
-		h := estimateKnownH(bins, knownSign(s, sym))
-		var c complex128
-		for _, v := range h {
-			c += v
-		}
-		knownSym = append(knownSym, sym)
-		knownPh = append(knownPh, math.Atan2(imag(c), real(c)))
+		eq, rel := mmseEqualize(bins, est.h[sym], est.noise)
+		sc := correctCommonPhase(s, idft9(eq))
+		soft = append(soft, softFromSC(s, sc, rel)...)
 	}
-	for i := 1; i < len(knownPh); i++ {
-		for knownPh[i]-knownPh[i-1] > math.Pi {
-			knownPh[i] -= 2 * math.Pi
-		}
-		for knownPh[i]-knownPh[i-1] < -math.Pi {
-			knownPh[i] += 2 * math.Pi
-		}
-	}
-	out := make([]float64, s.totalSyms)
-	for sym := 0; sym < s.totalSyms; sym++ {
-		out[sym] = interpPhase(knownSym, knownPh, sym)
-	}
-	return out
+	return soft, est
 }
 
 func estimateSNR(samples []float64, d Detection) (float64, bool) {
@@ -351,8 +373,8 @@ func estimateSNR(samples []float64, d Detection) (float64, bool) {
 	}
 	est := estimateChannel(samples, s, d.Start, d.FreqHz)
 	base := removeCFO(samples[d.Start:d.Start+s.samples()], est.cfo)
-	rows := make([][]complex128, 0, len(s.knownAt))
-	for _, sym := range s.knownAt {
+	rows := make([][]complex128, 0, preambleSyms)
+	for sym := 0; sym < preambleSyms; sym++ {
 		bins := symbolBins(base, 0, sym)
 		sign := knownSign(s, sym)
 		row := make([]complex128, nBins)

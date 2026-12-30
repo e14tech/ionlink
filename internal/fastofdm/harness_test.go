@@ -1,9 +1,11 @@
 package fastofdm
 
 import (
+	"encoding/csv"
 	"math"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/e14tech/ionlink/internal/channel"
@@ -214,6 +216,9 @@ func TestSweepOverrideParsing(t *testing.T) {
 		{"IONLINK_OFDM_TRIALS", "-3"},
 		{"IONLINK_OFDM_SNR_MIN", "NaN"},
 		{"IONLINK_OFDM_SNR_MAX", "+Inf"},
+		{"IONLINK_OFDM_THRESH", "0"},
+		{"IONLINK_OFDM_THRESH", "1.5"},
+		{"IONLINK_OFDM_THRESH", "NaN"},
 	}
 	for _, tc := range bad {
 		os.Unsetenv("IONLINK_OFDM_TYPES")
@@ -221,6 +226,7 @@ func TestSweepOverrideParsing(t *testing.T) {
 		os.Unsetenv("IONLINK_OFDM_TRIALS")
 		os.Unsetenv("IONLINK_OFDM_SNR_MIN")
 		os.Unsetenv("IONLINK_OFDM_SNR_MAX")
+		os.Unsetenv("IONLINK_OFDM_THRESH")
 		t.Setenv(tc.key, tc.val)
 		if _, err := parseSweepOverrides([]string{"F8", "OQ", "OB"}, []string{"awgn", "good", "moderate", "poor"}, 100, -14, 10, false); err == nil {
 			t.Fatalf("%s=%q should be rejected", tc.key, tc.val)
@@ -263,6 +269,54 @@ func tracesDiffer(a, b []float64) bool {
 		d += x * x
 	}
 	return d > 1e-12
+}
+
+func TestCSVOneFilledRowPerTrial(t *testing.T) {
+	dir := t.TempDir()
+	cfg := defaultSweep()
+	cfg.csvPrefix = filepath.Join(dir, "probe")
+	cfg.trials = 3
+	rows := [][]string{}
+	for trial := 0; trial < cfg.trials; trial++ {
+		for _, name := range []string{"F8", "OQ"} {
+			rows = append(rows, []string{
+				"timed", "awgn", itoa(trial), "0", "0", name, "0.0", name, "ok", "1200", "12.50", "false",
+			})
+		}
+	}
+	writeCSV(t, cfg, "timed_awgn_0", rows)
+	f, err := os.Open(cfg.csvPrefix + "_timed_awgn_0.csv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1+cfg.trials*2 {
+		t.Fatalf("CSV rows %d, want header plus %d", len(got), cfg.trials*2)
+	}
+	for i, row := range got[1:] {
+		if row[2] == "" || row[3] == "" || row[4] == "" || row[8] == "" || row[9] == "" || row[10] == "" {
+			t.Fatalf("CSV row %d is not filled: %v", i, row)
+		}
+	}
+}
+
+func itoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var b [12]byte
+	i := len(b)
+	n := v
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
 }
 
 func TestPairedUnitNoiseStream(t *testing.T) {

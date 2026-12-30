@@ -565,6 +565,136 @@ func TestCrossDecodeCleanFrames(t *testing.T) {
 	}
 }
 
+func TestDecimatedPreambleKeepsEnergy(t *testing.T) {
+	tmpl := mixDecimate(preambleAnalytic, slotCenterHz, coarseDecim)
+	var eDec, eFull float64
+	for _, v := range tmpl {
+		eDec += real(v)*real(v) + imag(v)*imag(v)
+	}
+	for _, v := range preambleAnalytic {
+		eFull += real(v)*real(v) + imag(v)*imag(v)
+	}
+	ratio := (eDec / float64(len(tmpl))) / (eFull / float64(len(preambleAnalytic)))
+	t.Logf("decimated preamble mean-power ratio %.3f", ratio)
+	if ratio < 0.80 {
+		t.Fatalf("decimated preamble kept only %.3f of its energy", ratio)
+	}
+}
+
+func TestTimedSearchAWGNFixedSeed(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	for _, typ := range AllTypes {
+		ok := 0
+		const n = 8
+		for i := 0; i < n; i++ {
+			pay := make([]byte, shortPayloadBits)
+			for j := range pay {
+				pay[j] = byte(rng.Intn(2))
+			}
+			cfo := -50 + rng.Float64()*100
+			audio, err := ModulateCFO(typ, pay, cfo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			noisy := append([]float64(nil), audio...)
+			addAWGN2500(noisy, 0, rng)
+			lead := 600 + rng.Intn(400)
+			buf := concatLead(make([]float64, lead), noisy)
+			got, err := SearchTimed(buf, typ, lead+rng.Intn(200)-100)
+			if err == nil && bitsEqual(got.Payload, pay) {
+				ok++
+			}
+		}
+		t.Logf("%s timed 0 dB AWGN decoded %d/%d", typ, ok, n)
+		if ok < 7 {
+			t.Fatalf("%s timed search decoded %d/%d, want nearly all", typ, ok, n)
+		}
+	}
+}
+
+func TestNoiseEstimateFactor(t *testing.T) {
+	pay := goldenShort()
+	for _, typ := range AllTypes {
+		audio, err := Modulate(typ, pay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, snr := range []float64{0, 6} {
+			noisy := append([]float64(nil), audio...)
+			addAWGN2500(noisy, snr, rand.New(rand.NewSource(9+int64(typ))))
+			est := estimateChannel(noisy, specOf(typ), 0, 0)
+			var estN float64
+			for _, v := range est.noise {
+				estN += v
+			}
+			estN /= float64(len(est.noise))
+			ref := referenceBinNoise(snr)
+			if ref <= 0 || estN/ref < 0.25 || estN/ref > 4 {
+				t.Fatalf("%s SNR %.0f noise estimate %.3f, reference %.3f", typ, snr, estN, ref)
+			}
+			t.Logf("%s SNR %.0f noise estimate %.3f reference %.3f ratio %.2f", typ, snr, estN, ref, estN/ref)
+		}
+	}
+}
+
+func referenceBinNoise(snr float64) float64 {
+	sigma := math.Sqrt(expectedNoisePower(nominalPwr, snr))
+	rng := rand.New(rand.NewSource(99))
+	var sum float64
+	const nwin = 32
+	for w := 0; w < nwin; w++ {
+		u := make([]complex128, fftSize)
+		for i := range u {
+			u[i] = complex(rng.NormFloat64()*sigma, 0)
+		}
+		// Local FFT to stay independent of the decoder.
+		freq := fftReal(u)
+		for k := 0; k < nBins; k++ {
+			x := knownBins[k]
+			y := freq[binLo+k] / x
+			sum += real(y)*real(y) + imag(y)*imag(y)
+		}
+	}
+	return sum / float64(nwin*nBins)
+}
+
+func TestCFORefineMultipathAndPhase(t *testing.T) {
+	pay := goldenShort()
+	for _, typ := range AllTypes {
+		audio, err := ModulateCFO(typ, pay, 21.5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delay := 24 // 2 ms
+		two := make([]float64, len(audio)+delay)
+		for i, v := range audio {
+			two[i] += v
+			two[i+delay] += 0.65 * v
+		}
+		est := estimateChannel(two, specOf(typ), 0, 20)
+		if math.Abs(est.cfo-21.5) > 1.5 {
+			t.Fatalf("%s two-path CFO %.2f, want ~21.5", typ, est.cfo)
+		}
+		got, err := DecodeAt(two, Detection{Type: typ, Start: 0, FreqHz: 20})
+		if err != nil || !bitsEqual(got.Payload, pay) {
+			t.Fatalf("%s two-path decode: %v", typ, err)
+		}
+
+		flipped := make([]float64, len(audio))
+		for i, v := range audio {
+			flipped[i] = -v
+		}
+		est = estimateChannel(flipped, specOf(typ), 0, 21.5)
+		if math.Abs(est.cfo-21.5) > 1.0 {
+			t.Fatalf("%s phase-inverted CFO %.2f, want ~21.5", typ, est.cfo)
+		}
+		got, err = DecodeAt(flipped, Detection{Type: typ, Start: 0, FreqHz: 21.5})
+		if err != nil || !bitsEqual(got.Payload, pay) {
+			t.Fatalf("%s phase-inverted decode: %v", typ, err)
+		}
+	}
+}
+
 func TestSearchTimedTypesTriesBoth(t *testing.T) {
 	pay := goldenShort()
 	audio, err := Modulate(TypeOB, pay)

@@ -179,6 +179,13 @@ func removeCFO(x []float64, cfoHz float64) []float64 {
 	return applyCFO(x, -cfoHz)
 }
 
+func fftReal(x []complex128) []complex128 {
+	freq := make([]complex128, fftSize)
+	copy(freq, x)
+	dsp.FFT(freq)
+	return freq
+}
+
 func fftBins(useful []float64) []complex128 {
 	freq := make([]complex128, fftSize)
 	for i := 0; i < fftSize && i < len(useful); i++ {
