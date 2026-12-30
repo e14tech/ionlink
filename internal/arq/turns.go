@@ -516,6 +516,7 @@ func (e *Engine) maybeListenerDISC() {
 	}
 	if e.rxLockHolding() {
 		e.discQuietSamp = e.samplesNow()
+		e.discJitterOn = false
 		return
 	}
 	if e.discQuietSamp == 0 {

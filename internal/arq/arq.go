@@ -211,6 +211,7 @@ type Engine struct {
 	rxBurstList     []byte
 	rxBurstHeld     map[byte]bool
 	rxFirstLock     int64
+	rxFirstLockOK   bool
 	rxPendSoft      []softPend
 	decodeFrameEnd  int64
 	rxLockAbs       int64 // absolute receive-sample start of the current lock's chirp
@@ -526,6 +527,7 @@ func (e *Engine) resetSessionFields() {
 	e.rxBurstGear = -1
 	e.decodeFrameEnd = 0
 	e.rxFirstLock = 0
+	e.rxFirstLockOK = false
 	e.rxFirstExpect = 0
 	e.staleCtrl = false
 	e.rxCtrlFail = 0
@@ -874,7 +876,7 @@ func (e *Engine) PullTX() []float64 {
 			e.maybeIdleStatus()
 			e.maybeIdleHangup()
 		}
-		if e.discWanted && e.state == StateConnected && e.turn == turnListener && !e.rxLockHolding() && !e.rxOpen {
+		if e.discWanted && e.state == StateConnected && e.turn == turnListener && !e.rxOpen {
 			e.maybeListenerDISC()
 		}
 	}
@@ -1578,6 +1580,7 @@ func (e *Engine) consumeRX() {
 					if ready2 && dec2.OK {
 						dec, need, ready = dec2, need2, ready2
 						peak = r.Offset
+						e.rxLockAbs = e.rxBufStart() + int64(r.Offset)
 					}
 				}
 			}
