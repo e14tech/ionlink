@@ -285,6 +285,63 @@ func TestSNR500InBandCarrierPositions(t *testing.T) {
 	}
 }
 
+func TestSNR500CarrierWithCFO(t *testing.T) {
+	lead := snrLeadSamples()
+	clean, start, span := makeChirpBuf(500, false, lead, 600)
+	p := chirpMeanPower(clean, start, span)
+	// Carrier 8 dB below the chirp: power ratio 10^-0.8, amplitude sqrt(2P).
+	amp := math.Sqrt(2 * p * math.Pow(10, -0.8))
+	for _, cfo := range []float64{-50, 50} {
+		buf := append([]float64(nil), clean...)
+		shifted := channelShift(buf, cfo)
+		addAWGN2500(shifted, p, 10, rand.New(rand.NewSource(80)))
+		addCarriers(shifted, []float64{1640}, amp)
+		r := Detect(shifted, 0.10)
+		if !r.Found {
+			t.Fatalf("cfo %.0f: not detected", cfo)
+		}
+		if absInt(r.Offset-start) > 24 {
+			t.Fatalf("cfo %.0f: offset %d want %d", cfo, r.Offset, start)
+		}
+		if !r.SNRValid {
+			t.Fatalf("cfo %.0f: SNR invalid est %.2f", cfo, r.SNRDb)
+		}
+		if math.Abs(r.SNRDb-10) > 1 {
+			t.Fatalf("cfo %.0f: estimate %.2f, want within 1 dB of 10", cfo, r.SNRDb)
+		}
+	}
+}
+
+func channelShift(x []float64, cfo float64) []float64 {
+	return ApplyCFOCorrection(x, -cfo)
+}
+
+func TestSNRHalfChirpEnergyInvalidKeepsSavedNoise(t *testing.T) {
+	lead := snrLeadSamples()
+	buf, start, _ := makeChirpBuf(500, false, lead, 600)
+	p := chirpMeanPower(buf, start, proto.ChirpSamples)
+	addAWGN2500(buf, p, 10, rand.New(rand.NewSource(19)))
+	bp := dsp.RXBandpass(buf)
+	saved, ok := snrMeasureInBand(bp[start-snrNeedBefore:start-snrGuardSamples], 500)
+	if !ok {
+		t.Fatal("need a valid pre-burst measurement")
+	}
+	// Exclude most of the 500 Hz signal band so less than half the chirp
+	// energy remains in the kept bins.
+	saved.nCarriers = 1
+	saved.carriers[0] = snrHzRange{lo: 1200, hi: 1680}
+	r := DetectInsideBurst(buf, 0.10, saved)
+	if !r.Found {
+		t.Fatal("frame should still detect")
+	}
+	if r.SNRValid {
+		t.Fatalf("less than half chirp energy should be invalid, est %.2f", r.SNRDb)
+	}
+	if !r.PreBurstNoise.Valid() {
+		t.Fatal("saved pre-burst noise should be kept")
+	}
+}
+
 func TestSNRCarrierExclusionWidthAndRepeatable(t *testing.T) {
 	lead := snrLeadSamples()
 	clean, start, span := makeChirpBuf(500, false, lead, 600)

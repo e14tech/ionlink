@@ -459,9 +459,11 @@ func snrSavedRanges(saved PreBurstNoise) (blocks, carriers []snrHzRange) {
 	return blocks, carriers
 }
 
+const snrChirpCacheMax = 64
+
 type snrChirpKey struct {
 	bw, span, n int
-	cfoDeci     int
+	cfoHz       int
 }
 
 var (
@@ -469,8 +471,13 @@ var (
 	snrChirpCache = map[snrChirpKey]snrSpectrum{}
 )
 
+func snrQuantizeCFO(cfo float64) float64 {
+	return 5 * math.Round(cfo/5)
+}
+
 func snrReferenceChirp(bw, span, nfft int, cfo float64) snrSpectrum {
-	key := snrChirpKey{bw: bw, span: span, n: nfft, cfoDeci: int(math.Round(cfo * 10))}
+	cfo = snrQuantizeCFO(cfo)
+	key := snrChirpKey{bw: bw, span: span, n: nfft, cfoHz: int(cfo)}
 	snrChirpMu.Lock()
 	if sp, ok := snrChirpCache[key]; ok {
 		snrChirpMu.Unlock()
@@ -484,13 +491,18 @@ func snrReferenceChirp(bw, span, nfft int, cfo float64) snrSpectrum {
 		chirp = PreambleBW(1, bw)
 	}
 	if cfo != 0 {
-		chirp = ApplyCFOCorrection(chirp, cfo)
+		// ApplyCFOCorrection removes an offset, so negate the detected CFO
+		// to move the reference the same way as the received chirp.
+		chirp = ApplyCFOCorrection(chirp, -cfo)
 	}
 	if len(chirp) > span {
 		chirp = chirp[:span]
 	}
 	sp := snrOneSidedDensity(chirp)
 	snrChirpMu.Lock()
+	if len(snrChirpCache) >= snrChirpCacheMax {
+		snrChirpCache = map[snrChirpKey]snrSpectrum{}
+	}
 	snrChirpCache[key] = sp
 	snrChirpMu.Unlock()
 	return sp
@@ -527,7 +539,7 @@ func snrIntegrateSignal(sp snrSpectrum, bw, span int, cfo float64, blocks []snrH
 		}
 	}
 	if len(cand) == 0 {
-		return 0, false, true
+		return 0, false, false
 	}
 	var kept []int
 	for _, k := range cand {
@@ -538,7 +550,7 @@ func snrIntegrateSignal(sp snrSpectrum, bw, span int, cfo float64, blocks []snrH
 		kept = append(kept, k)
 	}
 	if len(kept) == 0 {
-		return 0, false, true
+		return 0, false, false
 	}
 	var power float64
 	for _, k := range kept {
@@ -548,8 +560,9 @@ func snrIntegrateSignal(sp snrSpectrum, bw, span int, cfo float64, blocks []snrH
 	signal = power - noiseDens*bwMeas
 	if len(kept) < len(cand) {
 		if bw == 500 {
-			// Hann weighting concentrates 500 Hz chirp energy mid-band, so
-			// restore the excluded energy from a CFO-shifted reference chirp.
+			// Hann weighting puts 500 Hz chirp energy toward the top of the
+			// band, where the up and down chirps meet. Restore excluded
+			// energy from a CFO-shifted reference chirp.
 			ref := snrReferenceChirp(bw, span, sp.n, cfo)
 			before := snrChirpEnergy(ref, cand)
 			remain := snrChirpEnergy(ref, kept)
