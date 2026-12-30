@@ -1,7 +1,7 @@
 # IonLink v0.7.0 On-Air Format (slow FSK control frames)
 
 Audio: 12,000 Hz mono. All bit fields MSB-first; bit 0 is sent first.
-This document covers the slow FSK control frames. Data frames and the medium and fast control speeds are specified separately.
+This document covers the slow FSK control frames. The gear L data frame is specified at the end. Medium and fast control speeds are specified separately.
 
 ## Physical layer
 16-FSK, 16 tones, 384 samples/symbol (32 ms), continuous phase, constant envelope, no postamble.
@@ -72,3 +72,61 @@ SNR is referenced to a 2500 Hz noise bandwidth: `10 log10(mean signal power / no
 Each symbol's 16 tone energies are divided by the hybrid noise estimate already used for LLR weighting: the larger of that symbol's 8-lowest-bin estimate and the frame median. One tone SNR `g` is estimated from the sync symbols as `sum(e_known) / sum(mean of the other tones) - 1`, then clamped to `[0.5, 20]`. Tone log-likelihoods are `log I0(2*sqrt(g*e_k))`. The demapper forms extrinsic bit LLRs by exact log-sum-exp over the Gray-mapped tones, using the a-priori log-probabilities of the other three bits. Those LLRs are deinterleaved and the repeated copies are summed. An exact log-MAP BCJR decoder for the same K=7 code, starting and ending in state 0 with the tail bits forced to 0, returns hard information bits and coded-bit a-posteriori LLRs clipped to `±50`. The prior fed back to one copy of a coded bit is that coded-bit posterior minus the copy's own demapper output, clipped to `±18` and multiplied by `0.75`. Up to 6 passes run, stopping at the first CRC pass.
 
 Each extra pass gives noise another chance to pass CRC-16 (short) or CRC-24 (long). Callers that accept frames from timed search, where CRC is the only gate, must require the expected session ID. This package does not apply that session filter.
+
+## Gear L data frame (wire code 0)
+The standalone `internal/gearl` package implements this frame. There is no outer header; gear L is identified by its sync pattern. Always a single-frame burst.
+
+### Physical layer
+32-FSK, 32 tones, 768 samples/symbol (64 ms), 5 bits per symbol, continuous phase, constant envelope, no postamble.
+Tone k (0..31) is at 1250 + (k + 0.5) * 15.625 Hz.
+289 symbols, 221,952 samples, 18.4960 s.
+
+Sync is 58 symbols in five groups. Positions are zero-based and inclusive. Sync tones are transmitted tone indices; Gray mapping is not applied to sync.
+
+| Group | Positions | Tones |
+|---|---|---|
+| 1 | 0-11 | 10 25 9 1 13 22 7 28 16 29 2 21 |
+| 2 | 66-77 | 31 10 4 15 2 0 17 31 27 10 18 23 |
+| 3 | 139-150 | 23 15 7 1 22 8 11 30 2 30 16 24 |
+| 4 | 212-222 | 28 22 11 17 30 6 1 13 9 27 21 |
+| 5 | 278-288 | 8 31 0 25 16 0 23 20 15 5 12 |
+
+The 231 data positions, in order: 12-65, 78-138, 151-211, 223-277. Sync tones are fixed for every session and are not scrambled.
+
+CPFSK matches the slow control frames: a 4 ms raised-cosine frequency ramp centred on each symbol boundary, continuous phase, 2 ms raised-cosine amplitude fades at the frame edges, peak amplitude `0.20 * sqrt(2)`.
+
+### Inner header, payload and CRC-32C
+The information block is always 36 bytes = 288 bits:
+- Byte 0: bit 7 = COMP (1 = compressed); bits 6..0 = 0x01 (DATA).
+- Byte 1: session. Byte 2: seq.
+- Byte 3: bits 7..6 = 0; bits 5..0 = payload byte length L (0..27).
+- Byte 4: 0x00.
+- Bytes 5 .. 5+L-1: payload.
+- Bytes 5+L .. 8+L: CRC-32C, big-endian, covering bytes 0 .. 4+L.
+- Bytes 9+L .. 35: zero padding.
+
+CRC-32C is Castagnoli, polynomial 0x1EDC6F41. "123456789" gives 0xE3069283. The modem packs and unpacks these bytes and does not interpret COMP, session or seq. On receive, a length above 27 counts as a failed CRC. Nonzero padding is ignored. If the CRC passes but the type is not 0x01 or any reserved bit is set, the frame is returned with `Reserved` set and no payload.
+
+### Coding chain
+1. 288 information bits, MSB-first within each byte.
+2. Convolutional encode K=7, R=1/4, 6 zero tail bits: 294 steps, 1,176 mother bits. Generators octal 0171, 0165, 0153, 0133.
+3. Additive scrambler `x^15 + x^14 + 1`, seed 0x4A80, reset every frame. Applied to the mother bits before puncturing. First 64 bits: `0000001111110110000010000011010000110000101110001010001110010011`.
+4. Puncture to 1,155 coded bits: keep all g0 and g3; keep 567 of the 588 g1/g2 bits chosen by `pos = (j * 588 + 294) / 567`. The 21 punctured positions are 13, 41, 69, ..., 573. Emit in step order: g0, then g1 if kept, then g2 if kept, then g3.
+5. Interleave `ilv[(i * 713) % 1155] = coded[i]`.
+6. 5 bits per data symbol, MSB first. Gray map `tone = v ^ (v >> 1)`.
+
+On receive, after depuncturing, LLRs are negated wherever the scrambler bit is 1. Positive LLR means bit 0.
+
+### Detection and decoding
+Idle sync score is the mean, over the 58 sync symbols, of the expected tone's energy divided by the sum of the 32 tone energies. A silent symbol scores 0. Suggested idle threshold: 0.058.
+
+Batch detection uses a coarse grid of 64 samples and -60..+60 Hz in 2.5 Hz steps, keeps local maxima at or above the threshold, then refines ±32 samples in steps of 8, ±1.25 Hz in steps of 0.25 Hz, and ±7 samples in steps of 1. Peaks within ±144 symbols of a stronger peak are suppressed. At most 8 candidates are decoded. A candidate is kept only if CRC-32C passes.
+
+Timed search looks ±0.5 s around an expected start, takes the best candidate without the idle threshold, and lets CRC decide.
+
+`DecodeAt` runs plain soft Viterbi first. Only if that CRC fails does it run the iterative BICM-ID fallback, reusing the rate-1/4 BCJR decoder. Hybrid noise scaling uses the 16 weakest of 32 tones. Feedback is descrambled before the decoder and rescrambled afterwards. There are no repeated copies, so the prior is the extrinsic decoder output for that coded bit, clipped to ±18 and damped by 0.75, for up to 6 passes. A frame recovered this way is returned with `Iterative` set. `Options.DisableIterative` skips the fallback for that call.
+
+### Calibrated SNR estimate
+Same method as the slow control frames, with a periodic Hann window over each 768-sample symbol and a bin bandwidth of 1.5 × 15.625 = 23.4375 Hz, referenced to 2500 Hz. Sync symbols are used before decode; all symbols regenerated from the decoded block are used after a successful decode.
+
+Opt-in sweeps: `IONLINK_FSK_SWEEP=1 go test ./internal/gearl/ -run Sweep -v -timeout 60m`.
