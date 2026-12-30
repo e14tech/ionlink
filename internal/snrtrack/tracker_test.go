@@ -649,6 +649,27 @@ func TestChooseCacheExpiryAndBandwidth(t *testing.T) {
 	}
 }
 
+func TestControlDownshiftAfterDataExpiry(t *testing.T) {
+	ladder := []Gear{
+		{Name: "slow", MinDB: -5, BW2300: true},
+		{Name: "mid", MinDB: 4, BW2300: true},
+		{Name: "fast", MinDB: 12, BW2300: true},
+	}
+	cfg := DefaultConfig()
+	cfg.MaxAge = 50
+	tr := mustTracker(t, cfg)
+	tr.AddBurst(burstSNR(10, true, 16, 16, 16, 16, 16, 16, 16, 16))
+	ch := tr.Choose(ladder, 2300, "fast", 10)
+	if !ch.Valid || ch.Gear.Name != "fast" {
+		t.Fatalf("setup gear: %+v", ch)
+	}
+	tr.AddControl(0, true, 70)
+	ch = tr.Choose(ladder, 2300, "fast", 70)
+	if !ch.Valid || ch.Gear.Name != "slow" {
+		t.Fatalf("expired data plus lower control should step down: %+v", ch)
+	}
+}
+
 func TestAddBurstCopiesInput(t *testing.T) {
 	tr := mustTracker(t, DefaultConfig())
 	b := burstSNR(10, true, 5, 5, 5)

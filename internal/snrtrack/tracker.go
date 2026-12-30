@@ -443,6 +443,11 @@ func (t *Tracker) recoveryActive(now int64) bool {
 
 func (t *Tracker) allowDownshift(cur Gear, now int64) bool {
 	t.expire(now)
+	if len(t.bursts) == 0 {
+		// Control-only summaries have no block readings to apply the
+		// two-low-block rule. A lower control estimate may step down.
+		return true
+	}
 	low := 0
 	subst := false
 	for _, b := range t.bursts {
