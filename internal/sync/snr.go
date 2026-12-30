@@ -213,7 +213,7 @@ func snrBlockMedians(sp snrSpectrum, lo, hi, width float64) []snrBlock {
 	return out
 }
 
-func snrGapSlice(samples []float64, start int) ([]float64, bool) {
+func snrGapSlice(samples, raw []float64, start, span int) ([]float64, bool) {
 	if start < snrNeedBefore || start > len(samples) {
 		return nil, false
 	}
@@ -221,15 +221,44 @@ func snrGapSlice(samples []float64, start int) ([]float64, bool) {
 	if len(gap) != snrGapSamples {
 		return nil, false
 	}
+	// Digital silence is identified on the unfiltered input when it is
+	// available. RXBandpass leakage can lift a zero gap slightly, but the
+	// original samples stay exactly zero.
+	if len(raw) >= start {
+		rawGap := raw[start-snrNeedBefore : start-snrGuardSamples]
+		silent := true
+		for _, v := range rawGap {
+			if v != 0 {
+				silent = false
+				break
+			}
+		}
+		if silent {
+			return nil, false
+		}
+	}
 	var e float64
 	for _, v := range gap {
 		e += v * v
 	}
-	// Digital silence and zero padding stay near zero even after RXBandpass
-	// leakage from the following chirp. A live HF noise floor sits higher.
-	rms := math.Sqrt(e / float64(len(gap)))
-	if e <= 0 || rms < 5e-4 {
+	if e <= 0 {
 		return nil, false
+	}
+	gapRMS := math.Sqrt(e / float64(len(gap)))
+	if span <= 0 {
+		span = proto.ChirpSamples
+	}
+	if start+span <= len(samples) {
+		var chirpE float64
+		for _, v := range samples[start : start+span] {
+			chirpE += v * v
+		}
+		chirpRMS := math.Sqrt(chirpE / float64(span))
+		// About 70 dB below the chirp is digital silence plus filter leakage,
+		// independent of sound-card gain.
+		if chirpRMS > 0 && gapRMS < chirpRMS*3.1622776601683795e-4 {
+			return nil, false
+		}
 	}
 	return gap, true
 }
@@ -516,7 +545,7 @@ func snrSidebandNoise(pre snrSpectrum, refBoost float64, haveBoost bool) (noise 
 
 // snrFromPreambleSpectrum estimates SNR from a bandpassed buffer.
 // samples must already have passed through dsp.RXBandpass.
-func snrFromPreambleSpectrum(samples []float64, start, bw, span int, opt snrOpts) snrEstimate {
+func snrFromPreambleSpectrum(samples, raw []float64, start, bw, span int, opt snrOpts) snrEstimate {
 	out := snrEstimate{db: snrFloorDB}
 	if span <= 0 {
 		span = proto.ChirpSamples
@@ -530,10 +559,15 @@ func snrFromPreambleSpectrum(samples []float64, start, bw, span int, opt snrOpts
 		return out
 	}
 
+	savedOK := opt.saved.valid && (opt.saved.bw == 0 || opt.saved.bw == bw)
+	if opt.insideBurst && opt.saved.valid && opt.saved.bw != 0 && opt.saved.bw != bw {
+		savedOK = false
+	}
+
 	var gap []float64
 	gapOK := false
 	if !opt.insideBurst {
-		gap, gapOK = snrGapSlice(samples, start)
+		gap, gapOK = snrGapSlice(samples, raw, start, span)
 	}
 
 	var saved PreBurstNoise
@@ -550,12 +584,12 @@ func snrFromPreambleSpectrum(samples []float64, start, bw, span int, opt snrOpts
 		if m, ok := snrInBandMedian(gap, bw); ok {
 			preMed, havePreMed = m, true
 		}
-	} else if opt.insideBurst && opt.saved.valid {
+	} else if opt.insideBurst && savedOK {
 		preMed, havePreMed = opt.saved.density, opt.saved.density > 0
 		saved = opt.saved
 	}
 
-	useSaved := opt.insideBurst && opt.saved.valid
+	useSaved := opt.insideBurst && savedOK
 	inBandNoise := PreBurstNoise{}
 	haveInBand := false
 	if useSaved {
@@ -642,7 +676,7 @@ func snrCompatibilityFallback(pre snrSpectrum, bw int) (float64, bool) {
 	return db, false
 }
 
-func applySNR(r *Result, samples []float64, opt snrOpts) {
+func applySNR(r *Result, samples, raw []float64, opt snrOpts) {
 	if r == nil || !r.Found {
 		return
 	}
@@ -650,7 +684,7 @@ func applySNR(r *Result, samples []float64, opt snrOpts) {
 	if r.Double {
 		span = proto.CtrlChirpSamples
 	}
-	est := snrFromPreambleSpectrum(samples, r.Offset, r.BW, span, opt)
+	est := snrFromPreambleSpectrum(samples, raw, r.Offset, r.BW, span, opt)
 	r.SNRDb = est.db
 	r.SNRValid = est.valid
 	r.PreBurstNoise = est.saved

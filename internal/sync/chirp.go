@@ -635,8 +635,9 @@ func detectSNR(samples []float64, minPeak float64, opt snrOpts) Result {
 	}
 	// Bandpass first so DC offset or 60 Hz hum on a muted mic cannot bypass
 	// the silence floor. The floor stays at −80 dBFS so a −58 dBFS IC-7410
-	// USB-D noise floor still detects. DetectCandidates calls Detect, so it
-	// inherits this RXBandpass + post-bandpass RMS guard.
+	// USB-D noise floor still detects. detectCandidatesSNR uses detectSNR, so
+	// it inherits this RXBandpass + post-bandpass RMS guard.
+	raw := samples
 	samples = dsp.RXBandpass(samples)
 	if dsp.RMS(samples) < dsp.RXSilenceRMS() {
 		return Result{}
@@ -667,8 +668,8 @@ func detectSNR(samples []float64, minPeak float64, opt snrOpts) Result {
 		// threshold keeps a noise prefix from locking.
 		best = retryCFO(samples, minPeak, best, true)
 	}
-	applySNR(&best, samples, opt)
-	if opt.insideBurst && opt.saved.valid {
+	applySNR(&best, samples, raw, opt)
+	if opt.insideBurst && opt.saved.valid && (opt.saved.bw == 0 || opt.saved.bw == best.BW) {
 		best.PreBurstNoise = opt.saved
 	}
 	return best
@@ -997,8 +998,8 @@ func detectCandidatesSNR(samples []float64, minPeak float64, maxN int, opt snrOp
 		r.Offset += base
 		if base > 0 {
 			full := dsp.RXBandpass(samples)
-			applySNR(&r, full, opt)
-			if opt.insideBurst && opt.saved.valid {
+			applySNR(&r, full, samples, opt)
+			if opt.insideBurst && opt.saved.valid && (opt.saved.bw == 0 || opt.saved.bw == r.BW) {
 				r.PreBurstNoise = opt.saved
 			}
 		}

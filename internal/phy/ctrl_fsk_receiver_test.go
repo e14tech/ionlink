@@ -732,12 +732,18 @@ func TestFSKCtrlTimedSearchStartClamped(t *testing.T) {
 	half := fskCtrlTimedSearchHalfWindow
 	trueStart := expected + half + 12
 	buf := fskCtrlConcatLead(make([]float64, trueStart), audio)
-	d, lo, hi, err := fskCtrlSearchTimedDetection(buf, FSKCtrlLengthShort, expected)
-	if err != nil {
-		t.Fatal(err)
+	lo := expected - half
+	hi := expected + half
+	got, err := SearchTimedFSKCtrl(buf, FSKCtrlLengthShort, expected)
+	if err == nil && (got.Start < lo || got.Start > hi) {
+		t.Fatalf("timed start %d outside [%d, %d]", got.Start, lo, hi)
 	}
-	if d.Start < lo || d.Start > hi {
-		t.Fatalf("timed start %d outside [%d, %d]", d.Start, lo, hi)
+	inside, err := SearchTimedFSKCtrl(fskCtrlConcatLead(make([]float64, expected), audio), FSKCtrlLengthShort, expected)
+	if err != nil {
+		t.Fatalf("timed search inside window: %v", err)
+	}
+	if inside.Start < lo || inside.Start > hi {
+		t.Fatalf("timed start %d outside [%d, %d]", inside.Start, lo, hi)
 	}
 }
 

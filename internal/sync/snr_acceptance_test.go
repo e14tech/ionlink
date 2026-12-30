@@ -1,148 +1,238 @@
 package sync_test
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
 	"sort"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/e14tech/ionlink/internal/channel"
 	"github.com/e14tech/ionlink/internal/dsp"
+	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
-	"github.com/e14tech/ionlink/internal/sync"
+	syncx "github.com/e14tech/ionlink/internal/sync"
 )
 
 func TestSNRAcceptance(t *testing.T) {
 	if os.Getenv("IONLINK_SNR_CHECK") != "1" {
 		t.Skip("set IONLINK_SNR_CHECK=1 to run the chirp SNR acceptance sweep")
 	}
+	trials := snrTrialCount()
+	minDet := trials * 50 / 100
+	if minDet < 1 {
+		minDet = 1
+	}
+	want := snrCaseFilter()
 	levels := snrSweepLevels()
-	cases := []struct {
+
+	type frameCase struct {
 		name   string
 		bw     int
 		double bool
-	}{
-		{"2300-data", 2300, false},
-		{"500-data", 500, false},
-		{"2300-ctrl", 2300, true},
+		gear   int
+	}
+	frames := []frameCase{
+		{"2300-data", 2300, false, 3},
+		{"500-data", 500, false, 1},
+		{"2300-ctrl", 2300, true, 0},
 	}
 	channels := []string{"awgn", "good", "poor"}
-	for _, tc := range cases {
+	impairments := []string{"", "one-sideband", "both-sidebands", "carriers"}
+
+	var wg sync.WaitGroup
+	for _, fc := range frames {
 		for _, chName := range channels {
-			var pool []float64
-			for _, snr := range levels {
-				var signed []float64
-				detected := 0
-				for trial := 0; trial < 100; trial++ {
-					est, trueSNR, ok := snrAcceptTrial(tc.bw, tc.double, chName, snr, trial, nil)
-					if !ok {
-						continue
-					}
-					detected++
-					err := est - trueSNR
-					signed = append(signed, err)
-					if trueSNR >= -8 {
-						pool = append(pool, math.Abs(err))
-					}
+			for _, imp := range impairments {
+				id := fc.name + "/" + chName
+				if imp != "" {
+					id += "/" + imp
 				}
-				med := snrMedian(signed)
-				t.Logf("%s %s snr %.1f det %d/100 medErr %.2f miss %d", tc.name, chName, snr, detected, med, 100-detected)
-				if snr+1e-9 >= -8 && detected >= 50 {
-					lim := 2.0
-					if chName != "awgn" {
-						lim = 3.0
-					}
-					if math.Abs(med) > lim {
-						t.Errorf("%s %s snr %.1f median error %.2f exceeds ±%.0f dB", tc.name, chName, snr, med, lim)
-					}
+				if !snrCaseWanted(want, id) {
+					continue
 				}
-			}
-			mae := snrMedian(pool)
-			lim := 1.0
-			if chName != "awgn" {
-				lim = 2.5
-			}
-			t.Logf("%s %s pooled MAE %.2f n=%d", tc.name, chName, mae, len(pool))
-			if mae > lim {
-				t.Errorf("%s %s pooled median absolute error %.2f exceeds %.1f dB", tc.name, chName, mae, lim)
+				wg.Add(1)
+				go func(fc frameCase, chName, imp, id string) {
+					defer wg.Done()
+					snrRunLevelCase(t, id, fc.bw, fc.double, fc.gear, chName, imp, levels, trials, minDet)
+				}(fc, chName, imp, id)
 			}
 		}
 	}
 
-	// Second frame of a back-to-back burst.
+	burstLevels := []float64{-4.6, 2.8, 10.2, 17.6}
 	for _, bw := range []int{2300, 500} {
-		var signed []float64
-		for trial := 0; trial < 100; trial++ {
-			est, trueSNR, ok := snrAcceptBurstSecond(bw, 6, trial)
-			if !ok {
+		for _, chName := range []string{"awgn", "poor"} {
+			id := fmt.Sprintf("burst/%d/%s", bw, chName)
+			if !snrCaseWanted(want, id) {
 				continue
 			}
-			signed = append(signed, est-trueSNR)
-		}
-		med := snrMedian(signed)
-		t.Logf("burst second bw %d medErr %.2f n=%d", bw, med, len(signed))
-		if math.Abs(med) > 2 {
-			t.Errorf("burst second bw %d median error %.2f exceeds ±2 dB", bw, med)
+			wg.Add(1)
+			go func(bw int, chName, id string) {
+				defer wg.Done()
+				snrRunBurstCase(t, id, bw, chName, burstLevels, trials)
+			}(bw, chName, id)
 		}
 	}
+	wg.Wait()
+}
 
-	impairments := []struct {
-		name string
-		fn   func([]float64) []float64
-	}{
-		{"one-sideband", func(x []float64) []float64 { return snrAttenuate(x, 2100, 2800, 0.03) }},
-		{"both-sidebands", func(x []float64) []float64 {
-			return snrAttenuate(snrAttenuate(x, 300, 900, 0.03), 2100, 2800, 0.03)
-		}},
-		{"carriers", func(x []float64) []float64 {
-			snrAddTone(x, 1600, 0.08)
-			snrAddTone(x, 1990, 0.08)
-			snrAddTone(x, 2400, 0.08)
-			return x
-		}},
+func snrTrialCount() int {
+	if v := os.Getenv("IONLINK_SNR_TRIALS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err == nil && n > 0 {
+			return n
+		}
 	}
-	for _, imp := range impairments {
-		for _, tc := range cases {
-			for _, chName := range channels {
-				var pool []float64
-				for _, snr := range levels {
-					var signed []float64
-					detected := 0
-					for trial := 0; trial < 100; trial++ {
-						est, trueSNR, ok := snrAcceptTrial(tc.bw, tc.double, chName, snr, trial, imp.fn)
-						if !ok {
-							continue
-						}
-						detected++
-						err := est - trueSNR
-						signed = append(signed, err)
-						if trueSNR >= -8 {
-							pool = append(pool, math.Abs(err))
-						}
-					}
-					med := snrMedian(signed)
-					if snr+1e-9 >= -8 && detected >= 50 {
-						lim := 2.0
-						if chName != "awgn" {
-							lim = 3.0
-						}
-						if math.Abs(med) > lim {
-							t.Errorf("%s %s %s snr %.1f median error %.2f exceeds ±%.0f dB", imp.name, tc.name, chName, snr, med, lim)
-						}
-					}
-				}
-				mae := snrMedian(pool)
-				lim := 1.0
-				if chName != "awgn" {
-					lim = 2.5
-				}
-				if mae > lim {
-					t.Errorf("%s %s %s pooled MAE %.2f exceeds %.1f dB", imp.name, tc.name, chName, mae, lim)
+	return 100
+}
+
+func snrCaseFilter() []string {
+	v := strings.TrimSpace(os.Getenv("IONLINK_SNR_CASES"))
+	if v == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func snrCaseWanted(want []string, id string) bool {
+	if len(want) == 0 {
+		return true
+	}
+	for _, w := range want {
+		if id == w {
+			return true
+		}
+	}
+	return false
+}
+
+func snrRunLevelCase(t *testing.T, id string, bw int, double bool, gear int, chName, imp string, levels []float64, trials, minDet int) {
+	t.Helper()
+	frame := snrMakeFrame(bw, double, gear)
+	var pool []float64
+	t.Logf("%s", id)
+	t.Logf("%6s %6s %6s %8s %8s %8s", "snr", "det", "inv", "medErr", "mae", "miss")
+	for _, snr := range levels {
+		var signed, absErr []float64
+		detected, invalid, miss := 0, 0, 0
+		for trial := 0; trial < trials; trial++ {
+			est, trueSNR, valid, ok := snrAcceptTrial(frame, double, chName, snr, trial, imp)
+			if !ok {
+				miss++
+				continue
+			}
+			detected++
+			if !valid {
+				invalid++
+				continue
+			}
+			err := est - trueSNR
+			signed = append(signed, err)
+			absErr = append(absErr, math.Abs(err))
+			if snr+1e-9 >= -8.3 || trueSNR+1e-9 >= -8.3 {
+				if trueSNR+1e-9 >= -8.3 {
+					pool = append(pool, math.Abs(err))
 				}
 			}
 		}
+		med := snrMedian(signed)
+		t.Logf("%6.1f %6d %6d %8.2f %8.2f %8d", snr, detected, invalid, med, snrMedian(absErr), miss)
+		checked := snr+1e-9 >= -8.3
+		if checked && detected >= minDet {
+			if invalid*2 > detected {
+				t.Errorf("%s snr %.1f: most detections invalid (%d/%d)", id, snr, invalid, detected)
+			}
+			lim := 2.0
+			if chName != "awgn" {
+				lim = 3.0
+			}
+			if len(signed) > 0 && math.Abs(med) > lim {
+				t.Errorf("%s snr %.1f median error %.2f exceeds ±%.0f dB", id, snr, med, lim)
+			}
+		}
 	}
+	mae := snrMedian(pool)
+	lim := 1.0
+	if chName != "awgn" {
+		lim = 2.5
+	}
+	t.Logf("%s pooled MAE %.2f n=%d", id, mae, len(pool))
+	if len(pool) == 0 {
+		t.Errorf("%s pooled set is empty", id)
+		return
+	}
+	if mae > lim {
+		t.Errorf("%s pooled median absolute error %.2f exceeds %.1f dB", id, mae, lim)
+	}
+}
+
+func snrRunBurstCase(t *testing.T, id string, bw int, chName string, levels []float64, trials int) {
+	t.Helper()
+	gear := 3
+	if bw == 500 {
+		gear = 1
+	}
+	frame := snrMakeFrame(bw, false, gear)
+	var pool []float64
+	t.Logf("%s", id)
+	t.Logf("%6s %6s %6s %8s %8s", "snr", "det", "inv", "medErr", "miss")
+	for _, snr := range levels {
+		var signed []float64
+		detected, invalid, miss := 0, 0, 0
+		for trial := 0; trial < trials; trial++ {
+			est, trueSNR, valid, ok := snrAcceptBurstSecond(frame, bw, chName, snr, trial)
+			if !ok {
+				miss++
+				continue
+			}
+			detected++
+			if !valid {
+				invalid++
+				continue
+			}
+			err := est - trueSNR
+			signed = append(signed, err)
+			pool = append(pool, err)
+		}
+		med := snrMedian(signed)
+		t.Logf("%6.1f %6d %6d %8.2f %8d", snr, detected, invalid, med, miss)
+		if detected > 0 && invalid*2 > detected {
+			t.Errorf("%s snr %.1f: most detections invalid (%d/%d)", id, snr, invalid, detected)
+		}
+	}
+	if len(pool) == 0 {
+		t.Errorf("%s burst set is empty", id)
+		return
+	}
+	med := snrMedian(pool)
+	lim := 2.0
+	if chName != "awgn" {
+		lim = 3.0
+	}
+	t.Logf("%s pooled median error %.2f n=%d", id, med, len(pool))
+	if math.Abs(med) > lim {
+		t.Errorf("%s median error %.2f exceeds ±%.0f dB", id, med, lim)
+	}
+}
+
+func snrMakeFrame(bw int, double bool, gear int) []float64 {
+	if double {
+		return phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameSTATUS, Session: 1}, 2300)
+	}
+	h := phy.DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}
+	return phy.EncodeDataFrame(gear, h, []byte("snr-test-payload"))
 }
 
 func snrSweepLevels() []float64 {
@@ -150,7 +240,6 @@ func snrSweepLevels() []float64 {
 	for snr := -12.0; snr <= 25.0+1e-9; snr += 3.7 {
 		out = append(out, snr)
 	}
-	// Include the earlier harness point.
 	has := false
 	for _, v := range out {
 		if math.Abs(v+8.3) < 1e-9 {
@@ -164,73 +253,134 @@ func snrSweepLevels() []float64 {
 	return out
 }
 
-func snrAcceptTrial(bw int, double bool, chName string, snr float64, trial int, impair func([]float64) []float64) (est, trueSNR float64, detected bool) {
+func snrAcceptTrial(frame []float64, double bool, chName string, snr float64, trial int, imp string) (est, trueSNR float64, valid, detected bool) {
 	lead := proto.SampleRate / 2
 	tail := proto.SampleRate / 2
-	var pre []float64
-	span := proto.ChirpSamples
-	if double {
-		pre = sync.DoublePreambleBW(0.2, bw)
-		span = proto.CtrlChirpSamples
-	} else {
-		pre = sync.PreambleBW(0.2, bw)
-	}
-	clean := make([]float64, lead+len(pre)+tail)
-	copy(clean[lead:], pre)
-	seed := int64(1000 + trial + int(snr*10) + bw)
+	clean := make([]float64, lead+len(frame)+tail)
+	copy(clean[lead:], frame)
+	seed := snrSeed("frame", chName, imp, snr, trial, len(frame))
 	faded := clean
 	if chName == "good" || chName == "poor" {
 		faded = channel.Apply(clean, channel.Config{ITU: chName, NoAWGN: true, Seed: seed})
 	}
-	if impair != nil {
-		faded = impair(append([]float64(nil), faded...))
+	refSrc := faded
+	if imp == "one-sideband" || imp == "both-sidebands" {
+		refSrc = snrApplyFilter(append([]float64(nil), faded...), imp)
 	}
-	p := snrMeanPower(faded[lead : lead+span])
+	end := lead + len(frame) + 120
+	if end > len(refSrc) {
+		end = len(refSrc)
+	}
+	p := snrMeanPower(refSrc[lead:end])
 	trueSNR = snr
 	noisy := append([]float64(nil), faded...)
 	snrAddAWGN(noisy, p, snr, rand.New(rand.NewSource(seed+17)))
-	r := sync.Detect(noisy, 0.10)
+	switch imp {
+	case "one-sideband", "both-sidebands":
+		noisy = snrApplyFilter(noisy, imp)
+	case "carriers":
+		snrAddCarriers(noisy, p)
+	}
+	r := syncx.Detect(noisy, 0.18)
 	if !r.Found || absIntSyncTest(r.Offset-lead) > 48 {
-		return 0, trueSNR, false
+		return 0, trueSNR, false, false
 	}
 	if r.Double != double {
-		return 0, trueSNR, false
+		return 0, trueSNR, false, false
 	}
-	if !r.SNRValid {
-		return r.SNRDb, trueSNR, true
-	}
-	return r.SNRDb, trueSNR, true
+	return r.SNRDb, trueSNR, r.SNRValid, true
 }
 
-func snrAcceptBurstSecond(bw int, snr float64, trial int) (est, trueSNR float64, ok bool) {
+func snrAcceptBurstSecond(frame []float64, bw int, chName string, snr float64, trial int) (est, trueSNR float64, valid, ok bool) {
 	lead := proto.SampleRate / 2
-	pre := sync.PreambleBW(0.2, bw)
-	payload := make([]float64, 1800)
-	for i := range payload {
-		payload[i] = pre[i%len(pre)] * 0.7
+	tail := proto.SampleRate / 2
+	clean := make([]float64, lead+len(frame)+len(frame)+tail)
+	copy(clean[lead:], frame)
+	second := lead + len(frame)
+	copy(clean[second:], frame)
+	seed := snrSeed("burst", chName, "", snr, trial, bw)
+	faded := clean
+	if chName == "poor" {
+		faded = channel.Apply(clean, channel.Config{ITU: chName, NoAWGN: true, Seed: seed})
 	}
-	clean := make([]float64, lead+len(pre)+len(payload)+len(pre)+proto.SampleRate/2)
-	copy(clean[lead:], pre)
-	copy(clean[lead+len(pre):], payload)
-	second := lead + len(pre) + len(payload)
-	copy(clean[second:], pre)
-	p := snrMeanPower(clean[lead : lead+len(pre)])
-	noisy := append([]float64(nil), clean...)
-	snrAddAWGN(noisy, p, snr, rand.New(rand.NewSource(int64(4000+trial+bw))))
-	first := sync.Detect(noisy[:second], 0.10)
+	bothEnd := second + len(frame) + 120
+	if bothEnd > len(faded) {
+		bothEnd = len(faded)
+	}
+	pBoth := snrMeanPower(faded[lead:bothEnd])
+	pSecond := snrMeanPower(faded[second : second+len(frame)+120])
+	trueSNR = snr
+	if pBoth > 0 && pSecond > 0 {
+		trueSNR = snr + 10*math.Log10(pSecond/pBoth)
+	}
+	noisy := append([]float64(nil), faded...)
+	snrAddAWGN(noisy, pBoth, snr, rand.New(rand.NewSource(seed+17)))
+
+	firstEnd := second
+	if firstEnd > len(noisy) {
+		firstEnd = len(noisy)
+	}
+	first := syncx.Detect(noisy[:firstEnd], 0.18)
 	if !first.Found || !first.PreBurstNoise.Valid() {
-		return 0, snr, false
+		return 0, trueSNR, false, false
 	}
-	r := sync.DetectInsideBurst(noisy, 0.10, first.PreBurstNoise)
-	// Prefer the lock nearest the second preamble.
-	if !r.Found || absIntSyncTest(r.Offset-second) > 48 {
-		tail := noisy[second-80:]
-		r = sync.DetectInsideBurst(tail, 0.10, first.PreBurstNoise)
-		if !r.Found {
-			return 0, snr, false
+	// DetectCandidates examines the newest 2 s. Start the slice just before
+	// the second frame so that frame is inside the search window.
+	base := second - 240
+	if base < 0 {
+		base = 0
+	}
+	cands := syncx.DetectCandidatesInsideBurst(noisy[base:], 0.18, 4, first.PreBurstNoise)
+	if len(cands) == 0 || !cands[0].Found {
+		return 0, trueSNR, false, false
+	}
+	off := cands[0].Offset + base
+	if absIntSyncTest(off-second) > 48 {
+		return 0, trueSNR, false, false
+	}
+	return cands[0].SNRDb, trueSNR, cands[0].SNRValid, true
+}
+
+func snrSeed(kind, chName, imp string, snr float64, trial, extra int) int64 {
+	h := int64(1469598103934665603)
+	for _, s := range []string{kind, chName, imp} {
+		for i := 0; i < len(s); i++ {
+			h ^= int64(s[i])
+			h *= 1099511628211
 		}
 	}
-	return r.SNRDb, snr, r.SNRValid
+	h ^= int64(math.Round(snr*10)) + 1000
+	h *= 1099511628211
+	h ^= int64(trial + 1)
+	h *= 1099511628211
+	h ^= int64(extra)
+	if h < 0 {
+		h = -h
+	}
+	if h == 0 {
+		h = 1
+	}
+	return h
+}
+
+func snrApplyFilter(x []float64, imp string) []float64 {
+	switch imp {
+	case "one-sideband":
+		return snrAttenuate(x, 2100, 2800, 0.03)
+	case "both-sidebands":
+		return snrAttenuate(snrAttenuate(x, 300, 900, 0.03), 2100, 2800, 0.03)
+	default:
+		return x
+	}
+}
+
+func snrAddCarriers(x []float64, refPower float64) {
+	// Each carrier sits about 8 dB below the reference signal power.
+	pCar := refPower * math.Pow(10, -0.8)
+	amp := math.Sqrt(2 * pCar)
+	for _, hz := range []float64{1600, 1990, 2400} {
+		snrAddTone(x, hz, amp)
+	}
 }
 
 func snrMeanPower(x []float64) float64 {

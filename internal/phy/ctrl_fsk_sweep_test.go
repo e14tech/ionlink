@@ -389,7 +389,8 @@ func fskCtrlImpairClip(t *testing.T, audio []float64, chName string, trace fskCt
 	if chName == "good" || chName == "poor" {
 		samples, start, cfo, ok := trace.frame(trial)
 		if !ok {
-			t.Fatalf("%s fading frame unavailable for trial %d", chName, trial)
+			t.Errorf("%s fading frame unavailable for trial %d", chName, trial)
+			return fskCtrlImpairOut{}
 		}
 		lead := 800
 		from := start - lead

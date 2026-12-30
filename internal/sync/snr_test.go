@@ -193,15 +193,15 @@ func TestSNRFilterGuardOneAndBothSidebands(t *testing.T) {
 
 	one := append([]float64(nil), clean...)
 	addAWGN2500(one, p, 10, rand.New(rand.NewSource(31)))
-	addTone(one, 2400, 0.08)
 	one = attenuateHz(one, 2100, 2800, 0.02)
+	addTone(one, 2400, 0.08)
 	check("one sideband", one)
 
 	both := append([]float64(nil), clean...)
 	addAWGN2500(both, p, 10, rand.New(rand.NewSource(32)))
-	addTone(both, 550, 0.08)
 	both = attenuateHz(both, 300, 900, 0.02)
 	both = attenuateHz(both, 2100, 2800, 0.02)
+	addTone(both, 550, 0.08)
 	check("both sidebands", both)
 }
 
@@ -217,7 +217,7 @@ func TestSNRNoFalseFilteringAWGN(t *testing.T) {
 		if !r.Found {
 			t.Fatalf("seed %d: not detected", seed)
 		}
-		est := snrFromPreambleSpectrum(bp, r.Offset, 2300, proto.ChirpSamples, snrOpts{})
+		est := snrFromPreambleSpectrum(bp, buf, r.Offset, 2300, proto.ChirpSamples, snrOpts{})
 		if est.droppedBlocks != 0 {
 			t.Fatalf("seed %d: filter guard dropped %d blocks on AWGN", seed, est.droppedBlocks)
 		}
@@ -281,7 +281,7 @@ func TestSNRExactBoundaries(t *testing.T) {
 		t.Fatal("1080-sample lead: not detected")
 	}
 	bp := dsp.RXBandpass(okBuf)
-	est := snrFromPreambleSpectrum(bp, snrNeedBefore, 500, proto.ChirpSamples, snrOpts{})
+	est := snrFromPreambleSpectrum(bp, okBuf, snrNeedBefore, 500, proto.ChirpSamples, snrOpts{})
 	if !est.valid {
 		t.Fatalf("1080-sample lead: estimator at the chirp start should be valid, est %.2f", est.db)
 	}
@@ -295,7 +295,7 @@ func TestSNRExactBoundaries(t *testing.T) {
 		t.Fatal("1079-sample lead: detection should still succeed")
 	}
 	bpShort := dsp.RXBandpass(short)
-	estShort := snrFromPreambleSpectrum(bpShort, snrNeedBefore-1, 500, proto.ChirpSamples, snrOpts{})
+	estShort := snrFromPreambleSpectrum(bpShort, short, snrNeedBefore-1, 500, proto.ChirpSamples, snrOpts{})
 	if estShort.valid {
 		t.Fatalf("1079-sample lead: 500 Hz in-band SNR should be unavailable, est %.2f", estShort.db)
 	}
@@ -428,5 +428,67 @@ func TestSNRAmbiguousGapExposed(t *testing.T) {
 	}
 	if r.snrMethod != snrMethodInBand && !r.snrAmbiguous && !r.snrFiltered {
 		t.Fatalf("ambiguous gap: method %d ambiguous=%v filtered=%v", r.snrMethod, r.snrAmbiguous, r.snrFiltered)
+	}
+}
+
+func TestSNRScaleInvariantAndZeroLead(t *testing.T) {
+	lead := snrLeadSamples()
+	buf, start, span := makeChirpBuf(500, false, lead, 600)
+	p := chirpMeanPower(buf, start, span)
+	addAWGN2500(buf, p, 10, rand.New(rand.NewSource(101)))
+	bp := dsp.RXBandpass(buf)
+	base := snrFromPreambleSpectrum(bp, buf, start, 500, span, snrOpts{})
+	if !base.valid {
+		t.Fatalf("reference estimate invalid: %.2f", base.db)
+	}
+	scaled := make([]float64, len(buf))
+	for i, v := range buf {
+		scaled[i] = v * 0.03162277660168379 // −30 dB
+	}
+	bpScaled := dsp.RXBandpass(scaled)
+	got := snrFromPreambleSpectrum(bpScaled, scaled, start, 500, span, snrOpts{})
+	if !got.valid {
+		t.Fatalf("scaled estimate invalid: %.2f", got.db)
+	}
+	if math.Abs(got.db-base.db) > 0.05 {
+		t.Fatalf("−30 dB scale changed estimate %.3f -> %.3f", base.db, got.db)
+	}
+
+	pre := PreambleBW(0.25, 500)
+	zeroLead := make([]float64, lead+len(pre)+400)
+	copy(zeroLead[lead:], pre)
+	p = chirpMeanPower(zeroLead, lead, len(pre))
+	rng := rand.New(rand.NewSource(102))
+	noiseVar := p / math.Pow(10, 12.0/10) * (6000.0 / 2500.0)
+	sigma := math.Sqrt(noiseVar)
+	for i := lead; i < lead+len(pre); i++ {
+		zeroLead[i] += rng.NormFloat64() * sigma
+	}
+	bpZero := dsp.RXBandpass(zeroLead)
+	est := snrFromPreambleSpectrum(bpZero, zeroLead, lead, 500, len(pre), snrOpts{})
+	if est.valid {
+		t.Fatalf("zero-padded lead should be unavailable, est %.2f", est.db)
+	}
+}
+
+func TestSNRSavedBandwidthMismatch(t *testing.T) {
+	lead := snrLeadSamples()
+	buf, start, _ := makeChirpBuf(500, false, lead, 600)
+	p := chirpMeanPower(buf, start, proto.ChirpSamples)
+	addAWGN2500(buf, p, 10, rand.New(rand.NewSource(111)))
+	first := Detect(buf, 0.10)
+	if !first.Found || !first.PreBurstNoise.Valid() {
+		t.Fatal("need a valid 500 Hz pre-burst measurement")
+	}
+	wrong := first.PreBurstNoise
+	// Force a stored bandwidth that does not match the later 500 Hz frame.
+	wrong.bw = 2300
+	tail := buf[start-40:]
+	r := DetectInsideBurst(tail, 0.10, wrong)
+	if !r.Found {
+		t.Fatal("mismatched saved noise should still detect")
+	}
+	if r.SNRValid {
+		t.Fatalf("saved noise from another bandwidth must be unavailable, est %.2f", r.SNRDb)
 	}
 }
