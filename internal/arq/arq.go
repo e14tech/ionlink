@@ -1955,10 +1955,11 @@ func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult
 			e.rxTriedGears |= 1 << uint(g)
 		}
 	}
-	if e.rxFailHave && e.rxFailGear == keepGear && len(e.rxFailDec.LLR) > 0 {
-		failed, failNeed, tried = e.rxFailDec, e.rxFailNeed, true
-	}
+	haveSaved := e.rxFailHave && e.rxFailGear == keepGear && len(e.rxFailDec.LLR) > 0
 	if !tried && !e.rxBulk && peak+waitNeed <= len(aligned) {
+		if haveSaved {
+			return e.rxFailDec, peak + waitNeed, true
+		}
 		off := peak
 		if off >= 0 && off+waitNeed <= len(aligned) {
 			got := phy.DecodeDataFrame(aligned[off:off+waitNeed], waitGear, nil)
@@ -1979,10 +1980,21 @@ func (e *Engine) decodeDataSearch(aligned []float64, peak int) (phy.DecodeResult
 	}
 	if !tried {
 		dec, need, ready := e.decodeAnyGear(aligned, peak)
-		if ready && !dec.OK && len(dec.LLR) == 0 {
-			return phy.DecodeResult{}, 0, false
+		if ready && !dec.OK {
+			if haveSaved {
+				return e.rxFailDec, need, true
+			}
+			if len(dec.LLR) == 0 {
+				return phy.DecodeResult{}, 0, false
+			}
 		}
 		return dec, need, ready
+	}
+	if haveSaved {
+		failed = e.rxFailDec
+		if peak+waitNeed > failNeed {
+			failNeed = peak + waitNeed
+		}
 	}
 	if !failed.OK && len(failed.LLR) == 0 {
 		return phy.DecodeResult{}, 0, false
