@@ -154,6 +154,7 @@ func (r *Receiver) Feed(chunk []float64) []Event {
 	for _, x := range chunk {
 		r.push(x)
 	}
+	r.trimHeard()
 	return r.takeEvents()
 }
 
@@ -172,10 +173,10 @@ func (r *Receiver) Flush() []Event {
 		r.finishCandidate(c, true)
 	}
 	if r.timed.active {
-		r.timed.shortDone = true
-		r.timed.longDone = true
+		r.flushTimed()
 		r.timed.active = false
 	}
+	r.trimHeard()
 	r.flush = false
 	return r.takeEvents()
 }
@@ -386,8 +387,12 @@ func (r *Receiver) considerArriving(start int) {
 		tryShort, tryLong = true, true
 	}
 
+	peakScore := ss
+	if length == LengthLong {
+		peakScore = ls
+	}
 	// Merge with a nearby opposite-length peak already recorded.
-	if r.nearArriving(start) || r.coveredByOpenCandidate(start) {
+	if r.nearArriving(start) || r.suppressArriving(start, length, peakScore) {
 		return
 	}
 
@@ -463,13 +468,26 @@ func (r *Receiver) nearArriving(start int) bool {
 	return false
 }
 
-func (r *Receiver) coveredByOpenCandidate(start int) bool {
+func (r *Receiver) suppressArriving(start int, length Length, score float64) bool {
+	for _, h := range r.heard {
+		end := h.start + h.length.Samples()
+		if start >= h.start && start < end {
+			return true
+		}
+	}
+	ratio := score / startMinScore(length)
 	for _, c := range r.cands {
 		if c.closed {
 			continue
 		}
-		if start >= c.start-sameFrameSamples && start < c.laterEnd {
-			return true
+		if absInt(c.start-start) <= sameFrameSamples {
+			continue
+		}
+		if start >= c.start && start < c.laterEnd {
+			candRatio := c.score / startMinScore(c.length)
+			if ratio < candRatio {
+				return true
+			}
 		}
 	}
 	return false
@@ -592,6 +610,9 @@ func (r *Receiver) considerIdlePeak(start int, length Length, minScore float64) 
 
 func (r *Receiver) refineFull(coarseStart int, coarseCFO float64, length Length, winLo, winHi int) (Detection, bool) {
 	need := length.Samples()
+	if coarseStart < 0 || coarseStart+need > r.nfed {
+		return Detection{}, false
+	}
 	lo := coarseStart - refineTimeSpan
 	hi := coarseStart + refineTimeSpan
 	if winHi > 0 {
@@ -605,13 +626,17 @@ func (r *Receiver) refineFull(coarseStart int, coarseCFO float64, length Length,
 	if lo < 0 {
 		lo = 0
 	}
-	lin0 := lo
-	if lin0 < 0 {
-		lin0 = 0
+	maxStart := r.nfed - need
+	if hi > maxStart {
+		hi = maxStart
 	}
+	if lo > hi {
+		return Detection{}, false
+	}
+	lin0 := lo
 	end := hi + need
 	if end > r.nfed {
-		return Detection{}, false
+		end = r.nfed
 	}
 	buf := r.linearize(lin0, end-lin0)
 	if buf == nil {
@@ -648,13 +673,14 @@ func (r *Receiver) maybeCandidates() {
 		if c.tryLong && !c.middleDone && r.nfed >= c.start+longMiddleReadySamples() {
 			r.checkpointLong(c)
 		}
-		if !c.closed && c.tryShort && !c.shortTried && r.nfed >= c.start+ShortSamples {
+		wait := refineTimeSpan + coarseHop
+		if !c.closed && c.tryShort && !c.shortTried && (r.flush || r.nfed >= c.start+ShortSamples+wait) && r.nfed >= c.start+ShortSamples {
 			c.shortTried = true
 			if r.tryCandidateLength(c, LengthShort) {
 				continue
 			}
 		}
-		if !c.closed && c.tryLong && !c.longTried && r.nfed >= c.start+LongSamples {
+		if !c.closed && c.tryLong && !c.longTried && (r.flush || r.nfed >= c.start+LongSamples+wait) && r.nfed >= c.start+LongSamples {
 			c.longTried = true
 			if r.tryCandidateLength(c, LengthLong) {
 				continue
@@ -705,11 +731,10 @@ func (r *Receiver) recenterStartMiddle(around int, freq float64) (int, float64, 
 		if start < lo {
 			continue
 		}
-		for _, cfo := range r.bank.cfos {
+		for ci, cfo := range r.bank.cfos {
 			if cfo < cfoLo-1e-9 || cfo > cfoHi+1e-9 {
 				continue
 			}
-			ci := int((cfo - SearchCFOMin) / coarseCFOStep)
 			sc := r.specGroupsScore(start, ci, syncGroups(LengthLong)[:2])
 			if sc > bestScore {
 				bestScore = sc
@@ -889,12 +914,30 @@ func (r *Receiver) maybeTimed() {
 	}
 }
 
+func (r *Receiver) flushTimed() {
+	exp := r.timed.expectedStart
+	lo := exp - timedSearchHalfWindow
+	hi := exp + timedSearchHalfWindow
+	if !r.timed.shortDone {
+		r.runTimed(LengthShort, lo, hi)
+		r.timed.shortDone = true
+	}
+	if !r.timed.longDone {
+		r.runTimed(LengthLong, lo, hi)
+		r.timed.longDone = true
+	}
+}
+
 func (r *Receiver) runTimed(length Length, lo, hi int) {
 	if lo < 0 {
 		lo = 0
 	}
 	need := length.Samples()
-	if hi+need > r.nfed {
+	maxStart := r.nfed - need
+	if hi > maxStart {
+		hi = maxStart
+	}
+	if hi < lo {
 		return
 	}
 	end := hi + need
@@ -915,17 +958,43 @@ func (r *Receiver) runTimed(length Length, lo, hi int) {
 	r.emitFrame(res)
 }
 
-func (r *Receiver) compactCands() {
-	if len(r.cands) < 32 {
-		return
+func (r *Receiver) loadSamples(samples []float64) {
+	for _, x := range samples {
+		r.samples[r.nfed%len(r.samples)] = x
+		r.nfed++
 	}
-	dst := r.cands[:0]
-	for _, c := range r.cands {
-		if !c.closed {
-			dst = append(dst, c)
+}
+
+// timedSearchOnly runs the streaming timed search for one length and reports
+// whether that search itself produced a CRC-good frame. Idle detection is not used.
+func (r *Receiver) timedSearchOnly(length Length) (Result, bool) {
+	exp := r.timed.expectedStart
+	lo := exp - timedSearchHalfWindow
+	hi := exp + timedSearchHalfWindow
+	r.events = r.events[:0]
+	before := len(r.heard)
+	r.runTimed(length, lo, hi)
+	if len(r.heard) == before {
+		return Result{}, false
+	}
+	for i := len(r.events) - 1; i >= 0; i-- {
+		if r.events[i].Kind == EventFrame && r.events[i].Length == length {
+			return r.events[i].Result, true
 		}
 	}
-	r.cands = dst
+	return Result{}, false
+}
+
+func (r *Receiver) compactCands() {
+	if len(r.cands) >= 8 {
+		dst := r.cands[:0]
+		for _, c := range r.cands {
+			if !c.closed {
+				dst = append(dst, c)
+			}
+		}
+		r.cands = dst
+	}
 	r.trimHeard()
 }
 

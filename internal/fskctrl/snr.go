@@ -5,8 +5,9 @@ import "math"
 // snrFloorDB is reported when the tone-bin signal estimate is not positive.
 const snrFloorDB = -30.0
 
-// snrBinHz is the equivalent noise bandwidth of one rectangular 384-sample tone bin.
-const snrBinHz = ToneSpace
+// snrBinHz is the equivalent noise bandwidth of one Hann-windowed 384-sample
+// tone bin. A periodic Hann window has ENBW 1.5 bins, so 1.5*31.25 = 46.875 Hz.
+const snrBinHz = 1.5 * ToneSpace
 
 // snrRefHz is the noise-bandwidth reference for reported SNR.
 const snrRefHz = 2500.0
@@ -17,9 +18,10 @@ const snrRefHz = 2500.0
 const snrBiasDB = 0.0
 
 // estimateSNR returns a calibrated SNR in dB referenced to 2500 Hz.
-// energies are un-normalized tone energies. If tones is nil, only the sync
-// symbols of the detected length are used; otherwise tones[s] is the known
-// tone of every symbol.
+// energies are un-normalized Hann-windowed tone energies. If tones is nil,
+// only the sync symbols of the detected length are used; otherwise tones[s]
+// is the known tone of every symbol. Sync scoring and LLR demodulation keep
+// the rectangular window.
 func estimateSNR(length Length, energies [][NTones]float64, tones []int) (float64, bool) {
 	if len(energies) == 0 {
 		return 0, false

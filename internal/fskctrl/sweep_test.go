@@ -43,7 +43,8 @@ func TestSweepSNRAccuracy(t *testing.T) {
 				var signed, syncSigned, absErr []float64
 				miss := 0
 				for trial := 0; trial < 20; trial++ {
-					clip, trueSNR := impairClip(audio, chName, traces[chName], snr, trial, length)
+					imp := impairClip(audio, chName, traces[chName], snr, trial, length)
+					clip, trueSNR := imp.clip, imp.trueSNR
 					dets := Detect(clip)
 					var d Detection
 					found := false
@@ -67,7 +68,7 @@ func TestSweepSNRAccuracy(t *testing.T) {
 					errDB := res.SNRDB - trueSNR
 					signed = append(signed, errDB)
 					absErr = append(absErr, math.Abs(errDB))
-					if snr >= -8 {
+					if trueSNR >= -8 {
 						poolAbs = append(poolAbs, math.Abs(errDB))
 					}
 				}
@@ -90,8 +91,12 @@ func TestSweepSNRAccuracy(t *testing.T) {
 		var errs []float64
 		for trial := 0; trial < 20; trial++ {
 			buf := append(append([]float64(nil), audio...), audio...)
-			rng := rand.New(rand.NewSource(int64(4000 + trial)))
-			addAWGN2500(buf, 0, rng)
+			rng := rand.New(rand.NewSource(sweepSeed("awgn", length, 0, trial)))
+			var p float64
+			for _, x := range audio {
+				p += x * x
+			}
+			addNoiseFromPower(buf, p/float64(len(audio)), 0, rng)
 			rx := NewReceiver()
 			frames := frameEvents(feedStream(rx, buf, []int{360}))
 			if len(frames) < 2 {
@@ -122,7 +127,7 @@ func TestSweepSensitivity(t *testing.T) {
 			for _, snr := range []float64{-18, -15, -12, -8} {
 				batchOK, streamOK := 0, 0
 				for trial := 0; trial < 20; trial++ {
-					clip, _ := impairClip(audio, chName, traces[chName], snr, trial, length)
+					clip := impairClip(audio, chName, traces[chName], snr, trial, length).clip
 					if decodedPayload(Decode(clip), length, pay) {
 						batchOK++
 					}
@@ -168,7 +173,11 @@ func TestSweepNoticeRates(t *testing.T) {
 		hit, miss, cancel := 0, 0, 0
 		for trial := 0; trial < 20; trial++ {
 			clip := append([]float64(nil), audio...)
-			addAWGN2500(clip, -12, rand.New(rand.NewSource(int64(80+trial))))
+			var p float64
+			for _, x := range audio {
+				p += x * x
+			}
+			addNoiseFromPower(clip, p/float64(len(audio)), -12, rand.New(rand.NewSource(sweepSeed("awgn", length, -12, trial))))
 			rx := NewReceiver()
 			ev := feedStream(rx, clip, []int{360})
 			sawA, sawC := false, false
@@ -206,36 +215,44 @@ func TestSweepLLRWeighting(t *testing.T) {
 			t.Fatal(err)
 		}
 		traces := map[string]fadingTrace{
-			"good": buildFadingFrames(t, "good", 31, length, pay),
-			"poor": buildFadingFrames(t, "poor", 32, length, pay),
+			"good": buildFadingFramesN(t, "good", 31, length, pay, 100),
+			"poor": buildFadingFramesN(t, "poor", 32, length, pay, 100),
 		}
 		for _, chName := range []string{"awgn", "good", "poor", "impulse"} {
+			if (chName == "good" || chName == "poor") && traces[chName].count() < 100 {
+				t.Fatalf("%s %s: only %d distinct faded frames, want 100", length, chName, traces[chName].count())
+			}
 			for _, snr := range []float64{-18, -15, -12, -8} {
 				ok := map[llrWeighting]int{}
+				pass := make([][3]bool, 100)
 				for trial := 0; trial < 100; trial++ {
-					clip, _ := impairClip(audio, chName, traces[chName], snr, trial, length)
-					dets := Detect(clip)
-					var d Detection
-					found := false
-					for _, cand := range dets {
-						if cand.Length == length {
-							d = cand
-							found = true
-							break
-						}
-					}
-					if !found {
-						d = Detection{Length: length, Start: 0, FreqHz: 0}
-					}
-					for _, w := range []llrWeighting{llrOld, llrRaw, llrHybrid} {
+					imp := impairClip(audio, chName, traces[chName], snr, trial, length)
+					d := Detection{Length: length, Start: imp.start, FreqHz: imp.cfo}
+					for wi, w := range []llrWeighting{llrOld, llrRaw, llrHybrid} {
 						decodeWeighting = w
-						res, err := DecodeAt(clip, d)
+						res, err := DecodeAt(imp.clip, d)
 						if err == nil && bitsEqual(res.Payload, pay) {
 							ok[w]++
+							pass[trial][wi] = true
 						}
 					}
 				}
 				t.Logf("LLR %s %s SNR %.0f old=%d raw=%d hybrid=%d /100", length, chName, snr, ok[llrOld], ok[llrRaw], ok[llrHybrid])
+				names := []string{"old", "raw", "hybrid"}
+				for a := 0; a < 3; a++ {
+					for b := a + 1; b < 3; b++ {
+						ab, ba := 0, 0
+						for trial := 0; trial < 100; trial++ {
+							if pass[trial][a] && !pass[trial][b] {
+								ab++
+							}
+							if pass[trial][b] && !pass[trial][a] {
+								ba++
+							}
+						}
+						t.Logf("  paired %s>%s %d  %s>%s %d", names[a], names[b], ab, names[b], names[a], ba)
+					}
+				}
 			}
 		}
 	}
@@ -272,18 +289,62 @@ func TestSweepCPU(t *testing.T) {
 }
 
 type fadingTrace struct {
+	parts []fadingPart
+}
+
+type fadingPart struct {
 	samples []float64
 	starts  []int
-	length  Length
-	pay     []byte
+	cfos    []float64
+}
+
+func (tr fadingTrace) count() int {
+	n := 0
+	for _, p := range tr.parts {
+		n += len(p.starts)
+	}
+	return n
+}
+
+func (tr fadingTrace) frame(trial int) (samples []float64, start int, cfo float64, ok bool) {
+	if trial < 0 {
+		return nil, 0, 0, false
+	}
+	for _, p := range tr.parts {
+		if trial < len(p.starts) {
+			return p.samples, p.starts[trial], p.cfos[trial], true
+		}
+		trial -= len(p.starts)
+	}
+	return nil, 0, 0, false
 }
 
 func buildFadingFrames(t *testing.T, itu string, seed int64, length Length, pay []byte) fadingTrace {
+	t.Helper()
+	return buildFadingFramesN(t, itu, seed, length, pay, 0)
+}
+
+func buildFadingFramesN(t *testing.T, itu string, seed int64, length Length, pay []byte, need int) fadingTrace {
+	t.Helper()
+	var tr fadingTrace
+	part := 0
+	for need <= 0 || tr.count() < need {
+		tr.parts = append(tr.parts, buildOneFadingTrace(t, itu, seed+int64(part)*17, length, pay))
+		part++
+		if need <= 0 || part > 8 {
+			break
+		}
+	}
+	return tr
+}
+
+func buildOneFadingTrace(t *testing.T, itu string, seed int64, length Length, pay []byte) fadingPart {
 	t.Helper()
 	n := 300 * SampleRate
 	rng := rand.New(rand.NewSource(seed))
 	in := make([]float64, n)
 	var starts []int
+	var cfos []float64
 	pos := SampleRate
 	for pos+length.Samples()+SampleRate < n {
 		cfo := -50 + rng.Float64()*100
@@ -294,18 +355,12 @@ func buildFadingFrames(t *testing.T, itu string, seed int64, length Length, pay 
 		audio := ModulateTones(ch.Tones, cfo)
 		copy(in[pos:], audio)
 		starts = append(starts, pos)
+		cfos = append(cfos, cfo)
 		gap := SampleRate + rng.Intn(2*SampleRate)
 		pos += length.Samples() + gap
 	}
 	st := channel.NewStream(seed, itu, 0, n)
-	out := make([]float64, 0, n)
-	for i := 0; i < n; i += 3 * SampleRate {
-		j := i + 3*SampleRate
-		if j > n {
-			j = n
-		}
-		out = append(out, st.Apply(in[i:j])...)
-	}
+	out := st.Apply(in)
 	var pIn, pOut float64
 	for _, s := range starts {
 		for i := 0; i < length.Samples(); i++ {
@@ -319,19 +374,30 @@ func buildFadingFrames(t *testing.T, itu string, seed int64, length Length, pay 
 			out[i] *= scale
 		}
 	}
-	return fadingTrace{samples: out, starts: starts, length: length, pay: pay}
+	return fadingPart{samples: out, starts: starts, cfos: cfos}
 }
 
-func impairClip(audio []float64, chName string, trace fadingTrace, snr float64, trial int, length Length) ([]float64, float64) {
-	rng := rand.New(rand.NewSource(int64(10000*int(length) + trial*17 + int(snr+30))))
+type impairOut struct {
+	clip    []float64
+	trueSNR float64
+	start   int
+	cfo     float64
+}
+
+func impairClip(audio []float64, chName string, trace fadingTrace, snr float64, trial int, length Length) impairOut {
+	rng := rand.New(rand.NewSource(sweepSeed(chName, length, snr, trial)))
+	var pNom float64
+	for _, x := range audio {
+		pNom += x * x
+	}
+	pNom /= float64(len(audio))
 	if chName == "good" || chName == "poor" {
-		if len(trace.starts) == 0 {
+		samples, start, cfo, ok := trace.frame(trial)
+		if !ok {
 			clip := concatLead(make([]float64, 800), audio)
-			addAWGN2500(clip, snr, rng)
-			return clip, snr
+			addNoiseFromPower(clip, pNom, snr, rng)
+			return impairOut{clip: clip, trueSNR: snr, start: 800, cfo: 0}
 		}
-		idx := trial % len(trace.starts)
-		start := trace.starts[idx]
 		lead := 800
 		from := start - lead
 		if from < 0 {
@@ -339,37 +405,48 @@ func impairClip(audio []float64, chName string, trace fadingTrace, snr float64, 
 			lead = start
 		}
 		to := start + length.Samples() + 64
-		if to > len(trace.samples) {
-			to = len(trace.samples)
+		if to > len(samples) {
+			to = len(samples)
 		}
-		clip := append([]float64(nil), trace.samples[from:to]...)
-		var pFrame, pNom float64
-		for i := 0; i < length.Samples() && start+i < len(trace.samples); i++ {
+		clip := append([]float64(nil), samples[from:to]...)
+		var pFrame float64
+		for i := 0; i < length.Samples() && lead+i < len(clip); i++ {
 			pFrame += clip[lead+i] * clip[lead+i]
-			pNom += audio[i] * audio[i]
 		}
 		pFrame /= float64(length.Samples())
-		pNom /= float64(len(audio))
 		addNoiseFromPower(clip, pNom, snr, rng)
 		trueSNR := snr
 		if pNom > 0 && pFrame > 0 {
 			trueSNR = snr + 10*math.Log10(pFrame/pNom)
 		}
-		return clip, trueSNR
+		return impairOut{clip: clip, trueSNR: trueSNR, start: lead, cfo: cfo}
 	}
 	lead := 800 + rng.Intn(400)
 	clip := concatLead(make([]float64, lead), audio)
 	cfo := -50 + rng.Float64()*100
 	if cfo != 0 {
-		clip = shiftClipCFO(clip, cfo)
+		shifted := shiftClipCFO(audio, cfo)
+		copy(clip[lead:], shifted)
 	}
+	addNoiseFromPower(clip, pNom, snr, rng)
 	if chName == "impulse" {
-		addAWGN2500(clip, snr, rng)
-		addImpulses(clip, snr, rng)
-		return clip, snr
+		bgVar := (pNom / math.Pow(10, snr/10)) * (6000.0 / 2500.0)
+		addImpulses(clip, bgVar, rng)
 	}
-	addAWGN2500(clip, snr, rng)
-	return clip, snr
+	return impairOut{clip: clip, trueSNR: snr, start: lead, cfo: cfo}
+}
+
+func sweepSeed(chName string, length Length, snr float64, trial int) int64 {
+	chID := int64(1)
+	switch chName {
+	case "good":
+		chID = 2
+	case "poor":
+		chID = 3
+	case "impulse":
+		chID = 4
+	}
+	return chID*1_000_000_000 + int64(length)*10_000_000 + int64(math.Round(snr+40))*10_000 + int64(trial)
 }
 
 func addNoiseFromPower(samples []float64, sigPower, snrDB float64, rng *rand.Rand) {
@@ -384,16 +461,8 @@ func addNoiseFromPower(samples []float64, sigPower, snrDB float64, rng *rand.Ran
 	}
 }
 
-func addImpulses(samples []float64, snrDB float64, rng *rand.Rand) {
-	var p float64
-	for _, x := range samples {
-		p += x * x
-	}
-	p /= float64(len(samples))
-	snr := math.Pow(10, snrDB/10)
-	noiseP := p / snr
-	burstP := noiseP * 100
-	sigma := math.Sqrt(burstP)
+func addImpulses(samples []float64, bgVar float64, rng *rand.Rand) {
+	sigma := math.Sqrt(bgVar * 100)
 	nBurst := int(math.Round(2 * float64(len(samples)) / float64(SampleRate)))
 	for b := 0; b < nBurst; b++ {
 		dur := (5 + rng.Intn(26)) * SampleRate / 1000
@@ -430,7 +499,7 @@ func decodedPayload(res []Result, length Length, pay []byte) bool {
 
 func decodedEvent(ev []Event, length Length, pay []byte) bool {
 	for _, e := range ev {
-		if e.Length == length && bitsEqual(e.Result.Payload, pay) {
+		if e.Kind == EventFrame && e.Length == length && bitsEqual(e.Result.Payload, pay) {
 			return true
 		}
 	}

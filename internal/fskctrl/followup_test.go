@@ -121,11 +121,37 @@ func TestReceivedStationIDKindsReserved(t *testing.T) {
 }
 
 func TestDetectCapIsPerThirtySeconds(t *testing.T) {
-	if detectCapWindow != 30*SampleRate {
-		t.Fatalf("cap window %d", detectCapWindow)
+	var dets []Detection
+	for win := 0; win < 3; win++ {
+		base := win * detectCapWindow
+		for i := 0; i < 10; i++ {
+			dets = append(dets, Detection{
+				Length: LengthShort,
+				Start:  base + 1000 + i*2000,
+				Score:  0.20 + float64(i)*0.01,
+			})
+		}
 	}
-	if maxCandidatesPerLength != 8 {
-		t.Fatalf("cap %d", maxCandidatesPerLength)
+	got := capDetectionsPerWindow(dets)
+	if len(got) != 24 {
+		t.Fatalf("kept %d detections, want 24", len(got))
+	}
+	counts := map[int]int{}
+	minScore := map[int]float64{}
+	for _, d := range got {
+		bin := d.Start / detectCapWindow
+		counts[bin]++
+		if _, ok := minScore[bin]; !ok || d.Score < minScore[bin] {
+			minScore[bin] = d.Score
+		}
+	}
+	for win := 0; win < 3; win++ {
+		if counts[win] != 8 {
+			t.Fatalf("window %d kept %d, want 8", win, counts[win])
+		}
+		if minScore[win] < 0.22-1e-9 {
+			t.Fatalf("window %d kept a weak candidate score %.2f", win, minScore[win])
+		}
 	}
 }
 

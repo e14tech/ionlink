@@ -43,10 +43,11 @@ func DecodeAt(samples []float64, d Detection) (Result, error) {
 		return Result{}, err
 	}
 	res := Result{Detection: d, Payload: payload}
+	snrRaw := DemodSymbolEnergiesSNR(samples, d.Start, d.Length.TotalSyms(), d.FreqHz)
 	if tones := tonesFromPayload(d.Length, payload); tones != nil {
-		res.SNRDB, res.SNRValid = estimateSNR(d.Length, raw, tones)
+		res.SNRDB, res.SNRValid = estimateSNR(d.Length, snrRaw, tones)
 	} else if !d.SNRValid {
-		res.SNRDB, res.SNRValid = estimateSNR(d.Length, raw, nil)
+		res.SNRDB, res.SNRValid = estimateSNR(d.Length, snrRaw, nil)
 	}
 	if d.Length == LengthLong {
 		fr, err := UnpackLong(payload)

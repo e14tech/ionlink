@@ -88,13 +88,7 @@ type toneTables struct {
 	sin [NTones][SymSamp]float64
 }
 
-var tableCache = map[int]*toneTables{}
-
 func makeTables(cfoHz float64) *toneTables {
-	key := int(math.Round(cfoHz * 1000))
-	if t, ok := tableCache[key]; ok {
-		return t
-	}
 	t := &toneTables{}
 	for k := 0; k < NTones; k++ {
 		w := 2 * math.Pi * ToneHz(k, cfoHz) / float64(SampleRate)
@@ -104,10 +98,25 @@ func makeTables(cfoHz float64) *toneTables {
 			t.sin[k][n] = math.Sin(ang)
 		}
 	}
-	if len(tableCache) < 512 {
-		tableCache[key] = t
-	}
 	return t
+}
+
+func hannPeriodic(n int) float64 {
+	return 0.5 * (1 - math.Cos(2*math.Pi*float64(n)/float64(SymSamp)))
+}
+
+func toneEnergiesHann(seg []float64, tab *toneTables, out *[NTones]float64) {
+	for k := 0; k < NTones; k++ {
+		var re, im float64
+		c := tab.cos[k][:]
+		s := tab.sin[k][:]
+		for n := 0; n < SymSamp; n++ {
+			x := seg[n] * hannPeriodic(n)
+			re += x * c[n]
+			im += x * s[n]
+		}
+		out[k] = re*re + im*im
+	}
 }
 
 func toneEnergies(seg []float64, tab *toneTables, out *[NTones]float64) {
@@ -184,6 +193,16 @@ func DemodSymbolEnergies(samples []float64, start int, nsym int, cfoHz float64) 
 
 // DemodSymbolEnergiesRaw returns per-symbol un-normalized 16-tone energies.
 func DemodSymbolEnergiesRaw(samples []float64, start int, nsym int, cfoHz float64) [][NTones]float64 {
+	return demodSymbolEnergies(samples, start, nsym, cfoHz, false)
+}
+
+// DemodSymbolEnergiesSNR returns un-normalized tone energies with a periodic
+// Hann window. Used only by the SNR estimate.
+func DemodSymbolEnergiesSNR(samples []float64, start int, nsym int, cfoHz float64) [][NTones]float64 {
+	return demodSymbolEnergies(samples, start, nsym, cfoHz, true)
+}
+
+func demodSymbolEnergies(samples []float64, start int, nsym int, cfoHz float64, hann bool) [][NTones]float64 {
 	tab := makeTables(cfoHz)
 	out := make([][NTones]float64, nsym)
 	for s := 0; s < nsym; s++ {
@@ -192,7 +211,11 @@ func DemodSymbolEnergiesRaw(samples []float64, start int, nsym int, cfoHz float6
 			break
 		}
 		var e [NTones]float64
-		toneEnergies(samples[off:off+SymSamp], tab, &e)
+		if hann {
+			toneEnergiesHann(samples[off:off+SymSamp], tab, &e)
+		} else {
+			toneEnergies(samples[off:off+SymSamp], tab, &e)
+		}
 		out[s] = e
 	}
 	return out

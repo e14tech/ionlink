@@ -3,6 +3,7 @@ package fskctrl
 import (
 	"math"
 	"math/rand"
+	"sync"
 	"testing"
 	"time"
 )
@@ -169,34 +170,40 @@ func TestCancelledLongStillFound(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	audio := ModulateTones(ch.Tones, 0)
-	// Wipe the middle sync group so the checkpoint cancels, but leave data
-	// and the other sync groups intact enough for a full-frame decode.
-	mid0 := 124 * SymSamp
-	mid1 := 148 * SymSamp
-	rng := rand.New(rand.NewSource(9))
-	for i := mid0; i < mid1; i++ {
-		audio[i] = rng.NormFloat64() * 0.02
+	tones := append([]int(nil), ch.Tones...)
+	for i := 124; i < 148; i++ {
+		tones[i] = 0
+		if longSyncMiddle[i-124] == 0 {
+			tones[i] = 8
+		}
+	}
+	audio := ModulateTones(tones, 0)
+	rng := rand.New(rand.NewSource(13))
+	for i := 4 * SymSamp; i < 24*SymSamp; i++ {
+		audio[i] = rng.NormFloat64() * 0.05
 	}
 	lead := 640
 	buf := concatLead(make([]float64, lead), audio)
-	batch, err := DecodeAt(buf, Detection{Length: LengthLong, Start: lead, FreqHz: 0})
-	if err != nil {
+	if _, err := DecodeAt(buf, Detection{Length: LengthLong, Start: lead, FreqHz: 0}); err != nil {
 		t.Fatalf("damaged long frame should still decode at the true start: %v", err)
 	}
 	rx := NewReceiver()
 	ev := feedStream(rx, buf, []int{360})
-	var frames, cancels int
+	var frames, cancels, arrives int
 	for _, e := range ev {
+		near := absInt(e.Start-lead) <= sameFrameSamples
+		if e.Kind == EventArriving && near {
+			arrives++
+		}
+		if e.Kind == EventCancelled && near {
+			cancels++
+		}
 		if e.Kind == EventFrame && e.Length == LengthLong && bitsEqual(e.Result.Payload, pay) {
 			frames++
 		}
-		if e.Kind == EventCancelled {
-			cancels++
-		}
 	}
-	if frames != 1 {
-		t.Fatalf("cancelled-but-found: frames=%d cancels=%d batchStart=%d events=%d", frames, cancels, batch.Start, len(ev))
+	if arrives == 0 || cancels == 0 || frames != 1 {
+		t.Fatalf("cancelled-but-found: arrive=%d cancel=%d frame=%d events=%+v", arrives, cancels, frames, ev)
 	}
 }
 
@@ -274,13 +281,9 @@ func TestTimedReplyStreaming(t *testing.T) {
 		}
 		rx := NewReceiver()
 		rx.ArmTimedReply(trueStart - int(0.7*float64(SampleRate)))
-		// Idle detection may still find the frame; timed search must not be
-		// the reason if the start is outside ±0.5 s. Disarm idle by checking
-		// SearchTimed separately; here we only require no crash and that a
-		// reported timed-window miss does not invent a wrong start.
-		_ = feedStream(rx, buf, []int{360})
-		if _, err := SearchTimed(buf, length, trueStart-int(0.7*float64(SampleRate))); err == nil {
-			t.Fatalf("%s: timed search reported a frame outside the window", length)
+		rx.loadSamples(buf)
+		if _, ok := rx.timedSearchOnly(length); ok {
+			t.Fatalf("%s: streaming timed search reported a frame outside the window", length)
 		}
 	}
 }
@@ -508,4 +511,229 @@ func TestReceiverCPUTiming(t *testing.T) {
 	trackDur := time.Since(t0)
 	trackPct := 100 * trackDur.Seconds() / (float64(len(audio)) / float64(SampleRate))
 	t.Logf("CPU idle %.2f%% of real time, tracking %.2f%%, worst Feed %s", idlePct, trackPct, worst)
+}
+
+func TestConcurrentDecode(t *testing.T) {
+	audio, err := Modulate(LengthShort, goldenShortPayload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errc := make(chan string, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got := Decode(audio)
+			if len(got) == 0 || !bitsEqual(got[0].Payload, goldenShortPayload()) {
+				errc <- "concurrent decode failed"
+			}
+			if _, err := DecodeAt(audio, Detection{Length: LengthShort, Start: 0}); err != nil {
+				errc <- err.Error()
+			}
+		}()
+	}
+	wg.Wait()
+	close(errc)
+	for msg := range errc {
+		t.Fatal(msg)
+	}
+}
+
+func TestSNRCleanAndHighAWGN(t *testing.T) {
+	for _, length := range []Length{LengthShort, LengthLong} {
+		pay := goldenShortPayload()
+		if length == LengthLong {
+			pay = goldenLongPayload()
+		}
+		audio, err := Modulate(length, pay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := DecodeAt(audio, Detection{Length: length, Start: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.SNRDB <= 40 {
+			t.Fatalf("%s clean SNR %.2f, want > 40", length, res.SNRDB)
+		}
+		for _, snr := range []float64{21, 25} {
+			rng := rand.New(rand.NewSource(int64(snr) + int64(length)*31))
+			noisy := append([]float64(nil), audio...)
+			addAWGN2500(noisy, snr, rng)
+			got, err := DecodeAt(noisy, Detection{Length: length, Start: 0})
+			if err != nil {
+				t.Fatalf("%s SNR %.0f: %v", length, snr, err)
+			}
+			if math.Abs(got.SNRDB-snr) > 2 {
+				t.Fatalf("%s SNR %.0f estimate %.2f", length, snr, got.SNRDB)
+			}
+		}
+	}
+}
+
+func TestFlushReportsFrameAtEnd(t *testing.T) {
+	for _, length := range []Length{LengthShort, LengthLong} {
+		pay := goldenShortPayload()
+		if length == LengthLong {
+			pay = goldenLongPayload()
+		}
+		audio, err := Modulate(length, pay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lead := 96
+		buf := append(make([]float64, lead), audio...)
+		buf = append(buf, make([]float64, 4)...)
+		rx := NewReceiver()
+		rx.Feed(buf)
+		found := false
+		for _, e := range rx.Flush() {
+			if e.Kind == EventFrame && e.Length == length && bitsEqual(e.Result.Payload, pay) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s: Flush missed a frame ending near the stream end", length)
+		}
+
+		// Damage the start group so no early notice is raised, but the frame still decodes.
+		damaged := append([]float64(nil), audio...)
+		rng := rand.New(rand.NewSource(21))
+		for i := 8 * SymSamp; i < 24*SymSamp; i++ {
+			damaged[i] = rng.NormFloat64() * 0.05
+		}
+		buf = append(make([]float64, lead), damaged...)
+		if _, err := DecodeAt(buf, Detection{Length: length, Start: lead}); err != nil {
+			t.Fatalf("%s damaged start still needs to decode: %v", length, err)
+		}
+		rx = NewReceiver()
+		rx.Feed(buf)
+		found = false
+		arrive := false
+		for _, e := range append([]Event{}, rx.Flush()...) {
+			if e.Kind == EventArriving {
+				arrive = true
+			}
+			if e.Kind == EventFrame && bitsEqual(e.Result.Payload, pay) {
+				found = true
+			}
+		}
+		if arrive {
+			t.Fatalf("%s: damaged start should not raise an early notice", length)
+		}
+		if !found {
+			t.Fatalf("%s: Flush missed a frame with no early notice", length)
+		}
+	}
+}
+
+func TestFlushRunsPendingTimedSearch(t *testing.T) {
+	audio, err := Modulate(LengthShort, goldenShortPayload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	trueStart := 8000
+	buf := append(make([]float64, trueStart), audio...)
+	rx := NewReceiver()
+	rx.ArmTimedReply(trueStart)
+	rx.Feed(buf)
+	if !rx.timed.active {
+		t.Fatal("timed search should still be pending before Flush")
+	}
+	found := false
+	for _, e := range rx.Flush() {
+		if e.Kind == EventFrame && bitsEqual(e.Result.Payload, goldenShortPayload()) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("Flush did not run the pending timed search")
+	}
+}
+
+func TestEventHistoryTrimmedByAge(t *testing.T) {
+	rx := NewReceiver()
+	rx.nfed = rxRetainSamples + 5000
+	for i := 0; i < 200; i++ {
+		rx.heard = append(rx.heard, heardFrame{start: i * 10})
+		rx.arriving = append(rx.arriving, heardFrame{start: i * 10})
+		rx.cancels = append(rx.cancels, heardFrame{start: i * 10})
+	}
+	rx.trimHeard()
+	if len(rx.heard) > 8 || len(rx.arriving) > 8 || len(rx.cancels) > 8 {
+		t.Fatalf("history not trimmed: heard=%d arriving=%d cancels=%d", len(rx.heard), len(rx.arriving), len(rx.cancels))
+	}
+}
+
+func TestCleanFrameSingleNotice(t *testing.T) {
+	for _, tc := range []struct {
+		length Length
+		pay    []byte
+	}{
+		{LengthShort, goldenShortPayload()},
+		{LengthLong, goldenLongPayload()},
+	} {
+		audio, err := Modulate(tc.length, tc.pay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rx := NewReceiver()
+		n := 0
+		for _, e := range feedStream(rx, concatLead(make([]float64, 800), audio), []int{360}) {
+			if e.Kind == EventArriving {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("%s raised %d notices, want 1", tc.length, n)
+		}
+	}
+}
+
+func TestStrongerFrameAfterWeakFalseStart(t *testing.T) {
+	longPay := goldenLongPayload()
+	ch, err := EncodeChain(LengthLong, longPay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	weak := ModulateTones(ch.Tones[:24], 0)
+	rng := rand.New(rand.NewSource(4))
+	for i := 5 * SymSamp; i < len(weak); i++ {
+		weak[i] = rng.NormFloat64() * 0.05
+	}
+	short, err := Modulate(LengthShort, goldenShortPayload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf []float64
+	buf = append(buf, make([]float64, 640)...)
+	buf = append(buf, weak...)
+	buf = append(buf, make([]float64, 2000)...)
+	realStart := len(buf)
+	buf = append(buf, short...)
+	buf = append(buf, make([]float64, 800)...)
+	rx := NewReceiver()
+	ev := feedStream(rx, buf, []int{360})
+	weakNotice, strongNotice, frame := false, false, false
+	for _, e := range ev {
+		if e.Kind == EventArriving && absInt(e.Start-640) < 2000 {
+			weakNotice = true
+		}
+		if e.Kind == EventArriving && absInt(e.Start-realStart) <= 4 {
+			strongNotice = true
+		}
+		if e.Kind == EventFrame && bitsEqual(e.Result.Payload, goldenShortPayload()) {
+			frame = true
+		}
+	}
+	if !weakNotice {
+		t.Fatal("weak false start did not raise a notice")
+	}
+	if !strongNotice {
+		t.Fatalf("stronger frame after a weak false start got no notice: %+v", ev)
+	}
+	if !frame {
+		t.Fatal("stronger frame was not decoded")
+	}
 }

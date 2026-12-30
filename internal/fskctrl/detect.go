@@ -215,7 +215,7 @@ func refinePeakWindow(samples []float64, p peak, coarseCFO float64, length Lengt
 		return scoreExact(samples, start, 0, length, tab)
 	}
 	bestStart, bestCFO, bestScore := refineGeneric(samples, p.start, coarseCFO, p.score, need, startLo, startHi, scoreFn)
-	raw := DemodSymbolEnergiesRaw(samples, bestStart, length.TotalSyms(), bestCFO)
+	raw := DemodSymbolEnergiesSNR(samples, bestStart, length.TotalSyms(), bestCFO)
 	snr, valid := estimateSNR(length, raw, nil)
 	return Detection{
 		Length:   length,
