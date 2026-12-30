@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/e14tech/ionlink/internal/channel"
+	"github.com/e14tech/ionlink/internal/dsp"
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
@@ -208,18 +209,68 @@ func TestSNRTrackOFDMShortHighestGearAndRemainder(t *testing.T) {
 	}
 
 	clean1 := EncodeDataFrame(1, snrTrackTestHeader(), payload)
-	nSym := proto.TrainSymbols + proto.DataOFDMSymbols(1)
-	spans := snrTrackSymbolSpans(nSym, snrTrackOFDMBlock, snrTrackOFDMHalf)
-	if nSym%snrTrackOFDMBlock != 0 && nSym%snrTrackOFDMBlock < snrTrackOFDMHalf {
-		last := spans[len(spans)-1]
-		if last[1]-last[0] <= snrTrackOFDMBlock {
-			t.Fatalf("remainder should merge, last span %v nSym %d", last, nSym)
-		}
+	nSym1 := proto.TrainSymbols + proto.DataOFDMSymbols(1)
+	if nSym1%snrTrackOFDMBlock != snrTrackOFDMHalf {
+		t.Fatalf("gear 1 symbols %d should leave a remainder of %d", nSym1, snrTrackOFDMHalf)
 	}
 	noisy1, pwr1 := snrTrackAddAWGN(clean1, 12, rand.New(rand.NewSource(13)))
 	fr1 := MeasureBlockSNROFDM(noisy1, 0, 1, 0, snrTrackTrueNoise(pwr1, 12, 500), nil)
-	if len(fr1.Blocks) != len(spans) {
-		t.Fatalf("gear 1 blocks %d, want %d", len(fr1.Blocks), len(spans))
+	want1 := nSym1 / snrTrackOFDMBlock
+	if nSym1%snrTrackOFDMBlock >= snrTrackOFDMHalf {
+		want1++
+	}
+	if len(fr1.Blocks) != want1 {
+		t.Fatalf("gear 1 blocks %d, want %d", len(fr1.Blocks), want1)
+	}
+	last1 := fr1.Blocks[len(fr1.Blocks)-1]
+	if last1.Samples < snrTrackOFDMHalf*proto.SymbolLen {
+		t.Fatalf("gear 1 remainder block too short: %+v", last1)
+	}
+
+	// Gear 3 leaves 4 symbols, shorter than half a block, so they merge.
+	nSym3 := proto.TrainSymbols + proto.DataOFDMSymbols(3)
+	if rem := nSym3 % snrTrackOFDMBlock; rem == 0 || rem >= snrTrackOFDMHalf {
+		t.Fatalf("gear 3 symbols %d should leave a merged remainder, rem %d", nSym3, rem)
+	}
+	clean3 := EncodeDataFrame(3, snrTrackTestHeader(), payload)
+	noisy3, pwr3 := snrTrackAddAWGN(clean3, 12, rand.New(rand.NewSource(14)))
+	fr3 := MeasureBlockSNROFDM(noisy3, 0, 3, 0, snrTrackTrueNoise(pwr3, 12, 2300), nil)
+	want3 := nSym3 / snrTrackOFDMBlock
+	if len(fr3.Blocks) != want3 {
+		t.Fatalf("gear 3 blocks %d, want %d after remainder merge", len(fr3.Blocks), want3)
+	}
+	last3 := fr3.Blocks[len(fr3.Blocks)-1]
+	mergedSyms := snrTrackOFDMBlock + nSym3%snrTrackOFDMBlock
+	if last3.Samples < mergedSyms*proto.SymbolLen {
+		t.Fatalf("gear 3 merged block samples %d, want at least %d", last3.Samples, mergedSyms*proto.SymbolLen)
+	}
+}
+
+func TestSNRTrackOFDMBandlimitedFallback(t *testing.T) {
+	payload := snrTrackTestPayload()
+	for _, gear := range []int{1, 2, 3, 4} {
+		clean := EncodeDataFrame(gear, snrTrackTestHeader(), payload)
+		nFrames := 8
+		if proto.Gears[gear].BWHz == 500 {
+			nFrames = 12
+		}
+		for _, snr := range []float64{5, 15} {
+			var errs []float64
+			for i := 0; i < nFrames; i++ {
+				rng := rand.New(rand.NewSource(int64(6100 + gear*30 + int(snr)*3 + i)))
+				noisy, _ := snrTrackAddAWGN(clean, snr, rng)
+				filtered := dsp.RXBandpass(noisy)
+				fr := MeasureBlockSNROFDM(filtered, 0, gear, 0, SNRTrackNoise{}, nil)
+				mean, n := snrTrackFrameMeanSNR(fr)
+				if n == 0 {
+					t.Fatalf("gear %d snr %.0f bandlimited fallback: no valid blocks", gear, snr)
+				}
+				errs = append(errs, mean-snr)
+			}
+			if e := snrTrackMean(errs); math.Abs(e) > 1.5 {
+				t.Errorf("gear %d snr %.0f bandlimited fallback mean signed error %.2f dB", gear, snr, e)
+			}
+		}
 	}
 }
 

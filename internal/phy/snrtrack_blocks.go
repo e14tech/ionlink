@@ -4,6 +4,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/e14tech/ionlink/internal/dsp"
 	"github.com/e14tech/ionlink/internal/fec"
 	"github.com/e14tech/ionlink/internal/proto"
 	"github.com/e14tech/ionlink/internal/sync"
@@ -103,7 +104,7 @@ func MeasureBlockSNROFDM(samples []float64, start, gear int, cfoHz float64, nois
 
 	density, densOK := snrTrackPickDensity(noise, mode.BWHz)
 	if !densOK {
-		density, densOK = snrTrackOFDMInternalNoise(body)
+		density, densOK = snrTrackOFDMInternalNoise(body, mode)
 	}
 	if !densOK || !snrTrackFinite(density) || density <= 0 {
 		return snrTrackInvalidFrame(failed)
@@ -344,14 +345,21 @@ func snrTrackCarrierTimePower(y complex128) float64 {
 // frame when a tracked snapshot is missing or mismatched.
 //
 // Method snrTrackTrainPairDiff:
-// The two training symbols carry the same known waveform. After WOLA
-// overlap-add the 256-sample FFT windows are not identical: the first
-// symbol is faded in at the body start, and each useful window includes
-// an 8-sample overlap with its neighbour. The estimator therefore
-// differences the repeated interior of the two useful windows, skipping
-// proto.WOLALen samples at each end. The channel cancels, the difference
-// variance is twice the noise variance, and
-// Density = mean((x0-x1)^2) / 2 / 6000.
+// The two training symbols carry the same known waveform, so their
+// difference cancels the channel. After WOLA overlap-add the useful
+// windows are not identical at the edges: the first symbol is faded in
+// at the body start, and each window includes an 8-sample overlap with
+// its neighbour. The estimator therefore windows the 256-sample
+// difference, zeroing proto.WOLALen samples at each end, and takes an
+// unnormalized FFT. Density is read from the occupied carriers,
+// excluding the two band-edge bins when at least five carriers remain:
+//
+//	E[|D[k]|^2] = sum(w^2) * 2 * Density * 6000
+//	Density = mean_interior(|D[k]|^2) / (sum(w^2) * 2 * 6000)
+//
+// sum(w^2) is the window noise gain. Dividing a time-domain difference
+// by 6000 would assume white noise across the full 6 kHz Nyquist band
+// and would read high after dsp.RXBandpass.
 //
 // At 500 Hz this is the primary estimate: both pilots carry SLM signs, so
 // residuals after detectSLM would be fitted down. The same training-pair
@@ -361,32 +369,104 @@ func snrTrackCarrierTimePower(y complex128) float64 {
 // noise does not need SLM signs.
 //
 // Limits: fading or a timing error between the two training symbols
-// inflates the difference; whole-body bandlimiting leaves a small
-// deterministic floor that matters only at high SNR; out-of-band audio
-// is not used.
-func snrTrackOFDMInternalNoise(body []float64) (float64, bool) {
+// inflates the difference. A residual floor remains on the interior
+// carriers, mainly on 500 Hz gears, and pulls the fallback reading low
+// above about 20 dB. Fallback density is bounded below by a conservative
+// fraction of occupied-carrier power, which caps how high a quiet pair
+// can read. Out-of-band audio is not used.
+func snrTrackOFDMInternalNoise(body []float64, mode Mode) (float64, bool) {
 	if len(body) < 2*proto.SymbolLen {
 		return 0, false
 	}
+	diff := make([]complex128, proto.FFTSize)
+	var sumW2 float64
 	skip := proto.WOLALen
-	var acc float64
-	n := 0
-	for i := skip; i < proto.FFTSize-skip; i++ {
+	for i := 0; i < proto.FFTSize; i++ {
 		a := body[proto.CPLen+i]
 		b := body[proto.SymbolLen+proto.CPLen+i]
 		if !snrTrackFinite(a) || !snrTrackFinite(b) {
 			return 0, false
 		}
-		d := a - b
-		acc += d * d
+		w := 1.0
+		if i < skip || i >= proto.FFTSize-skip {
+			w = 0
+		}
+		diff[i] = complex(w*(a-b), 0)
+		sumW2 += w * w
+	}
+	if sumW2 <= 0 {
+		return 0, false
+	}
+	dsp.FFT(diff)
+	// Band-edge occupied carriers carry most of the deterministic
+	// training-pair floor from whole-body filtering. Use the interior
+	// occupied carriers when at least five remain.
+	lo, hi := mode.BinLo, mode.BinHi
+	if hi-lo+1 >= 5 {
+		lo++
+		hi--
+	}
+	var acc float64
+	n := 0
+	for k := lo; k <= hi; k++ {
+		re, im := real(diff[k]), imag(diff[k])
+		acc += re*re + im*im
 		n++
 	}
 	if n == 0 {
 		return 0, false
 	}
-	density := (acc / float64(n)) / 2 / snrTrackNyquistHz
+	density := (acc / float64(n)) / (sumW2 * 2 * snrTrackNyquistHz)
 	if !snrTrackFinite(density) || density <= 0 {
 		return 0, false
 	}
+	// High-SNR bound: when the pair difference is within a few times the
+	// conservative training-pair floor, subtract that floor and do not
+	// report a density below it. 5 and 15 dB sit well above the floor, so
+	// those readings stay unchanged. On 500 Hz the pair floor is
+	// payload-dependent and sits near 20 dB, so a +25 dB fallback reading
+	// can still land a few dB low; the floor clamp keeps that reading from
+	// running away when the pair happens to look quiet.
+	if floor := snrTrackOFDMFallbackFloor(body, mode); floor > 0 && density < 4*floor {
+		density -= floor
+		if density < floor {
+			density = floor
+		}
+	}
 	return density, true
+}
+
+// snrTrackOFDMFallbackFloor is a conservative lower bound on fallback
+// density, proportional to occupied-carrier power. 500 Hz uses a larger
+// fraction because its training-pair floor sits near 20 dB.
+func snrTrackOFDMFallbackFloor(body []float64, mode Mode) float64 {
+	nSym := len(body) / proto.SymbolLen
+	if nSym < 1 {
+		return 0
+	}
+	var p float64
+	n := 0
+	for s := 0; s < nSym && s < proto.TrainSymbols; s++ {
+		off := s * proto.SymbolLen
+		if off+proto.SymbolLen > len(body) {
+			break
+		}
+		Y := fftSymbol(body[off : off+proto.SymbolLen])
+		for b := mode.BinLo; b <= mode.BinHi; b++ {
+			p += snrTrackCarrierTimePower(Y[b])
+		}
+		n++
+	}
+	if n == 0 {
+		return 0
+	}
+	sig := p / float64(n)
+	// k is relative to training-symbol occupied power, which is below the
+	// body mean. Values sit under the measured interior-bin floor so 15 dB
+	// stays above 4*floor and is not corrected.
+	k := 1.2e-6
+	if mode.BWHz == 500 {
+		k = 6.0e-6
+	}
+	return sig * k
 }

@@ -63,8 +63,8 @@ func TestSNRTrackSweep(t *testing.T) {
 		for _, cfo := range cfos {
 			for gear := 1; gear <= 8; gear++ {
 				clean := EncodeDataFrame(gear, snrTrackTestHeader(), payload)
-				var ePilot, eDD, eExist []float64
-				invP, invD, tot := 0, 0, 0
+				var ePilot, eDD, eInt, eExist []float64
+				invP, invD, invI, tot := 0, 0, 0, 0
 				for trial := 0; trial < 8; trial++ {
 					audio := clean
 					if cfo != 0 {
@@ -93,6 +93,12 @@ func TestSNRTrackSweep(t *testing.T) {
 					} else {
 						eDD = append(eDD, mean-snr)
 					}
+					internal := MeasureBlockSNROFDM(noisy, 0, gear, cfo, SNRTrackNoise{}, nil)
+					if mean, n := snrTrackFrameMeanSNR(internal); n == 0 {
+						invI++
+					} else {
+						eInt = append(eInt, mean-snr)
+					}
 					if !math.IsNaN(exist) {
 						eExist = append(eExist, exist)
 					}
@@ -101,12 +107,13 @@ func TestSNRTrackSweep(t *testing.T) {
 				rows = append(rows,
 					row{fam, snr, cfo, "pilot", ePilot, eExist, invP, tot},
 					row{fam, snr, cfo, "dd", eDD, eExist, invD, tot},
+					row{fam, snr, cfo, "internal", eInt, eExist, invI, tot},
 				)
 			}
 
 			cleanFSK := EncodeDataFrame(0, snrTrackTestHeader(), payload)
-			var eP, eD, eE []float64
-			invP, invD, tot := 0, 0, 0
+			var eP, eD, eI, eE []float64
+			invP, invD, invI, tot := 0, 0, 0, 0
 			for trial := 0; trial < 8; trial++ {
 				audio := cleanFSK
 				if cfo != 0 {
@@ -135,6 +142,12 @@ func TestSNRTrackSweep(t *testing.T) {
 				} else {
 					eD = append(eD, mean-snr)
 				}
+				internal := MeasureBlockSNRFSK(noisy, 0, cfo, SNRTrackNoise{}, nil)
+				if mean, n := snrTrackFrameMeanSNR(internal); n == 0 {
+					invI++
+				} else {
+					eI = append(eI, mean-snr)
+				}
 				if !math.IsNaN(exist) {
 					eE = append(eE, exist)
 				}
@@ -142,6 +155,7 @@ func TestSNRTrackSweep(t *testing.T) {
 			rows = append(rows,
 				row{"fsk-data", snr, cfo, "pilot", eP, eE, invP, tot},
 				row{"fsk-data", snr, cfo, "dd", eD, eE, invD, tot},
+				row{"fsk-data", snr, cfo, "internal", eI, eE, invI, tot},
 			)
 
 			for _, length := range []FSKCtrlLength{FSKCtrlLengthShort, FSKCtrlLengthLong} {
@@ -153,8 +167,8 @@ func TestSNRTrackSweep(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				var eSync, eDD, eExist []float64
-				invS, invD, tot := 0, 0, 0
+				var eSync, eDD, eInt, eExist []float64
+				invS, invD, invI, tot := 0, 0, 0, 0
 				for trial := 0; trial < 8; trial++ {
 					audio := clean
 					if cfo != 0 {
@@ -178,6 +192,12 @@ func TestSNRTrackSweep(t *testing.T) {
 					} else {
 						eDD = append(eDD, mean-snr)
 					}
+					internal := MeasureBlockSNRCtrl(noisy, d, SNRTrackNoise{}, nil)
+					if mean, n := snrTrackFrameMeanSNR(internal); n == 0 {
+						invI++
+					} else {
+						eInt = append(eInt, mean-snr)
+					}
 					if existOK {
 						eExist = append(eExist, existSNR-snr)
 					}
@@ -186,6 +206,7 @@ func TestSNRTrackSweep(t *testing.T) {
 				rows = append(rows,
 					row{fam, snr, cfo, "sync", eSync, eExist, invS, tot},
 					row{fam, snr, cfo, "dd", eDD, eExist, invD, tot},
+					row{fam, snr, cfo, "internal", eInt, eExist, invI, tot},
 				)
 			}
 
@@ -195,8 +216,8 @@ func TestSNRTrackSweep(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var eSync, eDD, eExist []float64
-			invS, invD, tot := 0, 0, 0
+			var eSync, eDD, eInt, eExist []float64
+			invS, invD, invI, tot := 0, 0, 0, 0
 			for trial := 0; trial < 6; trial++ {
 				audio := cleanL
 				if cfo != 0 {
@@ -220,6 +241,12 @@ func TestSNRTrackSweep(t *testing.T) {
 				} else {
 					eDD = append(eDD, mean-snr)
 				}
+				internal := MeasureBlockSNRGearL(noisy, d, SNRTrackNoise{}, nil)
+				if mean, n := snrTrackFrameMeanSNR(internal); n == 0 {
+					invI++
+				} else {
+					eInt = append(eInt, mean-snr)
+				}
 				if existOK {
 					eExist = append(eExist, existSNR-snr)
 				}
@@ -227,6 +254,7 @@ func TestSNRTrackSweep(t *testing.T) {
 			rows = append(rows,
 				row{"gear-l", snr, cfo, "sync", eSync, eExist, invS, tot},
 				row{"gear-l", snr, cfo, "dd", eDD, eExist, invD, tot},
+				row{"gear-l", snr, cfo, "internal", eInt, eExist, invI, tot},
 			)
 		}
 	}
