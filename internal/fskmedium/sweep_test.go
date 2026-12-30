@@ -12,15 +12,26 @@ import (
 	"github.com/e14tech/ionlink/internal/phy"
 )
 
-// Sweep command:
+// Run sweeps one at a time:
 //
-//	IONLINK_FSK_SWEEP=1 go test ./internal/fskmedium/ -run TestSweepMedium -v -timeout 60m
+//	IONLINK_FSK_SWEEP=1 go test ./internal/fskmedium/ -run TestSweepMediumThreshold -v -timeout 120m
+//	IONLINK_FSK_SWEEP=1 go test ./internal/fskmedium/ -run TestSweepMediumSensitivity -v -timeout 120m
+//	IONLINK_FSK_SWEEP=1 go test ./internal/fskmedium/ -run TestSweepMediumBlind -v -timeout 120m
+//	IONLINK_FSK_SWEEP=1 go test ./internal/fskmedium/ -run TestSweepMediumTimed -v -timeout 120m
+//	IONLINK_FSK_SWEEP=1 go test ./internal/fskmedium/ -run TestSweepMediumMixup -v -timeout 120m
+//
+// Sensitivity, blind and timed sweeps accept:
+//
+//	IONLINK_MEDIUM_TYPES=M-B,M-A,ML-B
+//	IONLINK_MEDIUM_CHANNELS=awgn,good,moderate,poor
 //
 // Blind trials and SNR range can be overridden:
 //
 //	IONLINK_MEDIUM_BLIND_TRIALS=200
 //	IONLINK_MEDIUM_SNR_MIN=-16
 //	IONLINK_MEDIUM_SNR_MAX=-8
+//
+// Invalid override values fail the test.
 
 func TestSweepMediumThreshold(t *testing.T) {
 	sweepEnabled(t)
@@ -118,17 +129,22 @@ func TestSweepMediumThreshold(t *testing.T) {
 		for ti, th := range thresholds {
 			t.Logf("  thresh %.3f  candidates/hour %d", th, totals[ti])
 		}
-		t.Logf("%s chunk max-score distribution: min %.4f p50 %.4f p90 %.4f p99 %.4f max %.4f",
+		t.Logf("%s distribution of 20 s chunk maxima: min %.4f p50 %.4f p90 %.4f p99 %.4f max %.4f",
 			typ, minFloat(maxes), percentile(maxes, 0.50), percentile(maxes, 0.90), percentile(maxes, 0.99), maxFloat(maxes))
 	}
 }
 
 func TestSweepMediumSensitivity(t *testing.T) {
 	sweepEnabled(t)
+	types := sweepTypes(t)
+	channels := sweepChannels(t)
 	need := 120
-	for _, typ := range AllTypes {
+	for _, typ := range types {
 		traces := map[string]fadingTrace{}
-		for _, ch := range []string{"good", "moderate", "poor"} {
+		for _, ch := range channels {
+			if ch == "awgn" {
+				continue
+			}
 			seed := fadingSeed(typ, ch, 1)
 			t.Logf("%s sensitivity %s fading seed %d", typ, ch, seed)
 			traces[ch] = buildFadingFramesN(t, typ, ch, seed, need)
@@ -136,11 +152,11 @@ func TestSweepMediumSensitivity(t *testing.T) {
 				t.Fatalf("%s %s fading traces have %d frames, want %d", typ, ch, traces[ch].count(), need)
 			}
 		}
-		t.Logf("%s sensitivity (true start). Fading SNR estimate error is against nominal SNR. 100 trials give only rough 90%% points.", typ)
+		t.Logf("%s sensitivity (true start). Fading SNR estimate error is against nominal SNR. SNR error covers successful decodes only. 100 trials give only rough 90%% points.", typ)
 		t.Logf("%8s %6s %8s %8s %8s %10s", "ch", "snr", "plain", "fall", "n", "snrMAE")
 		rates := map[string][]sweepRate{}
 		snrs := map[string][]float64{}
-		for _, chName := range []string{"awgn", "good", "moderate", "poor"} {
+		for _, chName := range channels {
 			for snr := -18.0; snr <= -4.0; snr++ {
 				plainOK, fallOK := 0, 0
 				n := 100
@@ -190,7 +206,7 @@ func TestSweepMediumSensitivity(t *testing.T) {
 				snrs[chName] = append(snrs[chName], snr)
 			}
 		}
-		for _, ch := range []string{"awgn", "good", "moderate", "poor"} {
+		for _, ch := range channels {
 			t.Logf("%s %s 50%%/90%% plain %s/%s dB  plain+fallback %s/%s dB",
 				typ, ch,
 				formatCrossing(snrs[ch], rates[ch], true, 0.50),
@@ -203,14 +219,22 @@ func TestSweepMediumSensitivity(t *testing.T) {
 
 func TestSweepMediumBlind(t *testing.T) {
 	sweepEnabled(t)
-	n := envInt("IONLINK_MEDIUM_BLIND_TRIALS", 100)
-	snrMin := envFloat("IONLINK_MEDIUM_SNR_MIN", -18)
-	snrMax := envFloat("IONLINK_MEDIUM_SNR_MAX", -4)
+	types := sweepTypes(t)
+	channels := sweepChannels(t)
+	n := envInt(t, "IONLINK_MEDIUM_BLIND_TRIALS", 100)
+	snrMin := envFloat(t, "IONLINK_MEDIUM_SNR_MIN", -18)
+	snrMax := envFloat(t, "IONLINK_MEDIUM_SNR_MAX", -4)
+	if snrMin > snrMax {
+		t.Fatalf("IONLINK_MEDIUM_SNR_MIN %.3f is above IONLINK_MEDIUM_SNR_MAX %.3f", snrMin, snrMax)
+	}
 	need := n + 20
-	for _, typ := range AllTypes {
+	for _, typ := range types {
 		s := specOf(typ)
 		traces := map[string]fadingTrace{}
-		for _, ch := range []string{"good", "moderate", "poor"} {
+		for _, ch := range channels {
+			if ch == "awgn" {
+				continue
+			}
 			seed := fadingSeed(typ, ch, 2)
 			t.Logf("%s blind %s fading seed %d trials %d snr %.0f..%.0f", typ, ch, seed, n, snrMin, snrMax)
 			traces[ch] = buildFadingFramesN(t, typ, ch, seed, need)
@@ -218,9 +242,9 @@ func TestSweepMediumBlind(t *testing.T) {
 				t.Fatalf("%s %s fading traces have %d frames, want %d", typ, ch, traces[ch].count(), need)
 			}
 		}
-		t.Logf("%s blind batch detection", typ)
+		t.Logf("%s blind batch detection, single-type detection of the sent type only", typ)
 		t.Logf("%8s %6s %8s %8s %8s", "ch", "snr", "sync", "decode", "n")
-		for _, chName := range []string{"awgn", "good", "moderate", "poor"} {
+		for _, chName := range channels {
 			for snr := snrMin; snr <= snrMax+1e-9; snr++ {
 				type trialOut struct {
 					sync, dec bool
@@ -242,7 +266,7 @@ func TestSweepMediumBlind(t *testing.T) {
 						}
 					}
 					decoded := false
-					for _, r := range DecodeWithOptions(clip, Options{}) {
+					for _, r := range decodeDetections(clip, dets, Options{}) {
 						if r.Type == typ && bitsEqual(r.Payload, pay) {
 							decoded = true
 							break
@@ -270,10 +294,15 @@ func TestSweepMediumBlind(t *testing.T) {
 
 func TestSweepMediumTimed(t *testing.T) {
 	sweepEnabled(t)
+	types := sweepTypes(t)
+	channels := sweepChannels(t)
 	need := 80
-	for _, typ := range AllTypes {
+	for _, typ := range types {
 		traces := map[string]fadingTrace{}
-		for _, ch := range []string{"good", "moderate", "poor"} {
+		for _, ch := range channels {
+			if ch == "awgn" {
+				continue
+			}
 			seed := fadingSeed(typ, ch, 3)
 			t.Logf("%s timed %s fading seed %d", typ, ch, seed)
 			traces[ch] = buildFadingFramesN(t, typ, ch, seed, need)
@@ -283,7 +312,7 @@ func TestSweepMediumTimed(t *testing.T) {
 		}
 		t.Logf("%s timed search", typ)
 		t.Logf("%8s %6s %8s %10s %10s", "ch", "snr", "ok", "med|dt|", "med|df|")
-		for _, chName := range []string{"awgn", "good", "moderate", "poor"} {
+		for _, chName := range channels {
 			levels := []float64{-16, -12, -8, -4}
 			if chName == "awgn" {
 				levels = append([]float64{-18}, levels...)
@@ -330,8 +359,7 @@ func TestSweepMediumTimed(t *testing.T) {
 
 func TestSweepMediumMixup(t *testing.T) {
 	sweepEnabled(t)
-	n := 100
-	need := n + 20
+	need := 70
 	mediumTraces := map[string]map[Type]fadingTrace{}
 	slowShortTraces := map[string]phyTrace{}
 	slowLongTraces := map[string]phyTrace{}
@@ -368,12 +396,24 @@ func TestSweepMediumMixup(t *testing.T) {
 	)
 	kinds := []sendKind{sendMB, sendMA, sendMLB, sendSlowShort, sendSlowLong, sendGearL}
 	kindName := []string{"M-B", "M-A", "ML-B", "slow-short", "slow-long", "gear-L"}
+	levels := []float64{-16, -14, -12, -10, -8, 10}
 
-	t.Logf("mix-up: wrong-type CRC passes, lost frames, and 8-candidate cap hits")
+	t.Logf("mix-up: wrong CRC passes (including same-type wrong payload), lost frames, and 8-candidate cap hits")
+	t.Logf("10 gear L trials per point is only a screen")
 	t.Logf("%10s %8s %6s %8s %8s %8s %8s %8s %8s", "send", "ch", "snr", "wrong", "lost", "capMB", "capMA", "capMLB", "n")
+
+	type tot struct {
+		wrong, lost, capMB, capMA, capMLB, n int
+	}
+	totals := map[sendKind]tot{}
+
 	for _, chName := range []string{"awgn", "good"} {
-		for snr := -16.0; snr <= -8.0; snr++ {
+		for _, snr := range levels {
 			for _, kind := range kinds {
+				n := 50
+				if kind == sendGearL {
+					n = 10
+				}
 				type trialOut struct {
 					wrong, lost          bool
 					capMB, capMA, capMLB bool
@@ -386,16 +426,14 @@ func TestSweepMediumMixup(t *testing.T) {
 						res[trial] = trialOut{err: err}
 						return
 					}
-					dMB := DetectType(clip, TypeMB)
-					dMA := DetectType(clip, TypeMA)
-					dMLB := DetectType(clip, TypeMLB)
-					got := DecodeTypes(clip, AllTypes, Options{})
+					detected := detectMediumTypes(clip)
+					got := decodeTypesFromDetected(clip, AllTypes, detected, Options{})
 					slow := phy.DecodeFSKCtrl(clip)
 					gear := phy.DecodeGearL(clip)
 					out := trialOut{
-						capMB:  len(dMB) >= maxCandidates,
-						capMA:  len(dMA) >= maxCandidates,
-						capMLB: len(dMLB) >= maxCandidates,
+						capMB:  len(detected[TypeMB]) >= maxCandidates,
+						capMA:  len(detected[TypeMA]) >= maxCandidates,
+						capMLB: len(detected[TypeMLB]) >= maxCandidates,
 					}
 					heard := false
 					switch kind {
@@ -403,7 +441,7 @@ func TestSweepMediumMixup(t *testing.T) {
 						for _, r := range got {
 							if r.Type == mediumType && bitsEqual(r.Payload, payBits) {
 								heard = true
-							} else if r.Type != mediumType {
+							} else {
 								out.wrong = true
 							}
 						}
@@ -436,6 +474,8 @@ func TestSweepMediumMixup(t *testing.T) {
 						for _, r := range gear {
 							if phyBytesEqual(r.Payload, payBits) {
 								heard = true
+							} else {
+								out.wrong = true
 							}
 						}
 						if len(got) > 0 || len(slow) > 0 {
@@ -468,9 +508,24 @@ func TestSweepMediumMixup(t *testing.T) {
 					}
 				}
 				t.Logf("%10s %8s %6.0f %8d %8d %8d %8d %8d %8d", kindName[kind], chName, snr, wrong, lost, capMB, capMA, capMLB, n)
+				acc := totals[kind]
+				acc.wrong += wrong
+				acc.lost += lost
+				acc.capMB += capMB
+				acc.capMA += capMA
+				acc.capMLB += capMLB
+				acc.n += n
+				totals[kind] = acc
 			}
 		}
 	}
+	t.Logf("mix-up totals per sent type")
+	t.Logf("%10s %8s %8s %8s %8s %8s %8s", "send", "wrong", "lost", "capMB", "capMA", "capMLB", "n")
+	for _, kind := range kinds {
+		acc := totals[kind]
+		t.Logf("%10s %8d %8d %8d %8d %8d %8d", kindName[kind], acc.wrong, acc.lost, acc.capMB, acc.capMA, acc.capMLB, acc.n)
+	}
+	t.Logf("gear-L totals use 10 trials per point and are only a screen")
 }
 
 type fadingTrace struct {
@@ -638,16 +693,7 @@ func impairBlind(typ Type, chName string, trace fadingTrace, snr float64, trial 
 	if cfo != 0 {
 		audio = shiftClipCFO(audio, cfo)
 	}
-	leadNoise := make([]float64, margin)
-	tailNoise := make([]float64, margin)
-	for i := 0; i < margin; i++ {
-		leadNoise[i] = rng.NormFloat64() * 0.2
-		tailNoise[i] = rng.NormFloat64() * 0.2
-	}
-	clip = make([]float64, margin+s.samples()+margin)
-	copy(clip, leadNoise)
-	copy(clip[margin:], audio)
-	copy(clip[margin+s.samples():], tailNoise)
+	clip = placeAWGNClip(audio, margin)
 	addNoiseFromPower(clip, nominalFramePower, snr, rng)
 	return clip, margin, cfo, pay, nil
 }
@@ -681,16 +727,7 @@ func impairTimed(typ Type, chName string, trace fadingTrace, snr float64, trial 
 		if cfo != 0 {
 			audio = shiftClipCFO(audio, cfo)
 		}
-		leadNoise := make([]float64, margin)
-		tailNoise := make([]float64, margin)
-		for i := 0; i < margin; i++ {
-			leadNoise[i] = rng.NormFloat64() * 0.2
-			tailNoise[i] = rng.NormFloat64() * 0.2
-		}
-		clip = make([]float64, margin+s.samples()+margin)
-		copy(clip, leadNoise)
-		copy(clip[margin:], audio)
-		copy(clip[margin+s.samples():], tailNoise)
+		clip = placeAWGNClip(audio, margin)
 		start = margin
 	}
 	addNoiseFromPower(clip, nominalFramePower, snr, rng)
@@ -777,16 +814,7 @@ func impairMixup(kind int, chName string, traces map[Type]fadingTrace, slowShort
 	if cfo != 0 {
 		audio = shiftClipCFO(audio, cfo)
 	}
-	leadNoise := make([]float64, margin)
-	tailNoise := make([]float64, margin)
-	for i := 0; i < margin; i++ {
-		leadNoise[i] = rng.NormFloat64() * 0.2
-		tailNoise[i] = rng.NormFloat64() * 0.2
-	}
-	clip = make([]float64, margin+len(audio)+margin)
-	copy(clip, leadNoise)
-	copy(clip[margin:], audio)
-	copy(clip[margin+len(audio):], tailNoise)
+	clip = placeAWGNClip(audio, margin)
 	addNoiseFromPower(clip, nominalFramePower, snr, rng)
 	return clip, margin, pay, medium, nil
 }
@@ -1086,26 +1114,243 @@ func maxFloat(v []float64) float64 {
 	return m
 }
 
-func envInt(name string, def int) int {
+func envInt(t *testing.T, name string, def int) int {
+	t.Helper()
 	s := os.Getenv(name)
 	if s == "" {
 		return def
 	}
 	n, err := strconv.Atoi(s)
 	if err != nil || n <= 0 {
-		return def
+		t.Fatalf("%s=%q is not a positive integer", name, s)
 	}
 	return n
 }
 
-func envFloat(name string, def float64) float64 {
+func envFloat(t *testing.T, name string, def float64) float64 {
+	t.Helper()
 	s := os.Getenv(name)
 	if s == "" {
 		return def
 	}
 	v, err := strconv.ParseFloat(s, 64)
 	if err != nil {
-		return def
+		t.Fatalf("%s=%q is not a number", name, s)
 	}
 	return v
+}
+
+func sweepTypes(t *testing.T) []Type {
+	t.Helper()
+	s := os.Getenv("IONLINK_MEDIUM_TYPES")
+	if s == "" {
+		return append([]Type(nil), AllTypes...)
+	}
+	var out []Type
+	seen := map[Type]bool{}
+	for _, part := range splitCSV(s) {
+		var typ Type
+		switch part {
+		case "M-B", "MB", "m-b", "mb":
+			typ = TypeMB
+		case "M-A", "MA", "m-a", "ma":
+			typ = TypeMA
+		case "ML-B", "MLB", "ml-b", "mlb":
+			typ = TypeMLB
+		default:
+			t.Fatalf("IONLINK_MEDIUM_TYPES=%q has invalid type %q", s, part)
+		}
+		if !seen[typ] {
+			out = append(out, typ)
+			seen[typ] = true
+		}
+	}
+	if len(out) == 0 {
+		t.Fatalf("IONLINK_MEDIUM_TYPES=%q selects no frame types", s)
+	}
+	return out
+}
+
+func sweepChannels(t *testing.T) []string {
+	t.Helper()
+	s := os.Getenv("IONLINK_MEDIUM_CHANNELS")
+	if s == "" {
+		return []string{"awgn", "good", "moderate", "poor"}
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range splitCSV(s) {
+		switch part {
+		case "awgn", "good", "moderate", "poor":
+		default:
+			t.Fatalf("IONLINK_MEDIUM_CHANNELS=%q has invalid channel %q", s, part)
+		}
+		if !seen[part] {
+			out = append(out, part)
+			seen[part] = true
+		}
+	}
+	if len(out) == 0 {
+		t.Fatalf("IONLINK_MEDIUM_CHANNELS=%q selects no channels", s)
+	}
+	return out
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == ',' {
+			part := s[start:i]
+			for len(part) > 0 && (part[0] == ' ' || part[0] == '\t') {
+				part = part[1:]
+			}
+			for len(part) > 0 && (part[len(part)-1] == ' ' || part[len(part)-1] == '\t') {
+				part = part[:len(part)-1]
+			}
+			if part != "" {
+				out = append(out, part)
+			}
+			start = i + 1
+		}
+	}
+	return out
+}
+
+func placeAWGNClip(audio []float64, margin int) []float64 {
+	clip := make([]float64, margin+len(audio)+margin)
+	copy(clip[margin:], audio)
+	return clip
+}
+
+func expectedNoisePower(sigPower, snrDB float64) float64 {
+	if sigPower < 1e-18 {
+		sigPower = 1e-18
+	}
+	snr := math.Pow(10, snrDB/10)
+	return (sigPower / snr) * 6000.0 / 2500.0
+}
+
+func detectMediumTypes(clip []float64) map[Type][]Detection {
+	out := make(map[Type][]Detection, len(AllTypes))
+	for _, typ := range AllTypes {
+		out[typ] = DetectType(clip, typ)
+	}
+	return out
+}
+
+// decodeTypesFromDetected reproduces DecodeTypes from one detection pass per
+// type, including the extra starts borrowed from other types.
+func decodeTypesFromDetected(samples []float64, allowed []Type, detected map[Type][]Detection, opt Options) []Result {
+	types := allowedTypes(allowed)
+	perType := make(map[Type][]Detection, len(types))
+	var starts []int
+	for _, t := range types {
+		dets := append([]Detection(nil), detected[t]...)
+		perType[t] = dets
+		for _, d := range dets {
+			starts = append(starts, d.Start)
+		}
+	}
+	for _, t := range types {
+		s := specOf(t)
+		have := map[int]bool{}
+		for _, d := range perType[t] {
+			have[d.Start] = true
+		}
+		extra := 0
+		for _, st := range starts {
+			if extra+len(perType[t]) >= maxCandidates {
+				break
+			}
+			if have[st] {
+				continue
+			}
+			if st < 0 || st+s.samples() > len(samples) {
+				continue
+			}
+			bestCFO := 0.0
+			bestScore := -1.0
+			for _, cfo := range cfoGrid(coarseCFOStep) {
+				sc := scoreExact(samples, st, s, cfo)
+				if sc > bestScore {
+					bestScore = sc
+					bestCFO = cfo
+				}
+			}
+			p := peak{start: st, score: bestScore}
+			d := refinePeakWindow(samples, s, p, bestCFO, 0, len(samples)-s.samples(), true)
+			perType[t] = append(perType[t], d)
+			have[st] = true
+			extra++
+		}
+		perType[t] = capDetections(perType[t], maxCandidates)
+	}
+	var out []Result
+	seen := map[string]bool{}
+	for _, t := range types {
+		for _, res := range decodeDetections(samples, perType[t], opt) {
+			key := fmt.Sprintf("%d:%d", res.Type, res.Start)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, res)
+		}
+	}
+	return out
+}
+
+func TestAWGNMarginNoisePower(t *testing.T) {
+	const snr = 0.0
+	want := expectedNoisePower(nominalFramePower, snr)
+	check := func(name string, clip []float64, start, nSamp int) {
+		t.Helper()
+		if start <= 0 || start+nSamp >= len(clip) {
+			t.Fatalf("%s: clip layout start=%d n=%d len=%d", name, start, nSamp, len(clip))
+		}
+		lead := framePower(clip, 0, start)
+		tail := framePower(clip, start+nSamp, len(clip)-(start+nSamp))
+		for _, got := range []float64{lead, tail} {
+			if math.Abs(got-want)/want > 0.12 {
+				t.Fatalf("%s margin power %.5f, want %.5f", name, got, want)
+			}
+		}
+	}
+
+	clip, start, _, _, err := impairBlind(TypeMB, "awgn", fadingTrace{}, snr, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("blind", clip, start, Samples(TypeMB))
+
+	clip, start, _, _, _, err = impairTimed(TypeMA, "awgn", fadingTrace{}, snr, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("timed", clip, start, Samples(TypeMA))
+
+	clip, start, _, _, err = impairMixup(0, "awgn", nil, phyTrace{}, phyTrace{}, phyTrace{}, snr, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("mixup", clip, start, Samples(TypeMB))
+}
+
+func TestDecodeTypesFromDetectedMatches(t *testing.T) {
+	pay := payloadFor(TypeMB)
+	audio, err := Modulate(TypeMB, pay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := DecodeTypes(audio, AllTypes, Options{})
+	got := decodeTypesFromDetected(audio, AllTypes, detectMediumTypes(audio), Options{})
+	if len(got) != len(want) {
+		t.Fatalf("decoded %d frames, DecodeTypes gave %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].Type != want[i].Type || got[i].Start != want[i].Start || !bitsEqual(got[i].Payload, want[i].Payload) {
+			t.Fatalf("result %d %+v, want %+v", i, got[i], want[i])
+		}
+	}
 }
