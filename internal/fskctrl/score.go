@@ -39,8 +39,7 @@ func groupsScoreExact(samples []float64, start int, tab *toneTables, groups []sy
 			}
 			var e [NTones]float64
 			toneEnergies(samples[off:off+SymSamp], tab, &e)
-			normalizeEnergies(&e)
-			sum += e[tone]
+			sum += expectedToneShare(&e, tone)
 			n++
 		}
 	}
@@ -48,6 +47,19 @@ func groupsScoreExact(samples []float64, start int, tab *toneTables, groups []sy
 		return 0
 	}
 	return sum / float64(n)
+}
+
+// expectedToneShare returns the expected-tone energy divided by the total
+// energy of all 16 tones, matching normalizeEnergies followed by e[tone].
+func expectedToneShare(e *[NTones]float64, tone int) float64 {
+	var tot float64
+	for k := 0; k < NTones; k++ {
+		tot += e[k]
+	}
+	if tot < 1e-30 {
+		return 1.0 / float64(NTones)
+	}
+	return e[tone] / tot
 }
 
 func longMiddleReadySamples() int {

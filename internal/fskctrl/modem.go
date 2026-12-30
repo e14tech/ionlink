@@ -88,7 +88,34 @@ type toneTables struct {
 	sin [NTones][SymSamp]float64
 }
 
+// hannWin is the periodic Hann window used by the SNR estimator.
+// It is filled once at init and never mutated afterwards.
+var hannWin [SymSamp]float64
+
+// cachedToneTables holds correlator tables for integer CFOs in [-65, 65].
+// Index i stores CFO i-65. Filled once at init and never mutated afterwards.
+var cachedToneTables [131]*toneTables
+
+func init() {
+	for n := 0; n < SymSamp; n++ {
+		hannWin[n] = 0.5 * (1 - math.Cos(2*math.Pi*float64(n)/float64(SymSamp)))
+	}
+	for cfo := -65; cfo <= 65; cfo++ {
+		cachedToneTables[cfo+65] = buildTables(float64(cfo))
+	}
+}
+
 func makeTables(cfoHz float64) *toneTables {
+	if cfoHz == math.Trunc(cfoHz) {
+		i := int(cfoHz)
+		if i >= -65 && i <= 65 {
+			return cachedToneTables[i+65]
+		}
+	}
+	return buildTables(cfoHz)
+}
+
+func buildTables(cfoHz float64) *toneTables {
 	t := &toneTables{}
 	for k := 0; k < NTones; k++ {
 		w := 2 * math.Pi * ToneHz(k, cfoHz) / float64(SampleRate)
@@ -102,7 +129,7 @@ func makeTables(cfoHz float64) *toneTables {
 }
 
 func hannPeriodic(n int) float64 {
-	return 0.5 * (1 - math.Cos(2*math.Pi*float64(n)/float64(SymSamp)))
+	return hannWin[n]
 }
 
 func toneEnergiesHann(seg []float64, tab *toneTables, out *[NTones]float64) {
@@ -111,7 +138,7 @@ func toneEnergiesHann(seg []float64, tab *toneTables, out *[NTones]float64) {
 		c := tab.cos[k][:]
 		s := tab.sin[k][:]
 		for n := 0; n < SymSamp; n++ {
-			x := seg[n] * hannPeriodic(n)
+			x := seg[n] * hannWin[n]
 			re += x * c[n]
 			im += x * s[n]
 		}
@@ -120,15 +147,20 @@ func toneEnergiesHann(seg []float64, tab *toneTables, out *[NTones]float64) {
 }
 
 func toneEnergies(seg []float64, tab *toneTables, out *[NTones]float64) {
+	seg = seg[:SymSamp]
 	for k := 0; k < NTones; k++ {
-		var re, im float64
+		var re0, re1, im0, im1 float64
 		c := tab.cos[k][:]
 		s := tab.sin[k][:]
-		for n := 0; n < SymSamp; n++ {
-			x := seg[n]
-			re += x * c[n]
-			im += x * s[n]
+		for n := 0; n < SymSamp; n += 2 {
+			x0, x1 := seg[n], seg[n+1]
+			re0 += x0 * c[n]
+			re1 += x1 * c[n+1]
+			im0 += x0 * s[n]
+			im1 += x1 * s[n+1]
 		}
+		re := re0 + re1
+		im := im0 + im1
 		out[k] = re*re + im*im
 	}
 }
