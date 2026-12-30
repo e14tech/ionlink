@@ -5,6 +5,7 @@ package arq
 import (
 	"errors"
 	"math/rand"
+	randv2 "math/rand/v2"
 	"sync"
 	"time"
 
@@ -307,6 +308,24 @@ func New(cfg Config) *Engine {
 	}
 }
 
+func (e *Engine) pickSession() byte {
+	prev := e.session
+	if prev == 0 {
+		prev = e.endedID
+	}
+	for {
+		var s byte
+		if e.cfg.RandSeed != 0 && e.rng != nil {
+			s = byte(e.rng.Intn(255) + 1)
+		} else {
+			s = byte(randv2.IntN(255) + 1)
+		}
+		if s != 0 && s != prev && s != e.endedID {
+			return s
+		}
+	}
+}
+
 func (e *Engine) now() time.Time {
 	if e.cfg.Now != nil {
 		return e.cfg.Now()
@@ -395,10 +414,7 @@ func (e *Engine) Connect(src, dst string) error {
 	if e.cfg.Session != 0 {
 		e.session = e.cfg.Session
 	} else {
-		e.session = byte(time.Now().UnixNano() & 0xff)
-		if e.session == 0 {
-			e.session = 1
-		}
+		e.session = e.pickSession()
 	}
 	e.resetSessionFields()
 	e.state = StateCalling

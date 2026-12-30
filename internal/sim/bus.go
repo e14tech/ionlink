@@ -105,7 +105,7 @@ func NewSession(seed int64, profile Profile, gear int) *Session {
 	cfg := func(call string) arq.Config {
 		return arq.Config{
 			MyCall: call, Bandwidth: 2300, Listen: true, StartGear: gear,
-			MaxRetry: 16, Session: byte(1 + seed%200), NoCompress: true,
+			MaxRetry: 16, Session: byte(1 + seed%200), RandSeed: seed, NoCompress: true,
 			LiveTiming: true, ReplyWait: 1700 * time.Millisecond,
 			Now: clk.Now, AGCBlank: proto.SampleRate * proto.PostTXGuardMs / 1000,
 		}
