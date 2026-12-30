@@ -17,6 +17,9 @@ type Code struct {
 	// Tanner graph
 	checkEdges [][]int // check -> variable indices
 	varEdges   [][]int // variable -> check indices
+	// Flat edge tables for the fast decoder. Built once, then read-only.
+	tablesOnce sync.Once
+	tables     *edgeTables
 }
 
 var (
@@ -341,6 +344,14 @@ func (c *Code) DepunctureLLR(llr []float64, rate34 bool) []float64 {
 // Decode runs a normalized min-sum decoder. llr length must be N (use DepunctureLLR).
 // Positive LLR means bit 0. Returns information bits and whether all checks passed.
 func (c *Code) Decode(llr []float64, maxIter int) (info []byte, ok bool) {
+	if maxIter <= 0 {
+		maxIter = 40
+	}
+	return c.decodeFast(llr, maxIter)
+}
+
+// decodeRef is the original per-call decoder, kept as a bit-identical reference.
+func (c *Code) decodeRef(llr []float64, maxIter int) (info []byte, ok bool) {
 	if maxIter <= 0 {
 		maxIter = 40
 	}
