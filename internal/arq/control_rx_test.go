@@ -12,6 +12,7 @@ import (
 func TestEngineAcceptsImpairedNAKAfterPrefix(t *testing.T) {
 	a := New(Config{MyCall: "A", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
 	a.state = StateConnected
+	a.setTurn(turnHolder)
 	a.session = 9
 	a.awaitAck = true
 	a.gear = 1

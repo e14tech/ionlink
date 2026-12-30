@@ -5,8 +5,8 @@ All notable IonLink releases are recorded here. Wire-format details live in
 
 ## v0.7.0 — unreleased
 
-RX false-chirp-lock fix, plus the ARQ changes below. Protocol version is 7.
-v0.7.0 stations cannot talk to v0.6.0 stations.
+RX false-chirp-lock fix, plus the ARQ changes below. Protocol version is 8.
+v0.7.0 stations cannot talk to protocol version 7 stations.
 
 - Chirp CFAR normalises each 80 ms window against `max(globalMedian, localEnergy)`,
   with matched-chirp energy subtracted and local noise scaled by `1.60` so
@@ -81,24 +81,42 @@ ARQ and host changes in this unreleased version:
   after a drop to a slower gear. v0.4.1, v0.5.0, and v0.6.0 contain the
   same code.
 - ACK, NAK, and BREAK now carry the next expected sequence number, modulo 16.
-- Hang-up retries in both roles, and ends within 30 s.
-- A connected session with a silent peer ends after 90 s.
+- Hang-up retries in both roles, and ends within 60 s.
+- A connected session with a silent peer ends after 150 s.
 - CONNECT is accepted only when idle.
 - Data-port bytes are accepted only after CONNECT has been sent or a call
   has been received.
 - PTT events now cover control frames.
+- Turn-taking uses HOLDER, HANDING_OVER, and LISTENER. OVER carries a
+  turn number. ACK_OVER (`0x19`) confirms a handoff. STATUS (`0x1B`)
+  polls an idle holder and asks for a safe gear before a re-cut.
+  Frame code `0x1A` is unused. Protocol version is 8.
+- Reply timing uses the computed burst end. OVER and STATUS waits are
+  7 s. A silent session ends after 150 s. Teardown gives up after 60 s.
+- DISC carries the next expected sequence. A session end reports
+  delivered, unknown, and unsent byte counts.
+- Measured SNR and reported SNR are kept apart. The receiver no longer
+  steps its own sending gear on a NAK.
+- A lost OVER is repeated after the 7 s wait.
+- Data resends use one puncture version for now.
+- Data headers carry frames still to come, not burst length minus one.
+  Protocol version stays 8.
+- Host PING sends STATUS when the station is idle. A received PING frame
+  is ignored.
 
 Known limits of the ARQ changes:
 
 - Two stations that call each other within about 0.3 s never connect.
-- A lost OVER leaves the sender waiting.
 - Idle listening uses more CPU than v0.6.0.
 - IonLink does not send a station ID, so the operator must identify.
 - Long messages can still stall on a weaker signal. In simulated calls
-  over a recorded 30 m band noise loop, 1 KB messages arrived whole in
+  over a recorded 30 m band noise loop with simulated room echoes added
+  on top of the recorded radio noise, 1 KB messages arrived whole in
   9 of 10 runs at 20 dB SNR and 4 of 10 at 10 dB (the test gives up
-  after 20 s without progress), never with wrong bytes. Short 76-byte
-  messages arrived in 89 of 90 runs at 5 to 20 dB.
+  after 20 s without progress), never with wrong bytes. Without echoes,
+  the same test finished 10 of 10 at 20 dB and 10 of 10 at 10 dB, with
+  no wrong bytes. Short 76-byte messages arrived in 89 of 90 runs at
+  5 to 20 dB.
 
 ## v0.6.0 — 2026-12-20
 

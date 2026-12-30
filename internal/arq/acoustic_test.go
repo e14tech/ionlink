@@ -86,8 +86,9 @@ func TestFalseChirpDoesNotDropFollowingConnect(t *testing.T) {
 }
 
 func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 64, Session: 17, NoCompress: true, ReplyWait: 150 * time.Millisecond})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 64, Session: 17, NoCompress: true, ReplyWait: 150 * time.Millisecond})
+	now := time.Unix(1000, 0)
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 64, Session: 17, NoCompress: true, LiveTiming: true, Now: func() time.Time { return now }})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 64, Session: 17, NoCompress: true, LiveTiming: true, Now: func() time.Time { return now }})
 	a.Connect("KE0AAA", "KE0BBB")
 
 	payload := bytes.Repeat([]byte("IonLink-air-modem-"), 58) // 1044 bytes
@@ -97,9 +98,12 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 
 	seed := int64(31)
 	wrote := false
-	startGear := 4
+	startGear := 6
 	sawDrop := false
+	minGear := 8
+	maxGear := 0
 	chunk := proto.SampleRate * 30 / 1000 // 360 samples
+	silence := make([]float64, chunk)
 
 	impair := func(pcm []float64) []float64 {
 		seed++
@@ -120,67 +124,73 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 		}
 	}()
 
-	streamBurst := func(dst *Engine, pcm []float64) {
-		pcm = impair(pcm)
-		for off := 0; off < len(pcm); off += chunk {
-			end := off + chunk
-			if end > len(pcm) {
-				end = len(pcm)
+	var qa, qb []float64 // qa: a->b, qb: b->a
+	var posa, posb int
+	step := func() {
+		if qa == nil {
+			if tx := a.PullTX(); len(tx) > 0 {
+				qa, posa = impair(tx), 0
 			}
-			dst.PushRX(pcm[off:end])
 		}
-		// 100 ms of post-burst audio lets data-RX see the noise floor and
-		// emit a NAK without waiting for a 1.58 s control window.
-		dst.PushRX(make([]float64, proto.SampleRate/10))
+		if qb == nil {
+			if tx := b.PullTX(); len(tx) > 0 {
+				qb, posb = impair(tx), 0
+			}
+		}
+		ca, cb := silence, silence
+		doneA, doneB := false, false
+		if qa != nil {
+			end := posa + chunk
+			if end >= len(qa) {
+				end = len(qa)
+				doneA = true
+			}
+			cb = make([]float64, chunk)
+			copy(cb, qa[posa:end])
+			posa = end
+		}
+		if qb != nil {
+			end := posb + chunk
+			if end >= len(qb) {
+				end = len(qb)
+				doneB = true
+			}
+			ca = make([]float64, chunk)
+			copy(ca, qb[posb:end])
+			posb = end
+		}
+		now = now.Add(30 * time.Millisecond)
+		a.PushRX(ca)
+		b.PushRX(cb)
+		if doneA {
+			qa, posa = nil, 0
+			a.NoteTXDone()
+		}
+		if doneB {
+			qb, posb = nil, 0
+			b.NoteTXDone()
+		}
 	}
 
-	// Gear 0 frames are 4.69 s. A 1 KB payload can need about 40 of them
-	// after the link steps down off OFDM, plus CONNECT/ACK control frames.
-	deadline := time.Now().Add(720 * time.Second)
-	for step := 0; step < 800; step++ {
-		if time.Now().After(deadline) {
-			break
-		}
-		moved := false
-		for poll := 0; poll < 6; poll++ {
-			if tx := a.PullTX(); len(tx) > 0 {
-				streamBurst(b, tx)
-				a.NoteTXDone()
-				moved = true
-			}
-			if tx := b.PullTX(); len(tx) > 0 {
-				streamBurst(a, tx)
-				b.NoteTXDone()
-				moved = true
-			}
-		}
-		if !moved {
-			// Idle live polls while waiting for the reply window.
-			// Keep feeding silence so the busy hang can expire the way a
-			// live microphone stream does.
-			time.Sleep(20 * time.Millisecond)
-			silence := make([]float64, proto.SampleRate/50)
-			a.PushRX(silence)
-			b.PushRX(silence)
-			for poll := 0; poll < 6; poll++ {
-				if tx := a.PullTX(); len(tx) > 0 {
-					streamBurst(b, tx)
-					a.NoteTXDone()
-				}
-				if tx := b.PullTX(); len(tx) > 0 {
-					streamBurst(a, tx)
-					b.NoteTXDone()
-				}
-			}
-		}
-
+	// Run up to 180 s of simulated time on the sample clock.
+	for i := 0; i < 180*34; i++ {
+		step()
 		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
 			a.Write(payload)
 			wrote = true
 			startGear = a.Gear()
+			minGear, maxGear = startGear, startGear
 		}
-		if wrote && a.Gear() < startGear {
-			sawDrop = true
+		if wrote {
+			if g := a.Gear(); g < minGear {
+				minGear = g
+			}
+			if g := a.Gear(); g > maxGear {
+				maxGear = g
+			}
+			if a.Gear() < startGear {
+				sawDrop = true
+			}
 		}
 		if b.RxAvailable() >= len(payload) {
 			break
@@ -192,6 +202,8 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 
 	got := make([]byte, len(payload)+8)
 	n := b.Read(got)
+	t.Logf("t=%.1fs delivered=%d/%d state=%s/%s startGear=%d endGear=%d min=%d max=%d drop=%v",
+		now.Sub(time.Unix(1000, 0)).Seconds(), n, len(payload), a.State(), b.State(), startGear, a.Gear(), minGear, maxGear, sawDrop)
 	if n < len(payload) || !bytes.Equal(got[:len(payload)], payload) {
 		t.Fatalf("acoustic transfer failed n=%d state=%s/%s gear=%d drop=%v", n, a.State(), b.State(), a.Gear(), sawDrop)
 	}
@@ -201,33 +213,16 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 	if !wrote {
 		t.Fatal("never connected")
 	}
-	t.Logf("delivered %d bytes gear %d->%d drop=%v", n, startGear, a.Gear(), sawDrop)
 
-	silence := make([]float64, proto.SampleRate/5)
-	a.PushRX(silence)
-	b.PushRX(silence)
 	a.Disconnect()
-	for step := 0; step < 80; step++ {
-		a.PushRX(make([]float64, proto.SampleRate/50))
-		b.PushRX(make([]float64, proto.SampleRate/50))
-		for poll := 0; poll < 6; poll++ {
-			if tx := a.PullTX(); len(tx) > 0 {
-				streamBurst(b, tx)
-				a.NoteTXDone()
-			}
-			if tx := b.PullTX(); len(tx) > 0 {
-				streamBurst(a, tx)
-				b.NoteTXDone()
-			}
-		}
+	for i := 0; i < 60*34; i++ {
+		step()
 		if a.State() == StateDisc && b.State() == StateDisc {
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("disconnect did not complete a=%s b=%s", a.State(), b.State())
 }
-
 func pushChunk(eng *Engine, q []float64, chunk int) []float64 {
 	if len(q) == 0 {
 		return q
@@ -262,6 +257,14 @@ func TestHFMultipathStreamingControl(t *testing.T) {
 		}
 		toA = pushChunk(a, toA, chunk)
 		toB = pushChunk(b, toB, chunk)
+		// Live sample clock: when nothing is on the air, keep feeding silence so
+		// the delayed CONACK (ReplyWait 4 s) can go out.
+		if len(toA) == 0 {
+			a.PushRX(make([]float64, chunk))
+		}
+		if len(toB) == 0 {
+			b.PushRX(make([]float64, chunk))
+		}
 		if a.State() == StateConnected && b.State() == StateConnected {
 			return
 		}

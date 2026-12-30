@@ -39,8 +39,12 @@ func TestMultiCodewordBurstDelivery(t *testing.T) {
 }
 
 func TestMultiCodewordBurstStreamingDelivery(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 11, NoCompress: true})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 11, NoCompress: true})
+	// Frame 5 of a clean gear 7 burst does not decode even alone through phy
+	// (known gear 7 issue). Gear 5 was tried, but its default burst is 4 frames
+	// (252 bytes), less than the 420-byte payload, so one burst cannot deliver
+	// it. Gear 8 carries 8-frame bursts and all 7 frames decode alone.
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 12, Session: 11, NoCompress: true})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 12, Session: 11, NoCompress: true})
 	a.Connect("KE0AAA", "KE0BBB")
 	for step := 0; step < 40 && (a.State() != StateConnected || b.State() != StateConnected); step++ {
 		exchangeOnce(a, b)

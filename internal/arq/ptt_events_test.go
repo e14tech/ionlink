@@ -28,6 +28,8 @@ func TestPTTEventsBracketEveryTransmission(t *testing.T) {
 		from := len(lines)
 		n := 0
 		for i := 0; i < 700 && n == 0; i++ {
+			// Live waits run on the sample clock, so feed silence while waiting.
+			a.PushRX(make([]float64, 240))
 			n = len(a.PullTX())
 			now = now.Add(20 * time.Millisecond)
 		}

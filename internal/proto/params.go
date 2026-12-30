@@ -7,7 +7,7 @@ const (
 	Version = "0.7.0-dev"
 
 	// ProtoVersion is the 4-bit wire version carried in control frames.
-	ProtoVersion = 7
+	ProtoVersion = 8
 
 	SampleRate = 12000
 	FFTSize    = 256
@@ -134,9 +134,11 @@ const (
 	FrameID      = 0x16
 	FrameOVER    = 0x17
 	FrameBREAK   = 0x18
+	FrameACKOVER = 0x19 // ACK_OVER; 0x1A stays unused
+	FrameSTATUS  = 0x1B
 )
 
-// Timing constants for v0.6.0 live turnaround.
+// Timing constants for live turnaround. Waits are counted in audio samples.
 const (
 	TurnaroundMs    = 350
 	ReplyMarginMs   = 220
@@ -145,6 +147,37 @@ const (
 	BusyHangMs      = 300
 	PTTLeadMinMs    = 50
 	PTTLeadMaxMs    = 80
+
+	// ReplyDelayMs is 50 ms turnaround plus 60 ms for audio chunks.
+	ReplyDelayMs = 110
+	// ShortWaitExtraMs is added to the reply airtime for a first-time data burst.
+	ShortWaitExtraMs = 900
+	// LongWaitMs is the wait after OVER, STATUS, or a repeated data burst.
+	LongWaitMs = 7000
+	// OverHoldMs is how long a caller with no data waits before the first OVER.
+	OverHoldMs = 800
+	// FirstTXMaxMs is the longest first transmission after OVER.
+	FirstTXMaxMs = 5120
+	// IdleStatusFirstMs, IdleStatusSecondMs and IdleStatusPeriodMs space idle STATUS polls.
+	IdleStatusFirstMs  = 5000
+	IdleStatusSecondMs = 10000
+	IdleStatusPeriodMs = 20000
+	// RXLockSlackMs is added to the locked frame length for the RX-lock hold.
+	RXLockSlackMs = 500
+	// SilentSessionSec ends a session with no valid frame.
+	SilentSessionSec = 150
+	// TeardownLimitSec bounds an orderly hang-up.
+	TeardownLimitSec = 60
+	// IdleLimitSec is the default holder idle hang-up. In Config, 0 means this
+	// default and a negative value means never.
+	IdleLimitSec = 600
+	// IdleListenExtraSec is how much later the listener hangs up if the holder is gone.
+	IdleListenExtraSec = 60
+	// RetryJitterCallerMaxMs is the caller's extra delay after a wait expires.
+	RetryJitterCallerMaxMs = 250
+	// RetryJitterPeerMinMs and RetryJitterPeerMaxMs bound the other station's delay.
+	RetryJitterPeerMinMs = 250
+	RetryJitterPeerMaxMs = 600
 )
 
 // ChirpBand returns the up-chirp start/stop frequencies for a bandwidth mode.
@@ -190,23 +223,25 @@ func MaxPayload(gear int) int {
 	return n
 }
 
-// PackGearBurst encodes gear in bits 3–0 and burst length (1–8) in bits 6–4.
-// A single-codeword burst leaves the gear byte equal to the gear index.
-func PackGearBurst(gear, burstLen int) byte {
-	if burstLen < 1 {
-		burstLen = 1
+// PackGearBurst encodes gear in bits 3–0 and frames still to come after this
+// one (0–7) in bits 6–4. A last or only frame leaves the gear byte equal to
+// the gear index.
+func PackGearBurst(gear, framesLeft int) byte {
+	if framesLeft < 0 {
+		framesLeft = 0
 	}
-	if burstLen > MaxBurst {
-		burstLen = MaxBurst
+	if framesLeft > MaxBurst-1 {
+		framesLeft = MaxBurst - 1
 	}
-	return byte(gear&0x0f) | byte(((burstLen-1)&7)<<4)
+	return byte(gear&0x0f) | byte((framesLeft&7)<<4)
 }
 
-// UnpackGearBurst decodes the gear/burst header byte.
-func UnpackGearBurst(b byte) (gear, burstLen int) {
+// UnpackGearBurst decodes the gear/burst header byte. framesLeft is the
+// number of frames still to come after this one in the same burst.
+func UnpackGearBurst(b byte) (gear, framesLeft int) {
 	gear = int(b & 0x0f)
-	burstLen = int((b>>4)&7) + 1
-	return gear, burstLen
+	framesLeft = int((b >> 4) & 7)
+	return gear, framesLeft
 }
 
 // DefaultBurst is the nominal ARQ burst size for a gear before SNR/QRN fallback.
@@ -273,8 +308,12 @@ func TypeNibble(t byte) byte {
 		return 7
 	case FrameBREAK:
 		return 8
-	case FrameDATA:
+	case FrameACKOVER:
+		// Host code 0x19. Nibble 9 was unused on the control wire.
+		// Nibble 10 stays free with 0x1A.
 		return 9
+	case FrameSTATUS:
+		return 11
 	default:
 		return t & 0x0f
 	}
@@ -302,7 +341,9 @@ func TypeFromNibble(n byte) byte {
 	case 8:
 		return FrameBREAK
 	case 9:
-		return FrameDATA
+		return FrameACKOVER
+	case 11:
+		return FrameSTATUS
 	default:
 		return n & 0x0f
 	}

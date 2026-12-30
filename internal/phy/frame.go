@@ -11,18 +11,22 @@ import (
 const txRMS = 0.20
 
 // DataHeader is the 5-byte data-frame header.
-// Type bit 7 is COMP. Length bits 7–6 are the HARQ redundancy version.
-// Gear bits 3–0 are the gear; bits 6–4 are burst length minus one.
+// Type bit 7 is COMP. Length bits 7–6 are reserved and sent as 0.
+// Every frame is sent and decoded as redundancy version 0.
+// Gear bits 3–0 are the gear; bits 6–4 are frames still to come.
 type DataHeader struct {
-	Type     byte
-	Session  byte
-	Seq      byte
-	Length   byte
-	Comp     bool
-	RV       byte
-	Gear     byte
-	BurstLen byte
-	BurstIdx byte
+	Type    byte
+	Session byte
+	Seq     byte
+	Length  byte
+	Comp    bool
+	RV      byte
+	Gear    byte
+	// FramesLeft is the number of frames still to come after this one in
+	// the same burst (0–7). BurstLen is kept as the same unpacked value.
+	BurstLen   byte
+	FramesLeft byte
+	BurstIdx   byte
 }
 
 // PackInfo builds a K-bit information block: header + payload + CRC-32C, zero padded.
@@ -38,16 +42,12 @@ func PackInfo(gear int, h DataHeader, payload []byte) []byte {
 	if h.Comp {
 		typ |= proto.CompFlag
 	}
-	// RV is recovered by blind puncture search. The length-byte RV bits stay
-	// zero so every redundancy version of a frame shares one mother codeword
-	// and IR-HARQ combining is valid.
+	// Every frame is sent as version 0. The length-byte RV bits stay zero
+	// so a repeated frame is the same mother codeword and combining is valid.
 	lenByte := byte(len(payload) & proto.LenMask)
-	burstLen := int(h.BurstLen)
-	if burstLen == 0 {
-		burstLen = 1
-	}
+	left := int(h.FramesLeft)
 	raw := make([]byte, 0, proto.HeaderLen+len(payload)+proto.CRC32Size)
-	raw = append(raw, typ, h.Session, h.Seq, lenByte, proto.PackGearBurst(gear, burstLen))
+	raw = append(raw, typ, h.Session, h.Seq, lenByte, proto.PackGearBurst(gear, left))
 	raw = append(raw, payload...)
 	raw = fec.AppendCRC32C(raw)
 	bits := fec.BytesToBits(raw)
@@ -64,16 +64,17 @@ func UnpackInfo(info []byte) (DataHeader, []byte, bool) {
 	if len(raw) < proto.HeaderLen+proto.CRC32Size {
 		return DataHeader{}, nil, false
 	}
-	gear, burstLen := proto.UnpackGearBurst(raw[4])
+	gear, framesLeft := proto.UnpackGearBurst(raw[4])
 	h := DataHeader{
-		Type:     raw[0] & proto.TypeMask,
-		Session:  raw[1],
-		Seq:      raw[2],
-		Length:   raw[3] & proto.LenMask,
-		Comp:     raw[0]&proto.CompFlag != 0,
-		RV:       raw[3] >> proto.RVShift,
-		Gear:     byte(gear),
-		BurstLen: byte(burstLen),
+		Type:       raw[0] & proto.TypeMask,
+		Session:    raw[1],
+		Seq:        raw[2],
+		Length:     raw[3] & proto.LenMask,
+		Comp:       raw[0]&proto.CompFlag != 0,
+		RV:         raw[3] >> proto.RVShift,
+		Gear:       byte(gear),
+		FramesLeft: byte(framesLeft),
+		BurstLen:   byte(framesLeft),
 	}
 	n := int(h.Length)
 	need := proto.HeaderLen + n + proto.CRC32Size
@@ -156,8 +157,8 @@ type DecodeResult struct {
 // DecodeDataFrame demodulates and FEC-decodes a data frame whose chirp starts
 // at sample 0 of samples (or samples already aligned to chirp start).
 // If combinedMother is non-nil it is used as the mother-code LLR vector.
-// Otherwise every redundancy version is tried and the mother LLRs of the
-// first observation are returned for later IR/Chase combining.
+// Otherwise the frame is decoded as version 0 and the mother LLRs of that
+// observation are returned for later combining.
 func DecodeDataFrame(samples []float64, gear int, combinedMother []float64) DecodeResult {
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	body := samples
@@ -191,23 +192,13 @@ func DecodeDataFrame(samples []float64, gear int, combinedMother []float64) Deco
 		return finishMother(gear, de, combinedMother)
 	}
 
-	// Blind RV search: a clean first transmission is RV0; retransmissions
-	// may carry a later incremental-redundancy version.
-	var best DecodeResult
-	for rv := 0; rv <= proto.MaxRV; rv++ {
-		mother := code.MapRVLLR(de, rate34(gear), rv)
-		got := finishMother(gear, de, mother)
-		got.RV = rv
-		got.Header.RV = byte(rv)
-		got.Mother = mother
-		if got.OK {
-			return got
-		}
-		if rv == 0 {
-			best = got
-		}
-	}
-	return best
+	// Every frame is sent and decoded as version 0.
+	mother := code.MapRVLLR(de, rate34(gear), 0)
+	got := finishMother(gear, de, mother)
+	got.RV = 0
+	got.Header.RV = 0
+	got.Mother = mother
+	return got
 }
 
 func finishMother(gear int, txLLR, mother []float64) DecodeResult {
@@ -239,7 +230,7 @@ func DecodeMother(gear int, mother []float64) DecodeResult {
 // ControlFrame is a decoded v0.6.0 control payload.
 // In ACK/NAK/BREAK, Seq is the next expected sequence number modulo 16 and
 // SACK bit i means the frame i places after it is held. Bit 0 is always 0 in
-// a reply to data and 1 in a PING answer.
+// a reply to data.
 type ControlFrame struct {
 	Type     byte
 	Session  byte
@@ -301,6 +292,12 @@ func packControlBits(c ControlFrame) []byte {
 	case proto.FramePING, proto.FrameDISC:
 		// DISC uses Seq 1 to mark an echo.
 		arg = c.Seq
+	case proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS:
+		arg = c.Seq
+	}
+	if c.Type == proto.FrameDISC {
+		// DISC carries the next expected sequence, not the protocol version.
+		c.Extra = c.BurstLen & 15
 	}
 	put(0, 4, uint(proto.TypeNibble(c.Type)))
 	put(4, 8, uint(c.Session))
@@ -340,7 +337,14 @@ func unpackControlBits(bits []byte) ControlFrame {
 		if cf.SACK == 0 && typ == proto.FrameCONACK {
 			cf.SACK = 0x01
 		}
-	case proto.FramePING, proto.FrameDISC:
+	case proto.FramePING:
+		cf.Seq = arg
+	case proto.FrameDISC:
+		cf.Seq = arg
+		// Last 4 bits are the next expected sequence, stored in BurstLen.
+		cf.BurstLen = cf.Extra
+		cf.Extra = proto.ProtoVersion
+	case proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS:
 		cf.Seq = arg
 	}
 	return cf
@@ -469,7 +473,8 @@ func DemodControlLLRBW(samples []float64, bw int) ([]float64, bool) {
 }
 
 // DecodeControlFromLLR Viterbi-decodes 216 deinterleaved LLRs and checks CRC-16
-// plus protocol version 7.
+// plus protocol version 8. DISC carries the next expected sequence in the last
+// four bits, so its version is not checked there.
 func DecodeControlFromLLR(llr []float64) (ControlFrame, bool) {
 	if len(llr) > proto.CtrlCodedBits {
 		llr = llr[:proto.CtrlCodedBits]
@@ -491,8 +496,10 @@ func DecodeControlFromLLR(llr []float64) (ControlFrame, bool) {
 		return ControlFrame{}, false
 	}
 	cf := unpackControlBits(payload)
-	if cf.Extra != proto.ProtoVersion {
-		return ControlFrame{}, false
+	if cf.Type != proto.FrameACK && cf.Type != proto.FrameNAK && cf.Type != proto.FrameBREAK && cf.Type != proto.FrameDISC {
+		if cf.Extra != proto.ProtoVersion {
+			return ControlFrame{}, false
+		}
 	}
 	return cf, true
 }
