@@ -15,7 +15,7 @@ func TestSNROverwriteAndIdleACK(t *testing.T) {
 	e.setTurn(turnHolder)
 	e.snr = -13
 	before := e.recommendGear()
-	cf, ok := wireControl(phy.ControlFrame{Type: proto.FrameACK, Session: 9, Seq: 1, SNR: 14, Gear: 3})
+	cf, ok := wireControl(ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 1, SNR: 14, Gear: 3})
 	if !ok {
 		t.Fatal("ACK did not survive the wire")
 	}
@@ -102,7 +102,7 @@ func TestLostOVERRepeatsUntilHeard(t *testing.T) {
 	dropped := 0
 	l.drop = func(k, n int) bool {
 		if k == 0 && dropped < 1 && len(l.pcm[0]) > 0 {
-			if cf, ok := phy.DecodeControl(l.pcm[0]); ok && cf.Type == proto.FrameOVER {
+			if cf, ok := decodeCtrlPCM(l.pcm[0]); ok && cf.Type == proto.FrameOVER {
 				dropped++
 				return true
 			}
@@ -127,7 +127,7 @@ func TestDISCClearsQueuedTX(t *testing.T) {
 	if len(a.txPCM) == 0 {
 		t.Fatal("expected queued txPCM")
 	}
-	cf, ok := wireControl(phy.ControlFrame{Type: proto.FrameDISC, Session: 9, Seq: 0, BurstLen: 1, Extra: proto.ProtoVersion})
+	cf, ok := wireControl(ctrlFrame{Type: proto.FrameDISC, Session: 9, Seq: 0})
 	if !ok {
 		t.Fatal("DISC did not decode")
 	}
@@ -136,7 +136,7 @@ func TestDISCClearsQueuedTX(t *testing.T) {
 		t.Fatalf("state %s", a.State())
 	}
 	if len(a.txPCM) > 0 {
-		if cf2, ok := phy.DecodeControl(a.txPCM); !ok || cf2.Type != proto.FrameDISC {
+		if cf2, ok := decodeCtrlPCM(a.txPCM); !ok || cf2.Type != proto.FrameDISC {
 			t.Fatal("queued data audio was not cleared")
 		}
 	}
@@ -147,7 +147,7 @@ func TestOVEROnHolderDoesNotChangeGear(t *testing.T) {
 	b.state, b.session, b.gear, b.txGear = StateConnected, 9, 5, 5
 	b.setTurn(turnHolder)
 	b.turnN = 0
-	cf, ok := wireControl(phy.ControlFrame{Type: proto.FrameOVER, Session: 9, Seq: 0, Gear: 2, Extra: proto.ProtoVersion})
+	cf, ok := wireControl(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 0, Gear: 2})
 	if !ok {
 		t.Fatal("OVER did not decode")
 	}
@@ -159,7 +159,7 @@ func TestOVEROnHolderDoesNotChangeGear(t *testing.T) {
 
 func TestACKOVERAndSTATUSSurviveWire(t *testing.T) {
 	for _, ty := range []byte{proto.FrameACKOVER, proto.FrameSTATUS, proto.FrameOVER} {
-		in := phy.ControlFrame{Type: ty, Session: 9, Seq: 17, SNR: 6, Gear: 3, Extra: proto.ProtoVersion}
+		in := ctrlFrame{Type: ty, Session: 9, Seq: 17, SNR: 6, Gear: 3}
 		out, ok := wireControl(in)
 		if !ok {
 			t.Fatalf("type 0x%02x did not decode", ty)
@@ -185,7 +185,7 @@ func TestHostPingSendsStatus(t *testing.T) {
 		t.Fatal("PING moved the idle limit")
 	}
 	pcm := l.e[0].PullTX()
-	cf, ok := phy.DecodeControl(pcm)
+	cf, ok := decodeCtrlPCM(pcm)
 	if !ok || cf.Type != proto.FrameSTATUS {
 		t.Fatalf("host PING sent %+v", cf)
 	}
@@ -243,7 +243,7 @@ func TestOVERGearBeatsOldPoll(t *testing.T) {
 	e.turnN = 0
 	e.pollGear = 3
 	e.Write(payloadN(20, 5))
-	cf, ok := wireControl(phy.ControlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 4, Extra: proto.ProtoVersion})
+	cf, ok := wireControl(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 4})
 	if !ok {
 		t.Fatal("OVER did not decode")
 	}

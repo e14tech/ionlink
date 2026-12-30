@@ -168,37 +168,29 @@ func (e *Engine) encodeBurst() []float64 {
 	return pcm
 }
 
-func (e *Engine) applySACK(cf phy.ControlFrame) bool {
-	// The next expected frame is missing by definition. Bit 0 stays 0 in a
-	// reply to data.
-	if cf.SACK&1 != 0 {
-		return false
-	}
+func (e *Engine) applySACK(cf ctrlFrame) bool {
 	if len(e.burst) == 0 {
 		want := e.seq + 1
-		return cf.Seq == want || cf.Seq == want&15
+		return cf.Seq == want
 	}
-	// The reply names the receiver's next expected sequence, mod 16. The
-	// window is at most 8 frames, so that is unambiguous.
+	// next_exp is 8-bit unsigned mod 256. SACK bit k means next_exp+1+k is held.
 	first := e.burst[0].seq
-	ahead := (cf.Seq - first) & 15
-	if int(ahead) > int(e.seq-first)+1 {
+	ahead := seqDelta(cf.Seq, first)
+	if ahead > int(e.seq-first)+1 {
 		return false
 	}
-	base := first + ahead
+	base := cf.Seq
 	kept := e.burst[:0]
 	changed := false
 	for _, cw := range e.burst {
-		if seqDelta(cw.seq, first) < int(ahead) {
-			// Only frames below the next expected one were delivered in order.
+		if seqDelta(cw.seq, first) < ahead {
 			e.confirmedBytes += len(cw.user)
 			changed = true
 			continue
 		}
 		d := seqDelta(cw.seq, base)
-		got := d < 8 && cf.SACK&(1<<uint(d)) != 0
+		got := d >= 1 && d <= 7 && cf.SACK&(1<<uint(d-1)) != 0
 		changed = changed || (got && !cw.ack)
-		// Held frames stay here until they are delivered in order.
 		cw.ack = got
 		kept = append(kept, cw)
 	}
@@ -242,11 +234,11 @@ func alreadyDelivered(rxSeq, seq byte) bool {
 	return back > 0 && back < 128
 }
 
-func (e *Engine) sackBitmap(base byte) byte {
+func (e *Engine) sackBitmap(nextExp byte) byte {
 	var sack byte
-	for i := 0; i < 8; i++ {
-		if _, ok := e.rxHold[base+byte(i)]; ok {
-			sack |= 1 << uint(i)
+	for k := 0; k < 7; k++ {
+		if _, ok := e.rxHold[nextExp+1+byte(k)]; ok {
+			sack |= 1 << uint(k)
 		}
 	}
 	return sack
@@ -295,9 +287,9 @@ func (e *Engine) closeRXBurst() {
 		e.clearAfterReply()
 		return
 	}
-	e.queueReply(phy.ControlFrame{
-		Type: replyType, Session: e.session, Seq: base, SACK: sack, Extra: base & 15,
-		SNR: int(e.snr), Gear: byte(rec), BurstLen: byte(n),
+	e.queueReply(ctrlFrame{
+		Type: replyType, Session: e.session, Seq: base, SACK: sack,
+		SNR: int(e.snr), Gear: byte(rec),
 	})
 	e.keepNAKSoftBits()
 	e.clearBurstRX()
@@ -992,6 +984,7 @@ func (e *Engine) clearBurstRX() {
 	e.rxDecodeAbs = 0
 	e.rxGuessGear = -1
 	e.rxWholeList = false
+	e.clearPreBurst()
 }
 
 func (e *Engine) noteBurstSpan(at int64, gear int) {
@@ -1158,12 +1151,12 @@ func (e *Engine) dropOtherGearSoft(gear int) {
 	e.rxPendSoft = kept
 }
 
-func (e *Engine) finishDeliveredFromPeer(nextMod byte) {
+func (e *Engine) finishDeliveredFromPeer(nextExp byte) {
 	if len(e.burst) == 0 {
 		return
 	}
 	first := e.burst[0].seq
-	ahead := int((nextMod - first) & 15)
+	ahead := seqDelta(nextExp, first)
 	if ahead > len(e.burst) {
 		return
 	}

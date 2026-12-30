@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
@@ -65,12 +64,12 @@ func TestHangupNoPeerEnds(t *testing.T) {
 		now := time.Unix(1000, 0)
 		a := liveEngine(&now, "KE0AAA", 9, nil)
 		if called {
-			a.handleControl(phy.ControlFrame{Type: proto.FrameCONNECT, Session: 9, Gear: 3, Extra: proto.ProtoVersion})
+			injectCONNECT(a, 9, "KE0BBB")
 		} else {
 			a.Connect("KE0AAA", "KE0BBB")
 			a.PullTX()
 			a.NoteTXDone()
-			a.handleControl(phy.ControlFrame{Type: proto.FrameCONACK, Session: 9, Gear: 3})
+			injectCONACK(a, 9, "KE0BBB")
 		}
 		for i := 0; i < 100; i++ {
 			if len(a.PullTX()) > 0 {
@@ -83,10 +82,10 @@ func TestHangupNoPeerEnds(t *testing.T) {
 		a.Disconnect()
 		start := now
 		sent := 0
-		limit := 30*time.Second + 2*time.Second
+		limit := 90*time.Second + 2*time.Second
 		for a.State() != StateDisc && now.Sub(start) < limit+time.Second {
 			if tx := a.PullTX(); len(tx) > 0 {
-				if cf, ok := phy.DecodeControl(tx); ok && cf.Type == proto.FrameDISC {
+				if cf, ok := decodeCtrlPCM(tx); ok && cf.Type == proto.FrameDISC {
 					sent++
 				}
 				now = now.Add(time.Duration(len(tx)) * time.Second / proto.SampleRate)

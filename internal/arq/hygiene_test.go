@@ -50,8 +50,7 @@ func TestConnectResetsHARQMaps(t *testing.T) {
 	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9})
 	e.rxHARQ[7] = &fec.HARQBuffer{Passes: 2}
 	e.rxHold[7] = []byte("stale")
-	cf := phy.ControlFrame{Type: proto.FrameCONNECT, Session: 9, SNR: 4, Gear: 3}
-	e.handleControl(cf)
+	injectCONNECT(e, 9, "KE0BBB")
 	if len(e.rxHARQ) != 0 || len(e.rxHold) != 0 {
 		t.Fatalf("HARQ maps not reset: harq=%d hold=%d", len(e.rxHARQ), len(e.rxHold))
 	}
@@ -77,16 +76,16 @@ func TestStraySessionFramesIgnored(t *testing.T) {
 	if !a.awaitAck {
 		t.Fatal("expected outstanding data")
 	}
-	a.handleControl(phy.ControlFrame{Type: proto.FrameACK, Session: 99, Seq: 1, SACK: 1, Gear: 3})
+	a.handleControl(ctrlFrame{Type: proto.FrameACK, Session: 99, Seq: 1, SACK: 1, Gear: 3})
 	if !a.awaitAck {
 		t.Fatal("stray ACK from another session was accepted")
 	}
-	b.handleControl(phy.ControlFrame{Type: proto.FrameDISC, Session: 99})
+	b.handleControl(ctrlFrame{Type: proto.FrameDISC, Session: 99})
 	if b.State() != StateConnected {
 		t.Fatal("stray DISC tore down the session")
 	}
 
-	foreign := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 42, Seq: 1, BurstLen: 1}, []byte("nope"))
+	foreign := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 42, Seq: 1}, []byte("nope"))
 	b.PushRX(foreign)
 	if b.RxAvailable() != 0 {
 		t.Fatal("DATA from another session was delivered")

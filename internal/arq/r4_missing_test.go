@@ -459,7 +459,7 @@ func TestListenerHangupDelayZero(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		b.PushRX(make([]float64, 360))
 		if tx := b.PullTX(); len(tx) > 0 {
-			if cf, ok := phy.DecodeControl(tx); ok && cf.Type == proto.FrameDISC {
+			if cf, ok := decodeCtrlPCM(tx); ok && cf.Type == proto.FrameDISC {
 				sent = true
 				break
 			}
@@ -686,7 +686,7 @@ func TestListenerHangupRestartsDuringLiveLock(t *testing.T) {
 	for now.Sub(ended) < 10*time.Second {
 		b.PushRX(make([]float64, 360))
 		if tx := b.PullTX(); len(tx) > 0 {
-			cf, ok := phy.DecodeControl(tx)
+			cf, ok := decodeCtrlPCM(tx)
 			if !ok || cf.Type != proto.FrameDISC {
 				t.Fatal("TX after the lock was not a DISC")
 			}

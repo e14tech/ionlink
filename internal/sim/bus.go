@@ -235,7 +235,7 @@ func (s *Session) RunConnect(maxSamples int) bool {
 func (s *Session) Transfer(payload []byte, reverse bool, maxSamples int) bool {
 	s.Stats.StopReason = ""
 	s.Stats.Elapsed = 0
-	if !s.RunConnect(proto.SampleRate * 8) {
+	if !s.RunConnect(proto.SampleRate * 25) {
 		s.Stats.StopReason = "connect failed"
 		s.Stats.Delivered = 0
 		s.Stats.Wanted = 0

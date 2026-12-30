@@ -239,7 +239,7 @@ func snrRunBurstCase(t *testing.T, id string, bw int, chName string, levels []fl
 
 func snrMakeFrame(bw int, double bool, gear int) []float64 {
 	if double {
-		return phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameSTATUS, Session: 1}, 2300)
+		return syncx.DoublePreambleBW(0.20, bw)
 	}
 	h := phy.DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}
 	return phy.EncodeDataFrame(gear, h, []byte("snr-test-payload"))

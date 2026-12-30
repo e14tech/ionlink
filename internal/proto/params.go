@@ -6,8 +6,8 @@ import "strconv"
 const (
 	Version = "0.7.0-dev"
 
-	// ProtoVersion is the 4-bit wire version carried in control frames.
-	ProtoVersion = 8
+	// ProtoVersion is the 4-bit wire version carried in long control frames.
+	ProtoVersion = 9
 
 	SampleRate = 12000
 	FFTSize    = 256
@@ -150,24 +150,40 @@ const (
 
 	// ReplyDelayMs is 50 ms turnaround plus 60 ms for audio chunks.
 	ReplyDelayMs = 110
-	// ShortWaitExtraMs is added to the reply airtime for a first-time data burst.
+	// ShortWaitExtraMs is added to the 5.120 s short FSK reply airtime.
+	// Short wait = 5.120 s + 900 ms = 6.020 s.
 	ShortWaitExtraMs = 900
-	// LongWaitMs is the wait after OVER, STATUS, or a repeated data burst.
-	LongWaitMs = 7000
+	// ShortWaitMs is the short-reply wait: 5.120 s frame + ShortWaitExtraMs.
+	ShortWaitMs = 6020
+	// LongWaitMs is the longer wait for a short reply after OVER, STATUS, or a
+	// repeated data burst: 5.120 s + 1.900 s = 7.020 s. It is not a wait for
+	// an 8.704 s long frame; long replies in this release use ConackWaitMs.
+	LongWaitMs = 7020
+	// ConackWaitMs is the caller's wait for CONACK or a refusal after each
+	// CONNECT, and the DISC sender's wait for the DISC+ID echo.
+	ConackWaitMs = 10600
+	// IDRoomWaitMs is reserved for the 7:50 ID-room check in a later release.
+	IDRoomWaitMs = 10600
+	// CallMaxRetry is the number of CONNECT repeats after the first try.
+	// Five CONNECT frames are sent in total. Independent of Config.MaxRetry.
+	CallMaxRetry = 4
 	// OverHoldMs is how long a caller with no data waits before the first OVER.
 	OverHoldMs = 800
 	// FirstTXMaxMs is the longest first transmission after OVER.
 	FirstTXMaxMs = 5120
-	// IdleStatusFirstMs, IdleStatusSecondMs and IdleStatusPeriodMs space idle STATUS polls.
-	IdleStatusFirstMs  = 5000
-	IdleStatusSecondMs = 10000
-	IdleStatusPeriodMs = 20000
+	// IdleStatusPeriodMs is the idle STATUS poll interval once the holder is idle.
+	IdleStatusPeriodMs = 75000
+	// ListenerNoLockMs is the listener's quiet wait before DISC. Only time
+	// with no RX lock held is counted.
+	ListenerNoLockMs = 7000
+	// DiscHoldSec is reserved for the B-side DISC+ID echo hold in a later release.
+	DiscHoldSec = 40
 	// RXLockSlackMs is added to the locked frame length for the RX-lock hold.
 	RXLockSlackMs = 500
 	// SilentSessionSec ends a session with no valid frame.
-	SilentSessionSec = 150
+	SilentSessionSec = 270
 	// TeardownLimitSec bounds an orderly hang-up.
-	TeardownLimitSec = 60
+	TeardownLimitSec = 90
 	// IdleLimitSec is the default holder idle hang-up. In Config, 0 means this
 	// default and a negative value means never.
 	IdleLimitSec = 600

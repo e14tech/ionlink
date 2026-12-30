@@ -127,7 +127,7 @@ func TestTNCTCPLoopbackTransfer(t *testing.T) {
 	mustCmd(t, cmdB, "LISTEN ON")
 	mustCmd(t, cmdA, "CONNECT KE0AAA KE0BBB")
 
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if a.State() == arq.StateConnected && b.State() == arq.StateConnected {
 			break
@@ -153,7 +153,7 @@ func TestTNCTCPLoopbackTransfer(t *testing.T) {
 	if _, err := dataA.Write(payload); err != nil {
 		t.Fatal(err)
 	}
-	_ = dataB.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_ = dataB.SetReadDeadline(time.Now().Add(30 * time.Second))
 	got := make([]byte, len(payload))
 	n, err := io.ReadFull(dataB, got)
 	if err != nil {

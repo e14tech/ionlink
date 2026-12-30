@@ -17,9 +17,9 @@ func TestStepDownResendsHeldBytes(t *testing.T) {
 	}
 	a, b := mk("KE0AAA"), mk("KE0BBB")
 	// reply takes the control frame waiting on e through the real encoder.
-	reply := func(e *Engine) phy.ControlFrame {
+	reply := func(e *Engine) ctrlFrame {
 		t.Helper()
-		cf, ok := phy.DecodeControl(e.txPCM)
+		cf, ok := decodeCtrlPCM(e.txPCM)
 		if !ok {
 			t.Fatal("no control frame waiting")
 		}
@@ -40,7 +40,7 @@ func TestStepDownResendsHeldBytes(t *testing.T) {
 
 	// send puts the unacknowledged codewords on the air. When loseFirst is set
 	// the first one does not decode.
-	send := func(loseFirst bool) phy.ControlFrame {
+	send := func(loseFirst bool) ctrlFrame {
 		t.Helper()
 		if a.outstanding() == 0 {
 			a.fillBurst()
@@ -93,7 +93,7 @@ func TestStepDownResendsHeldBytes(t *testing.T) {
 	if !a.awaitStatus {
 		t.Fatal("sender should send STATUS before a re-cut")
 	}
-	st, ok := phy.DecodeControl(a.txPCM)
+	st, ok := decodeCtrlPCM(a.txPCM)
 	if !ok || st.Type != proto.FrameSTATUS {
 		t.Fatalf("expected STATUS, got %+v ok=%v", st, ok)
 	}
