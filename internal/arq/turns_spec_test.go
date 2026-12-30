@@ -1530,6 +1530,9 @@ func TestSecondCallConnectSpacing(t *testing.T) {
 	l := specLink(t)
 	l.e[0].dropSilentSession()
 	l.e[1].dropSilentSession()
+	waitUntil(t, l, 20, func() bool {
+		return !l.e[0].FinalIDPending() && !l.e[1].FinalIDPending() && l.pcm[0] == nil && l.pcm[1] == nil
+	})
 	l.sent, l.from, l.sentType, l.sentGear = nil, nil, nil, nil
 	l.sentAt, l.sentCtrl, l.sentCtrlOK = nil, nil, nil
 	l.e[0].cfg.Session = 11

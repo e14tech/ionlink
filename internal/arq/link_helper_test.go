@@ -230,6 +230,26 @@ func encodeCtrlPCM(c ctrlFrame) []float64 {
 			c.From = "KE0AAA"
 		}
 		c.Long = true
+		c.StationID = true
+		c.Version = proto.ProtoVersion
+	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK, proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS:
+		if c.Long {
+			c.StationID = true
+			c.Version = proto.ProtoVersion
+			if c.From == "" {
+				c.From = "KE0AAA"
+			}
+		}
+	case ctrlID:
+		c.Long = true
+		c.StationID = true
+		c.Version = proto.ProtoVersion
+		if c.From == "" {
+			c.From = "KE0AAA"
+		}
+		if c.To == "" {
+			c.To = "KE0BBB"
+		}
 	}
 	if c.From != "" {
 		e.cfg.MyCall = c.From
@@ -256,7 +276,7 @@ func wireControl(c ctrlFrame) (ctrlFrame, bool) {
 	var bits []byte
 	var err error
 	length := phy.FSKCtrlLengthShort
-	if c.Long || c.Type == proto.FrameCONNECT || c.Type == proto.FrameCONACK || c.Type == proto.FrameDISC || c.Type == ctrlRefuse {
+	if c.Long || longCtrlType(c.Type) {
 		length = phy.FSKCtrlLengthLong
 		bits, err = packLongBits(e, c)
 	} else {
@@ -311,6 +331,32 @@ func fillCtrlDefaults(c ctrlFrame) ctrlFrame {
 			c.From = "KE0AAA"
 		}
 		c.Long = true
+		c.StationID = true
+		if c.Version == 0 {
+			c.Version = proto.ProtoVersion
+		}
+	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK, proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS:
+		if c.Long {
+			c.StationID = true
+			if c.From == "" {
+				c.From = "KE0AAA"
+			}
+			if c.Version == 0 {
+				c.Version = proto.ProtoVersion
+			}
+		}
+	case ctrlID:
+		c.Long = true
+		c.StationID = true
+		if c.From == "" {
+			c.From = "KE0AAA"
+		}
+		if c.To == "" {
+			c.To = "KE0BBB"
+		}
+		if c.Version == 0 {
+			c.Version = proto.ProtoVersion
+		}
 	}
 	if c.Session == 0 {
 		c.Session = 9
@@ -350,6 +396,21 @@ func packLongBits(e *Engine, c ctrlFrame) ([]byte, error) {
 		lf.Purpose = phy.FSKCtrlPurposeStationID
 		lf.Kind = phy.FSKCtrlIDKindACKID
 		lf.Inner = phy.FSKCtrlAckIDInner{Type: phy.FSKCtrlShortDISC, Echo: c.Echo, NextExp: int(c.Seq), Gear: int(c.Gear & 15)}
+	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK:
+		lf.Purpose = phy.FSKCtrlPurposeStationID
+		lf.Kind = phy.FSKCtrlIDKindACKID
+		lf.Inner = phy.FSKCtrlAckIDInner{Type: int(proto.TypeNibble(c.Type)), APP: c.APP, SACK: int(c.SACK & 0x7f), NextExp: int(c.Seq), Gear: int(c.Gear & 15)}
+	case proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS:
+		lf.Purpose = phy.FSKCtrlPurposeStationID
+		lf.Kind = phy.FSKCtrlIDKindACKID
+		lf.Inner = phy.FSKCtrlAckIDInner{Type: int(proto.TypeNibble(c.Type)), Turn: int(c.Seq), SNRCode: e.snrCode(), Gear: int(c.Gear & 15)}
+	case ctrlID:
+		lf.Purpose = phy.FSKCtrlPurposeStationID
+		lf.Kind = phy.FSKCtrlIDKindStandalone
+		lf.Final = c.Final
+		if lf.To == "" {
+			lf.To = c.To
+		}
 	}
 	if lf.From == "" {
 		lf.From = e.cfg.MyCall

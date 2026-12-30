@@ -47,6 +47,12 @@ func TestBytesStayWithIntendedStation(t *testing.T) {
 		if a.State() == StateConnected {
 			t.Fatal("NAK limit did not end the session")
 		}
+		for i := 0; i < 40 && a.FinalIDPending(); i++ {
+			if tx := a.PullTX(); len(tx) > 0 {
+				a.NoteTXDone()
+			}
+			a.PushRX(make([]float64, 360))
+		}
 		a.cfg.Session = 10
 		if err := a.Connect("KE0AAA", "KE0CCC"); err != nil {
 			t.Fatal(err)

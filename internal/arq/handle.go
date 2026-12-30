@@ -21,6 +21,18 @@ func (e *Engine) maybeGear0() {
 
 func (e *Engine) handleControl(cf ctrlFrame) bool {
 	defer func() { e.staleCtrl = false }()
+	if cf.Type == ctrlID || cf.StationID {
+		if !e.stationIDPasses(cf) {
+			return false
+		}
+		if cf.Type == ctrlID && cf.Final {
+			return e.handleFinalID(cf)
+		}
+		e.notePeerID()
+		if cf.Type == ctrlID {
+			return e.handleStandaloneID(cf)
+		}
+	}
 	switch cf.Type {
 	case proto.FrameCONNECT:
 		return e.handleCONNECT(cf)
@@ -36,12 +48,18 @@ func (e *Engine) handleControl(cf ctrlFrame) bool {
 			if cf.Type == proto.FrameBREAK && e.turn == turnHolder && !e.awaitAck && !e.awaitStatus {
 				return false
 			}
+			if cf.StationID && !e.awaitAck && !e.awaitStatus {
+				return false
+			}
 			if cf.Type == proto.FrameBREAK {
 				e.clearPeerSig()
 			} else {
 				e.notePeerSig(cf)
 			}
-			e.handleAnswer(cf)
+			applied := e.handleAnswer(cf)
+			if cf.StationID && !applied {
+				return false
+			}
 			return true
 		}
 		return false
@@ -49,6 +67,9 @@ func (e *Engine) handleControl(cf ctrlFrame) bool {
 		return false
 	case proto.FrameOVER:
 		if e.state != StateConnected || cf.Session != e.session {
+			return false
+		}
+		if cf.StationID && !e.overTurnOK(cf) {
 			return false
 		}
 		e.storePeerSNR(cf)
@@ -59,11 +80,17 @@ func (e *Engine) handleControl(cf ctrlFrame) bool {
 		if e.state != StateConnected || cf.Session != e.session {
 			return false
 		}
+		if cf.StationID && (e.turn != turnHanding || cf.Seq != e.overTurn) {
+			return false
+		}
 		e.storePeerSNR(cf)
 		e.handleACKOVER(cf)
 		return true
 	case proto.FrameSTATUS:
 		if e.state != StateConnected || cf.Session != e.session {
+			return false
+		}
+		if cf.StationID && !e.statusTurnOK(cf) {
 			return false
 		}
 		e.storePeerSNR(cf)
@@ -81,9 +108,13 @@ func (e *Engine) handleCONNECT(cf ctrlFrame) bool {
 	if !e.addressedToUs(cf.To) {
 		return false
 	}
+	if e.finalPending || e.finalOnAir {
+		return false
+	}
 	if e.state == StateConnected {
 		if cf.Session == e.session && e.turn == turnListener && e.turnN == 0 && !e.gotData && !e.sentData && e.seq == 0 && callsignsEqual(cf.From, e.peer) {
 			e.heardValid()
+			e.notePeerID()
 			e.queueCONACK()
 			return true
 		}
@@ -108,6 +139,7 @@ func (e *Engine) handleCONNECT(cf ctrlFrame) bool {
 	if cf.Session == 0 {
 		return false
 	}
+	e.clearDiscHold()
 	if len(e.txData) > 0 {
 		e.txData = nil
 		e.emit("BUFFER 0")
@@ -124,6 +156,7 @@ func (e *Engine) handleCONNECT(cf ctrlFrame) bool {
 	e.heardSamples = e.samplesNow()
 	e.idleHeardSamp = e.samplesNow()
 	e.heardValid()
+	e.notePeerID()
 	e.queueCONACK()
 	e.emit("CONNECTED " + e.cfg.MyCall)
 	return true
@@ -164,6 +197,7 @@ func (e *Engine) handleCONACK(cf ctrlFrame) bool {
 	}
 	e.maybeGear0()
 	e.heardValid()
+	e.notePeerID()
 	e.disarmTimedReply()
 	e.emit("CONNECTED " + e.peer)
 	return true
@@ -181,10 +215,88 @@ func (e *Engine) handleRefusal(cf ctrlFrame) bool {
 	return true
 }
 
+func (e *Engine) overTurnOK(cf ctrlFrame) bool {
+	switch e.turn {
+	case turnListener:
+		return cf.Seq == e.turnN+1
+	case turnHolder:
+		return cf.Seq == e.turnN
+	case turnHanding:
+		return cf.Seq == e.overTurn+1
+	}
+	return false
+}
+
+func (e *Engine) statusTurnOK(cf ctrlFrame) bool {
+	if e.turn == turnHanding && cf.Seq == e.overTurn {
+		return true
+	}
+	return e.turn == turnListener && cf.Seq == e.turnN
+}
+
+func (e *Engine) handleStandaloneID(cf ctrlFrame) bool {
+	if cf.Final {
+		return e.handleFinalID(cf)
+	}
+	if e.state != StateConnected || cf.Session != e.session {
+		return false
+	}
+	e.heardValid()
+	if e.turn == turnHolder && (e.awaitAck || e.awaitStatus) {
+		e.endWait()
+		e.awaitAck = false
+		waitingStatus := e.awaitStatus
+		e.awaitStatus = false
+		if e.outstanding() > 0 || waitingStatus {
+			limit := e.statusLimit
+			if limit == 0 {
+				limit = e.gear
+			}
+			e.queueSTATUS(limit, e.statusIdle)
+		}
+	}
+	return true
+}
+
+func (e *Engine) handleFinalID(cf ctrlFrame) bool {
+	if cf.Version != proto.ProtoVersion {
+		return false
+	}
+	if e.discHoldActive() {
+		return false
+	}
+	if e.state == StateDisc && !e.finalPending {
+		return false
+	}
+	if cf.Session != e.session && !(e.finalPending && cf.Session == e.finalSess) {
+		return false
+	}
+	if e.state == StateConnected || e.state == StateDisconnecting || e.finalPending {
+		if e.finalPending && e.finalReason == finalPeer {
+			return true
+		}
+		delay := msSamples(proto.ReplyDelayMs)
+		if e.finalPending {
+			// Already waiting to send our own fade/abort/close ID: send it
+			// after the reply delay instead of starting a second one.
+			e.finalReady = e.samplesNow() + delay
+			e.finalReason = finalPeer
+			e.clearTXPCM()
+			return true
+		}
+		e.beginFinalID(finalPeer, delay)
+		return true
+	}
+	return false
+}
+
 func (e *Engine) handleDISC(cf ctrlFrame) bool {
 	echo := cf.Echo
+	if cf.From != "" && e.peer != "" && e.state != StateDisc && !callsignsEqual(cf.From, e.peer) {
+		return false
+	}
 	if e.state == StateDisc {
-		if !echo && cf.Session == e.endedID && e.now().Before(e.endedTill) {
+		if !echo && e.discHoldActive() && cf.Session == e.endedID && (cf.From == "" || e.endedPeer == "" || callsignsEqual(cf.From, e.endedPeer)) {
 			e.session = cf.Session
 			e.queueTurnaroundReply(ctrlFrame{Type: proto.FrameDISC, Session: cf.Session, Seq: e.discEchoSeq, Echo: true, Gear: byte(e.gear), Long: true, From: e.cfg.MyCall})
 			e.session = 0
@@ -195,22 +307,33 @@ func (e *Engine) handleDISC(cf ctrlFrame) bool {
 	if cf.Session != e.session {
 		return false
 	}
+	if cf.StationID || cf.Long {
+		e.notePeerID()
+	}
 	e.heardValid()
 	e.finishDeliveredFromPeer(cf.Seq)
 	e.discEchoSeq = e.rxSeq + 1
-	e.txPCM = nil
+	e.clearTXPCM()
 	e.replyTX = false
 	e.txBurstUsers = 0
 	sess := cf.Session
-	e.endSession()
-	e.endedID = sess
-	e.endedTill = e.now().Add(teardownLimit)
-	e.clearPeerSig()
-	if !echo {
-		e.session = sess
-		e.queueTurnaroundReply(ctrlFrame{Type: proto.FrameDISC, Session: sess, Seq: e.discEchoSeq, Echo: true, Gear: byte(e.gear), Long: true, From: e.cfg.MyCall})
-		e.session = 0
+	peer := e.peer
+	if cf.From != "" {
+		peer = cf.From
 	}
+	e.endSession()
+	e.clearPeerSig()
+	if echo {
+		e.emit("DISCONNECTED")
+		return true
+	}
+	e.endedID = sess
+	e.endedPeer = peer
+	e.endedHoldArmed = true
+	e.endedHoldOn = false
+	e.session = sess
+	e.queueTurnaroundReply(ctrlFrame{Type: proto.FrameDISC, Session: sess, Seq: e.discEchoSeq, Echo: true, Gear: byte(e.gear), Long: true, From: e.cfg.MyCall})
+	e.session = 0
 	e.emit("DISCONNECTED")
 	return true
 }

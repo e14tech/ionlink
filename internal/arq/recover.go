@@ -11,18 +11,18 @@ func (e *Engine) progressSince(cf ctrlFrame, prevSeq byte, prevSACK byte) bool {
 	return cf.SACK&^prevSACK != 0
 }
 
-func (e *Engine) handleAnswer(cf ctrlFrame) {
+func (e *Engine) handleAnswer(cf ctrlFrame) bool {
 	if e.state != StateConnected || cf.Session != e.session {
-		return
+		return false
 	}
 	if e.turn != turnHolder && !(e.turn == turnNone && e.role == roleISS) {
-		return
+		return false
 	}
 	if e.staleCtrl && e.awaitStatus {
-		return
+		return false
 	}
 	if !e.awaitAck && !e.awaitStatus {
-		return
+		return false
 	}
 	prevSeq := e.lastAnsSeq
 	prevSACK := e.lastSACK
@@ -32,7 +32,7 @@ func (e *Engine) handleAnswer(cf ctrlFrame) {
 		prevSeq = e.nextExpectedFromBurst()
 	}
 	if !e.applySACKAllowEmpty(cf) {
-		return
+		return false
 	}
 	e.heardValid()
 	e.endWait()
@@ -52,7 +52,7 @@ func (e *Engine) handleAnswer(cf ctrlFrame) {
 
 	if e.awaitStatus {
 		e.handleStatusAnswer(cf, named, progress)
-		return
+		return true
 	}
 
 	e.awaitAck = false
@@ -76,7 +76,7 @@ func (e *Engine) handleAnswer(cf ctrlFrame) {
 			e.afterConfirmedBREAK()
 		}
 		e.emit("GEAR " + itoa(e.gear))
-		return
+		return true
 	}
 
 	wasZero := e.gear == 0
@@ -100,13 +100,14 @@ func (e *Engine) handleAnswer(cf ctrlFrame) {
 		e.gear0Tries++
 		if e.gear0Tries >= 8 {
 			e.dropSilentSession()
-			return
+			return true
 		}
 	} else if progress || e.gear != 0 {
 		e.gear0Tries = 0
 	}
 	e.syncPending()
 	e.emit("GEAR " + itoa(e.gear))
+	return true
 }
 
 func (e *Engine) handleStatusAnswer(cf ctrlFrame, named int, progress bool) {
