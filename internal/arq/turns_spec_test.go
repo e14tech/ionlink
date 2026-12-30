@@ -587,17 +587,16 @@ func TestSpec10StartGear8OnGear0Channel(t *testing.T) {
 	l := specLink(t)
 	l.e[0].ForceGear(8)
 	l.e[1].ForceGear(8)
-	// -16 dB is harsher than a gear 0 channel (standalone phy decodes gear 0
-	// in 1 of 20 tries there), but the sender still puts a gear 0 burst on
-	// the air before the session ends, so the level is kept.
-	l.hear = noisyHear(1, -16, 10)
+	// -12 dB is a real gear 0 channel (standalone phy decodes gear 0 20/20
+	// and gears 1-3 0/20). Require a gear 0 burst on the air within the 150 s
+	// silence limit, and exact delivery of the 40-byte payload.
+	l.hear = noisyHear(1, -12, 10)
 	pay := payloadN(40, 10)
 	l.e[0].Write(pay)
-	// Spec 10 asks only that gear 0 is reached before the session ends, so
-	// watch the air for up to the 150 s silence limit.
 	saw0 := false
-	for s := 0; s < 150*4 && !saw0; s++ {
-		runChecked(t, l, 0.25)
+	deadline := l.now.Add(150 * time.Second)
+	for l.now.Before(deadline) && !saw0 {
+		runChecked(t, l, 0.24)
 		for _, pcm := range dataBursts(l, 0) {
 			if gearFromAudio(pcm) == 0 {
 				saw0 = true
@@ -608,8 +607,9 @@ func TestSpec10StartGear8OnGear0Channel(t *testing.T) {
 		}
 	}
 	if !saw0 {
-		t.Fatal("no gear 0 burst on the air")
+		t.Fatal("no gear 0 burst on the air within 150 s")
 	}
+	waitExact(t, l, 1, pay, 40)
 }
 
 // T13: fails if no re-cut happens or the gear never climbs back on the air.

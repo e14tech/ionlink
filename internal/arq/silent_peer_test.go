@@ -95,14 +95,9 @@ func TestSilentPeerDisconnectsAfterMaxRetry(t *testing.T) {
 	if ended > 156 {
 		t.Fatalf("session ended at %.1f s, want soon after 150 s", ended)
 	}
-	reported := false
-	for _, line := range ev {
-		if line == "UNKNOWN "+itoa(len(pay)) || line == "UNSENT "+itoa(len(pay)) {
-			reported = true
-		}
-	}
-	if !reported {
-		t.Fatalf("end report did not name the %d undelivered bytes: %q", len(pay), ev)
+	del, unk, uns := parseCounts(ev)
+	if del != 0 || unk != len(pay) || uns != 0 {
+		t.Fatalf("end counts DELIVERED=%d UNKNOWN=%d UNSENT=%d, want 0/%d/0 (events: %q)", del, unk, uns, len(pay), ev)
 	}
 	if l.e[0].role != roleNone {
 		t.Fatalf("role=%v, want none", l.e[0].role)
