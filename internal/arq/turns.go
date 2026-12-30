@@ -307,7 +307,14 @@ func (e *Engine) handleOVER(cf phy.ControlFrame) {
 			e.txPCM = nil
 			e.txBurstUsers = 0
 			e.awaitAck = false
-			e.maybeSendData()
+			e.ackWait = 0
+			e.rxExpectGear = -1
+			e.retries++
+			e.endWait()
+			e.handleNoAnswer()
+			if !e.awaitStatus && e.state == StateConnected {
+				e.maybeSendData()
+			}
 			return
 		}
 		e.queueACKOVER(e.turnN)
