@@ -234,15 +234,7 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 }
 
 func decodeFile(samples []float64) bool {
-	r := sync.Detect(samples, 0.15)
-	if !r.Found {
-		fmt.Println("no preamble")
-		return false
-	}
-	aligned := samples[r.Offset:]
-	if r.CFOHz > 0.5 || r.CFOHz < -0.5 {
-		aligned = sync.ApplyCFOCorrection(aligned, r.CFOHz)
-	}
+	// Slow FSK control frames have no chirp, so try them even when Detect finds none.
 	if frames := phy.DecodeFSKCtrl(samples); len(frames) > 0 {
 		res := frames[0]
 		if res.Short != nil {
@@ -253,6 +245,15 @@ func decodeFile(samples []float64) bool {
 			fmt.Printf("CONTROL long purpose=%d session=%d from=%s to=%s\n", res.Long.Purpose, res.Long.Session, res.Long.From, res.Long.To)
 			return true
 		}
+	}
+	r := sync.Detect(samples, 0.15)
+	if !r.Found {
+		fmt.Println("no preamble")
+		return false
+	}
+	aligned := samples[r.Offset:]
+	if r.CFOHz > 0.5 || r.CFOHz < -0.5 {
+		aligned = sync.ApplyCFOCorrection(aligned, r.CFOHz)
 	}
 	for g := 0; g <= proto.MaxGear; g++ {
 		need := phy.FrameSamples(g)

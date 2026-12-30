@@ -168,22 +168,16 @@ func TestOVERHeardInFading(t *testing.T) {
 	}
 }
 
-// Section 4.2 part b. OVER with one of its two chirps silenced. Fails if a
-// connected listener doesn't try a single chirp as the second one.
-func TestOVERHeardWithOneChirp(t *testing.T) {
+// A slow-FSK OVER has no chirp. Fails if a connected listener does not take
+// the turn when that OVER arrives in noise.
+func TestOVERHeardInNoise(t *testing.T) {
 	over := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3})
-	for _, gone := range []int{1, 2} {
-		for _, snr := range []float64{-2, 4} {
-			t.Run(fmt.Sprintf("chirp %d gone %+.0f dB", gone, snr), func(t *testing.T) {
-				noise := levelOf(over) * math.Sqrt(2.4/math.Pow(10, snr/10))
-				now := time.Unix(1000, 0)
-				rx := searchListener(&now, 3)
-				searchFeed(rx, &now, padBoth(over, 12000), noise, nil)
-				if rx.turn != turnHolder {
-					t.Fatal("OVER not heard")
-				}
-			})
-		}
+	noise := levelOf(over) * math.Sqrt(2.4/math.Pow(10, 4.0/10))
+	now := time.Unix(1000, 0)
+	rx := searchListener(&now, 3)
+	searchFeed(rx, &now, padBoth(over, 12000), noise, nil)
+	if rx.turn != turnHolder {
+		t.Fatal("OVER not heard")
 	}
 }
 

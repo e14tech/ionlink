@@ -44,6 +44,9 @@ func TestAppSigAndCallsignValidation(t *testing.T) {
 	if got := send("CONNECT KE0AAA !!!"); got != "ERR CONNECT" {
 		t.Fatalf("CONNECT %q", got)
 	}
+	if got := send("CONNECT KE0AAA CQ"); got != "ERR CONNECT" {
+		t.Fatalf("CONNECT CQ %q", got)
+	}
 	if got := send("APPSIG ON"); got != "OK" {
 		t.Fatalf("APPSIG %q", got)
 	}

@@ -245,11 +245,104 @@ func encodeCtrlPCM(c ctrlFrame) []float64 {
 }
 
 func wireControl(c ctrlFrame) (ctrlFrame, bool) {
-	pcm := encodeCtrlPCM(c)
-	if len(pcm) == 0 {
+	// Round-trip the pack/unpack bit layout. Tests that need the air waveform
+	// still call encodeCtrlPCM and decodeCtrlPCM.
+	c = fillCtrlDefaults(c)
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300})
+	if c.From != "" {
+		e.cfg.MyCall = c.From
+	}
+	e.snr, e.snrValid = 6, true
+	var bits []byte
+	var err error
+	length := phy.FSKCtrlLengthShort
+	if c.Long || c.Type == proto.FrameCONNECT || c.Type == proto.FrameCONACK || c.Type == proto.FrameDISC || c.Type == ctrlRefuse {
+		length = phy.FSKCtrlLengthLong
+		bits, err = packLongBits(e, c)
+	} else {
+		bits, err = packShortBits(e, c)
+	}
+	if err != nil {
 		return ctrlFrame{}, false
 	}
-	return decodeCtrlPCM(pcm)
+	ev := phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventFrame, Length: length}
+	if length == phy.FSKCtrlLengthShort {
+		sf, uerr := phy.UnpackFSKCtrlShort(bits)
+		if uerr != nil {
+			return ctrlFrame{}, false
+		}
+		ev.Result.Short = &sf
+	} else {
+		lf, uerr := phy.UnpackFSKCtrlLong(bits)
+		if uerr != nil {
+			return ctrlFrame{}, false
+		}
+		ev.Result.Long = &lf
+	}
+	return decodeFSKEvent(ev)
+}
+
+func fillCtrlDefaults(c ctrlFrame) ctrlFrame {
+	switch c.Type {
+	case proto.FrameCONNECT:
+		if c.From == "" {
+			c.From = "KE0AAA"
+		}
+		if c.To == "" {
+			c.To = "KE0BBB"
+		}
+		c.Long = true
+		c.Version = proto.ProtoVersion
+	case proto.FrameCONACK, ctrlRefuse:
+		if c.From == "" {
+			c.From = "KE0BBB"
+		}
+		if c.To == "" {
+			c.To = "KE0AAA"
+		}
+		c.Long = true
+		c.Version = proto.ProtoVersion
+	case proto.FrameDISC:
+		if c.From == "" {
+			c.From = "KE0AAA"
+		}
+		c.Long = true
+	}
+	if c.Session == 0 {
+		c.Session = 9
+	}
+	return c
+}
+
+func packShortBits(e *Engine, c ctrlFrame) ([]byte, error) {
+	return phy.PackFSKCtrlShort(phy.FSKCtrlShortFrame{
+		Type: int(proto.TypeNibble(c.Type)), Session: int(c.Session), APP: c.APP,
+		SACK: int(c.SACK & 0x7f), NextExp: int(c.Seq), Gear: int(c.Gear & 15),
+		Turn: int(c.Seq), SNRCode: e.snrCode(),
+	})
+}
+
+func packLongBits(e *Engine, c ctrlFrame) ([]byte, error) {
+	lf := phy.FSKCtrlLongFrame{Version: proto.ProtoVersion, Session: int(c.Session), To: c.To, From: c.From}
+	switch c.Type {
+	case proto.FrameCONNECT:
+		lf.Purpose = phy.FSKCtrlPurposeCall
+		lf.Bandwidth = bandwidthCode(e.cfg.Bandwidth)
+	case proto.FrameCONACK:
+		lf.Purpose = phy.FSKCtrlPurposeAnswer
+		lf.FirstGear = int(c.Gear & 15)
+	case ctrlRefuse:
+		lf.Purpose = phy.FSKCtrlPurposeRefusal
+		lf.Reason = c.Reason
+	case proto.FrameDISC:
+		lf.Purpose = phy.FSKCtrlPurposeStationID
+		lf.Kind = phy.FSKCtrlIDKindACKID
+		lf.Inner = phy.FSKCtrlAckIDInner{Type: phy.FSKCtrlShortDISC, Echo: c.Echo, NextExp: int(c.Seq), Gear: int(c.Gear & 15)}
+	}
+	if lf.From == "" {
+		lf.From = e.cfg.MyCall
+	}
+	return phy.PackFSKCtrlLong(lf)
 }
 
 func testCONNECT(session byte, from, to string) ctrlFrame {

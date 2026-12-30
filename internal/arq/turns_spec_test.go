@@ -1347,7 +1347,7 @@ func TestFalseLocksPauseWaitAtMost6s(t *testing.T) {
 	cycle := 15 * 30 * time.Millisecond
 	// Alternate active false locks (~0.36 s) with brief quiet gaps (~0.09 s):
 	// an active lock still blocks sending (fix1 line 12), while the wait pause
-	// is capped at 6 s so the resend fires in a gap once wait + 6 s + jitter elapses.
+	// so the resend fires in a gap once the reply wait plus jitter elapses.
 	start := now
 	resent := time.Duration(0)
 	for i := 0; i < 550; i++ {

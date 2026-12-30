@@ -15,17 +15,28 @@ func (e *Engine) applyChirpSNR(r syncx.Result) {
 	if e.holdSNROn {
 		e.snr = e.holdSNR
 		e.snrValid = true
-		e.emit("SNR " + ftoa(e.snr))
+		e.emitSNROnce()
 		return
 	}
 	if r.SNRValid {
 		e.snr = r.SNRDb
 		e.snrValid = true
-		e.emit("SNR " + ftoa(e.snr))
+		e.emitSNROnce()
 		return
 	}
 	// SNRDb is a placeholder. Keep the previous valid localSNR. If there is
 	// none, leave SNR unknown and do not change gear from this observation.
+}
+
+// emitSNROnce reports at most one SNR event for the data frame now locked.
+// A later preamble refresh may update the stored value, and emits only when
+// the first detection had no valid SNR.
+func (e *Engine) emitSNROnce() {
+	if e.snrEventSent {
+		return
+	}
+	e.snrEventSent = true
+	e.emit("SNR " + ftoa(e.snr))
 }
 
 func (e *Engine) insideBurstChirp(offset int) bool {
@@ -146,11 +157,15 @@ func (e *Engine) trimIdleRX() {
 		keep = proto.SampleRate / 5
 	}
 	if e.lastFSKEnd > 0 {
-		// Keep audio from just before the end of the last control frame so a
-		// data chirp that follows immediately is still searchable.
+		// detectDataChirp searches only the first 2 s. Keep back to the end
+		// of the last control frame only while that span still fits there.
 		fromEnd := e.rxSamples - e.lastFSKEnd + int64(chirpPreRollSamples)
-		if fromEnd > int64(keep) {
-			keep = int(fromEnd)
+		if fromEnd > 0 && fromEnd <= int64(proto.SampleRate*2) {
+			if fromEnd > int64(keep) {
+				keep = int(fromEnd)
+			}
+		} else {
+			e.lastFSKEnd = 0
 		}
 	}
 	if len(e.rxPCM) > proto.SampleRate && len(e.rxPCM) > keep {
@@ -272,22 +287,41 @@ func (e *Engine) consumeRX() {
 				// so a data chirp that follows the control frame is not lost.
 				return
 			}
+			// Decide inside-burst before the pre-roll slice moves rxBufStart.
+			inside := e.insideBurstChirp(r.Offset) || (e.rxBurstActive && e.rxBurstDecoded)
+			chirpAbs := e.rxBufStart() + int64(r.Offset)
 			start := r.Offset - chirpPreRollSamples
 			if start < 0 {
 				start = 0
 			}
 			e.rxPCM = e.rxPCM[start:]
-			if e.insideBurstChirp(r.Offset) || (e.rxBurstActive && e.rxBurstDecoded) {
+			if inside {
 				if e.preBurstOK {
 					if in := syncx.DetectInsideBurst(e.rxPCM, 0.18, e.preBurst); in.Found {
-						in.Offset += 0
-						r.SNRDb, r.SNRValid = in.SNRDb, in.SNRValid
+						inAbs := e.rxBufStart() + int64(in.Offset)
+						d := inAbs - chirpAbs
+						if d < 0 {
+							d = -d
+						}
+						// Use the inside-burst estimate only for this same chirp.
+						if d <= 48 {
+							r.SNRDb, r.SNRValid = in.SNRDb, in.SNRValid
+						} else {
+							r.SNRValid = false
+						}
+					} else {
+						r.SNRValid = false
 					}
+				} else {
+					// No saved pre-burst noise: a measurement here would use the
+					// previous frame's payload as the noise gap.
+					r.SNRValid = false
 				}
 			} else if r.PreBurstNoise.Valid() {
 				e.preBurst = r.PreBurstNoise
 				e.preBurstOK = true
 			}
+			e.snrEventSent = false
 			e.applyChirpSNR(r)
 
 			aligned = e.rxPCM
@@ -352,6 +386,8 @@ func (e *Engine) consumeRX() {
 					e.rxLockPeak = r.Peak
 					e.rxLockBW = r.BW
 					e.rxLockEnergy = chirpEnergy(e.rxPCM, off)
+					// Refresh may replace the stored SNR. Emit only if the first
+					// detection of this frame had no valid value.
 					e.applyChirpSNR(r)
 				}
 			}

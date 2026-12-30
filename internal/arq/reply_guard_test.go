@@ -83,15 +83,25 @@ func TestCombinedNAKDoesNotRecut(t *testing.T) {
 	a.Connect("KE0AAA", "KE0BBB")
 	a.PullTX()
 	injectCONACK(a, 9, "KE0BBB")
-	a.Write(make([]byte, 252))
+	pay := make([]byte, proto.MaxPayload(1))
+	a.Write(pay)
 	a.PullTX()
 	if len(a.burst) == 0 {
 		t.Fatal("expected a burst")
 	}
+	if !a.awaitAck {
+		t.Fatal("sender was not waiting for the reply")
+	}
 	size := len(a.burst[0].air)
 	a.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 1})
-	if !a.awaitAck && a.gear == 3 && len(a.burst) > 0 && len(a.burst[0].air) != size {
-		t.Fatalf("NAK re-cut frames while staying on gear 3")
+	if a.awaitAck {
+		t.Fatal("NAK was ignored")
+	}
+	if a.gear != 1 || a.txGear != 1 {
+		t.Fatalf("gear %d txGear %d, want 1 after the NAK", a.gear, a.txGear)
+	}
+	if len(a.burst) == 0 || len(a.burst[0].air) != size {
+		t.Fatalf("NAK re-cut %d-byte frames", size)
 	}
 }
 
@@ -109,7 +119,7 @@ func TestConnectIgnoredUnlessIdle(t *testing.T) {
 			a.Write(make([]byte, 200))
 		}
 		want, queued := a.State(), len(a.txData)
-		cf, ok := wireControl(ctrlFrame{Type: proto.FrameCONNECT, Session: 5, Gear: 3})
+		cf, ok := wireControl(ctrlFrame{Type: proto.FrameCONNECT, Session: 5, Gear: 3, To: "KE0AAA", From: "KE0CCC"})
 		if !ok {
 			t.Fatal("CONNECT did not decode")
 		}

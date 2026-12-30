@@ -287,6 +287,197 @@ func TestDISCPlusIDEcho(t *testing.T) {
 	}
 }
 
+func TestDataThreeSecondsAfterControlIsDelivered(t *testing.T) {
+	now := time.Unix(1000, 0)
+	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
+	rx.state, rx.session = StateConnected, 9
+	rx.gear, rx.txGear = 1, 1
+	rx.setTurn(turnListener)
+	p := []byte("01234567890123456789")
+	ctl := encodeCtrlPCM(ctrlFrame{Type: proto.FrameACK, Session: 71, Seq: 2, Gear: 3})
+	gap := make([]float64, 3*proto.SampleRate)
+	data := phy.EncodeDataFrame(0, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
+	audio := append(append(append([]float64(nil), ctl...), gap...), data...)
+	audio = append(audio, make([]float64, proto.SampleRate)...)
+	var got []byte
+	maxPCM := 0
+	for off := 0; off < len(audio); off += 360 {
+		end := off + 360
+		if end > len(audio) {
+			end = len(audio)
+		}
+		rx.PushRX(audio[off:end])
+		now = now.Add(30 * time.Millisecond)
+		if len(rx.rxPCM) > maxPCM {
+			maxPCM = len(rx.rxPCM)
+		}
+		if n := rx.RxAvailable(); n > 0 {
+			buf := make([]byte, n)
+			got = append(got, buf[:rx.Read(buf)]...)
+		}
+	}
+	if string(got) != string(p) {
+		t.Fatalf("got %d bytes, want the 20 sent", len(got))
+	}
+	// The short control frame itself is 61440 samples, and the 2 s search
+	// window may still hold the tail after it. The buffer must not keep the
+	// whole 3 s gap plus the data frame.
+	if maxPCM > 8*proto.SampleRate {
+		t.Fatalf("receive buffer grew to %d samples", maxPCM)
+	}
+	if len(rx.rxPCM) > 2*proto.SampleRate {
+		t.Fatalf("receive buffer stayed at %d samples", len(rx.rxPCM))
+	}
+}
+
+func TestNoteTXDoneRearmsTimedReply(t *testing.T) {
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9, LiveTiming: true})
+	if err := e.Connect("KE0AAA", "KE0BBB"); err != nil {
+		t.Fatal(err)
+	}
+	e.PullTX()
+	e.disarmTimedReply()
+	if e.timedArmed {
+		t.Fatal("timed reply stayed armed")
+	}
+	e.rxSamples = 5000
+	e.NoteTXDone()
+	if !e.timedArmed {
+		t.Fatal("NoteTXDone did not re-arm the timed reply")
+	}
+}
+
+func TestFSKLockExpiryReleasesHold(t *testing.T) {
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, LiveTiming: true})
+	e.holdFSKLock(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: 10, ExpectedEnd: 10 + phy.FSKCtrlShortSamples})
+	if !e.fskLock || !e.rxLock {
+		t.Fatal("FSK lock was not held")
+	}
+	e.rxSamples = e.fskLockUntil
+	if e.fskLockHolding() {
+		t.Fatal("expired FSK lock still holding")
+	}
+	if e.fskLock || e.fskLockUntil != 0 || e.fskFrameEnd != 0 || e.rxLock {
+		t.Fatalf("expiry left lock state fsk=%v until=%d end=%d rx=%v", e.fskLock, e.fskLockUntil, e.fskFrameEnd, e.rxLock)
+	}
+}
+
+func TestFSKNoticeDuringDataLockKeepsChirp(t *testing.T) {
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, LiveTiming: true, Session: 9})
+	e.state, e.session = StateConnected, 9
+	e.setRXLock(true)
+	e.rxLockChirp = true
+	e.rxLockOff = 100
+	e.handleFSKEvents()
+	e.fskEvents = []phy.FSKCtrlEvent{{Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: 40, ExpectedEnd: 40 + phy.FSKCtrlShortSamples}}
+	e.handleFSKEvents()
+	if !e.fskLock {
+		t.Fatal("FSK notice during a data lock was not recorded")
+	}
+	if !e.rxLockChirp || e.rxLockOff != 100 {
+		t.Fatal("FSK notice disturbed the data chirp lock")
+	}
+	e.setRXLock(false)
+	if !e.rxLock || e.rxLockChirp {
+		t.Fatal("ending the data lock dropped rxLock while the FSK lock was held")
+	}
+}
+
+func TestIgnoredConnectDoesNotDisarmOrChangeSNR(t *testing.T) {
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9, LiveTiming: true})
+	if err := e.Connect("KE0AAA", "KE0BBB"); err != nil {
+		t.Fatal(err)
+	}
+	e.armTimedReply()
+	e.ctrlSNR, e.ctrlSNRValid = 11, true
+	e.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthLong, Start: 8, SNRValid: true, SNRDB: -3,
+		Result: phy.FSKCtrlResult{Long: &phy.FSKCtrlLongFrame{Version: 9, Purpose: phy.FSKCtrlPurposeCall, Session: 4, To: "KE0AAA", From: "KE0CCC", Bandwidth: 1}},
+	})
+	if !e.timedArmed {
+		t.Fatal("ignored CONNECT disarmed the timed reply")
+	}
+	if !e.ctrlSNRValid || e.ctrlSNR != 11 {
+		t.Fatalf("ignored CONNECT changed ctrlSNR to %.1f valid=%v", e.ctrlSNR, e.ctrlSNRValid)
+	}
+	e.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthLong, Start: 20, SNRValid: true, SNRDB: 2,
+		Result: phy.FSKCtrlResult{Long: &phy.FSKCtrlLongFrame{Version: 9, Purpose: phy.FSKCtrlPurposeRefusal, Session: 3, To: "KE0AAA", From: "KE0BBB", Reason: 0}},
+	})
+	if !e.timedArmed {
+		t.Fatal("wrong-session refusal disarmed the timed reply")
+	}
+	if e.ctrlSNR != 11 {
+		t.Fatalf("wrong-session refusal changed ctrlSNR to %.1f", e.ctrlSNR)
+	}
+}
+
+func TestBothCRCValidEarlierIgnoresLaterDuplicate(t *testing.T) {
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true})
+	e.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthLong, Start: 50, Score: 0.12,
+		Result: phy.FSKCtrlResult{Long: &phy.FSKCtrlLongFrame{Version: 9, Purpose: phy.FSKCtrlPurposeCall, Session: 9, To: "KE0BBB", From: "KE0AAA", Bandwidth: 1}},
+	})
+	if e.State() != StateConnected {
+		t.Fatal("first valid CONNECT was not accepted")
+	}
+	e.handleFSKFrame(phy.FSKCtrlEvent{
+		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Start: 50, Score: 0.90, Duplicate: true,
+		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortACK, Session: 9, NextExp: 1}},
+	})
+	if e.State() != StateConnected || e.session != 9 {
+		t.Fatal("later duplicate changed the session")
+	}
+}
+
+func TestSessionEndClearsPeerSigAndFSK(t *testing.T) {
+	var lines []string
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, OnEvent: func(ev Event) { lines = append(lines, ev.Line) }})
+	injectCONNECT(e, 9, "KE0AAA")
+	e.peerSig = true
+	e.snrValid, e.peerSNRValid, e.ctrlSNRValid = true, true, true
+	e.fskHeard = []fskHeard{{start: 1, valid: true}}
+	e.lastFSKEnd = 99
+	e.Abort()
+	if e.peerSig || e.snrValid || e.peerSNRValid || e.ctrlSNRValid || e.lastFSKEnd != 0 || len(e.fskHeard) != 0 {
+		t.Fatal("session end left peer signal, SNR validity, or FSK state")
+	}
+	found := false
+	for _, line := range lines {
+		if line == "PEER_SIG OFF" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing PEER_SIG OFF: %v", lines)
+	}
+}
+
+func TestRepeatReplyKeepsOriginalAPP(t *testing.T) {
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Session: 9, StartGear: 3})
+	e.state, e.session = StateConnected, 9
+	e.appSig = true
+	e.queueReply(ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 2, Gear: 3})
+	first, ok := decodeCtrlPCM(e.txPCM)
+	if !ok || !first.APP {
+		t.Fatalf("original reply APP %+v ok=%v", first, ok)
+	}
+	e.txPCM = nil
+	e.appSig = false
+	e.queueReply(ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 2, Gear: 3})
+	again, ok := decodeCtrlPCM(e.txPCM)
+	if !ok || !again.APP {
+		t.Fatalf("repeat reply APP %+v ok=%v, want the original ON", again, ok)
+	}
+}
+
+func TestConnectRejectsCQ(t *testing.T) {
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true})
+	if err := e.Connect("KE0AAA", "CQ"); err == nil {
+		t.Fatal("CONNECT to CQ was accepted")
+	}
+}
+
 func TestCallMaxRetryFiveTries(t *testing.T) {
 	now := time.Unix(1000, 0)
 	a := liveEngine(&now, "KE0AAA", 9, nil)

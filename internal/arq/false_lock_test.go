@@ -66,12 +66,9 @@ func TestLoneChirpThenRumbleDoesNotLockIdle(t *testing.T) {
 	}
 }
 
-func TestSurvivingSingleChirpWithControlBodyAccepted(t *testing.T) {
+func TestIdleFSKConnectAccepted(t *testing.T) {
 	eng := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, NoCompress: true, Session: 8})
-	frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: 8, SNR: 8, Gear: 3})
-	if len(frame) <= proto.ChirpSamples {
-		t.Fatal("control frame shorter than one chirp")
-	}
+	frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: 8, SNR: 8, Gear: 3, To: "KE0BBB", From: "KE0AAA"})
 	eng.PushRX(append(frame, make([]float64, proto.SampleRate/5)...))
 	if eng.State() != StateConnected {
 		t.Fatalf("CONNECT was rejected, state=%s lock=%v", eng.State(), eng.rxLock)

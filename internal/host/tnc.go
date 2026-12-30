@@ -219,7 +219,7 @@ func (s *Server) exec(line string) string {
 		if _, err := phy.PackFSKCtrlCallsign(src); err != nil {
 			return "ERR CONNECT"
 		}
-		if _, err := phy.PackFSKCtrlCallsignTo(dst); err != nil {
+		if _, err := phy.PackFSKCtrlCallsign(dst); err != nil {
 			return "ERR CONNECT"
 		}
 		if err := s.Engine.Connect(src, dst); err != nil {

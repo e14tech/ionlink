@@ -940,14 +940,6 @@ func (r *FSKCtrlReceiver) alreadyFramed(length FSKCtrlLength, start int) bool {
 	return false
 }
 
-func fskCtrlScoreRatio(score float64, length FSKCtrlLength) float64 {
-	th := fskCtrlDetectMinScore(length)
-	if th <= 0 {
-		return 0
-	}
-	return score / th
-}
-
 func (r *FSKCtrlReceiver) oppositeHeard(length FSKCtrlLength, start int) (fskCtrlHeardFrame, bool) {
 	for _, h := range r.heard {
 		if h.length != length && fskCtrlAbsInt(h.start-start) <= fskCtrlSameFrameSamples {

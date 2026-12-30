@@ -69,7 +69,7 @@ func TestBytesStayWithIntendedStation(t *testing.T) {
 			tx := a.PullTX()
 			now = now.Add(time.Duration(len(tx)) * time.Second / proto.SampleRate)
 			a.NoteTXDone()
-			f := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: sess, Gear: 3})
+			f := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: sess, Gear: 3, To: "KE0AAA", From: "KE0CCC"})
 			x := append(append(make([]float64, 6000), f...), make([]float64, 12000)...)
 			for p := 0; p+360 <= len(x); p += 360 {
 				a.PushRX(x[p : p+360])

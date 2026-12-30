@@ -43,13 +43,18 @@ func TestSNREmittedOnceWhileStreamingFrame(t *testing.T) {
 	// Slow FSK CONNECT has no chirp. SNR is measured on the data chirp.
 	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 8, Seq: 1}, []byte("snr-once"))
 	wav := append(make([]float64, 1440), frame...)
-	// 30 ms live chunks.
+	rng := rand.New(rand.NewSource(8))
+	// 30 ms live chunks with deterministic low-level noise.
 	for off := 0; off < len(wav); off += 360 {
 		end := off + 360
 		if end > len(wav) {
 			end = len(wav)
 		}
-		eng.PushRX(wav[off:end])
+		chunk := append([]float64(nil), wav[off:end]...)
+		for i := range chunk {
+			chunk[i] += rng.NormFloat64() * 0.002
+		}
+		eng.PushRX(chunk)
 	}
 	eng.PushRX(make([]float64, proto.SampleRate/5))
 	snr := 0
@@ -175,8 +180,9 @@ func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 		}
 	}
 
-	// Run up to 180 s of simulated time on the sample clock.
-	for i := 0; i < 400*34; i++ {
+	// Slow-FSK ACK/NAK frames are 5.12 s, so this 1044-byte gear-2 transfer
+	// needs more than 400 s of sample time to finish. The payload check is unchanged.
+	for i := 0; i < 800*34; i++ {
 		step()
 		if a.State() == StateConnected && b.State() == StateConnected && !wrote {
 			a.Write(payload)

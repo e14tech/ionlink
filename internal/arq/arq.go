@@ -126,6 +126,7 @@ type Engine struct {
 
 	snr          float64 // localSNR: our measured chirp SNR
 	snrValid     bool
+	snrEventSent bool // one SNR event per locked data frame
 	peerSNR      int
 	peerSNRValid bool
 	ctrlSNR      float64
@@ -192,6 +193,8 @@ type Engine struct {
 	fskFrameEnd   int64
 	fskCandLong   bool
 	lastFSKEnd    int64
+	lastReply     ctrlFrame
+	lastReplyOK   bool
 	timedArmed    bool
 	preBurst      syncx.PreBurstNoise
 	preBurstOK    bool
@@ -431,7 +434,7 @@ func (e *Engine) Connect(src, dst string) error {
 	if _, err := phy.PackFSKCtrlCallsign(e.cfg.MyCall); err != nil {
 		return err
 	}
-	if _, err := phy.PackFSKCtrlCallsignTo(dst); err != nil {
+	if _, err := phy.PackFSKCtrlCallsign(dst); err != nil {
 		return err
 	}
 	if e.cfg.Session != 0 {
@@ -542,6 +545,13 @@ func (e *Engine) resetSessionFields() {
 	e.heardClock = time.Time{}
 	e.lastTXOver = false
 	e.clearPreBurst()
+	e.clearFSKSession()
+	e.snrValid = false
+	e.snrEventSent = false
+	e.peerSNRValid = false
+	e.ctrlSNRValid = false
+	e.clearPeerSig()
+	e.lastReplyOK = false
 	e.connWaitSamp = 0
 	e.callWait = 0
 	e.discSince = time.Time{}
@@ -749,6 +759,8 @@ func (e *Engine) NoteTXDone() {
 	}
 	if e.state == StateCalling || e.state == StateDisconnecting {
 		e.connWaitSamp = e.samplesNow()
+		// The timed-reply window starts at the real end of our transmission.
+		e.armTimedReply()
 	}
 	e.pttOff()
 	if e.busy != nil {
@@ -821,6 +833,12 @@ func (e *Engine) setRXLock(on bool) {
 		e.rxFailDec = phy.DecodeResult{}
 		e.rxFailNeed = 0
 		e.rxFailGear = -1
+		e.snrEventSent = false
+		if e.fskLock {
+			// Data lock ended while a control frame is still held.
+			e.rxLock = true
+			return
+		}
 	}
 	e.rxLock = on
 }
@@ -876,7 +894,7 @@ func (e *Engine) PullTX() []float64 {
 	}
 	if e.live() && e.rxLockHolding() && len(e.txPCM) == 0 {
 		// Listen-before-talk: do not retry or start a new burst while an
-		// incoming locked frame is still arriving (capped at 6 s).
+		// incoming locked frame is still arriving.
 		return nil
 	}
 	if e.live() && e.busy != nil && e.busy.Busy() && !e.replyTX && len(e.txPCM) == 0 {
@@ -1099,7 +1117,14 @@ func (e *Engine) queueControl(c ctrlFrame) {
 		c.Session = e.session
 	}
 	if c.Type == proto.FrameACK || c.Type == proto.FrameNAK || c.Type == proto.FrameBREAK {
-		c.APP = e.appSig
+		if e.lastReplyOK && sameReply(e.lastReply, c) {
+			// A repeat keeps the APP value of the original reply.
+			c.APP = e.lastReply.APP
+		} else {
+			c.APP = e.appSig
+		}
+		e.lastReply = c
+		e.lastReplyOK = true
 	}
 	if e.onControl != nil {
 		e.onControl(c)
@@ -1354,6 +1379,7 @@ func (e *Engine) discardRX(n int) {
 func (e *Engine) clearRXPCM() {
 	e.rxPCM = nil
 	e.rxRedetected = false
+	e.lastFSKEnd = 0
 }
 
 func (e *Engine) ctrlNeed() int {
