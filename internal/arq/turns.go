@@ -522,7 +522,10 @@ func (e *Engine) maybeListenerDISC() {
 	if e.discQuietSamp == 0 {
 		e.discQuietSamp = e.samplesNow()
 	}
-	if e.samplesNow()-e.discQuietSamp < msSamples(proto.LongWaitMs) {
+	// The 7 s quiet wait applies only before the random delay starts. Once the
+	// delay is running, discQuietSamp marks its start, so checking 7 s again
+	// here would double the wait.
+	if !e.discJitterOn && e.samplesNow()-e.discQuietSamp < msSamples(proto.LongWaitMs) {
 		return
 	}
 	if !e.discJitterOn {

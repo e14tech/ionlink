@@ -836,10 +836,12 @@ func (e *Engine) PullTX() []float64 {
 	if e.live() && e.state == StateDisconnecting && !e.discSince.IsZero() && e.now().Sub(e.discSince) > 2*teardownLimit {
 		e.dropSilentSession()
 	}
-	if e.discWanted && e.state == StateConnected && e.turn == turnListener && !e.rxOpen && e.rxLockHolding() {
-		// While a lock is held, only restart the hang-up quiet timer.
-		// Do not queue DISC: queued audio would skip the listen-before-talk return.
-		e.maybeListenerDISC()
+	if e.discWanted && e.state == StateConnected && e.turn == turnListener && (e.rxLockHolding() || e.rxOpen) {
+		// While a lock is held, or a burst is open, only restart the hang-up
+		// quiet timer. Never queue DISC here: queued audio would skip the
+		// listen-before-talk return and transmit over the incoming frame.
+		e.discQuietSamp = e.samplesNow()
+		e.discJitterOn = false
 	}
 	if e.live() && e.rxLockHolding() && len(e.txPCM) == 0 {
 		// Listen-before-talk: do not retry or start a new burst while an
