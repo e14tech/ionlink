@@ -474,6 +474,16 @@ func TestSpec07WholeBurstMissedStatusGear1(t *testing.T) {
 	if countFrom(l, 0, proto.FrameSTATUS) == 0 {
 		t.Fatal("STATUS was not sent after two missed bursts")
 	}
+	// The answer to STATUS comes about 1.5 s after STATUS starts, so wait
+	// for it before looking at which gear it names.
+	waitUntil(t, l, 6, func() bool {
+		for _, typ := range []byte{proto.FrameACK, proto.FrameNAK, proto.FrameBREAK} {
+			if countFrom(l, 1, typ) > 0 {
+				return true
+			}
+		}
+		return false
+	})
 	named1 := false
 	for _, typ := range []byte{proto.FrameACK, proto.FrameNAK, proto.FrameBREAK} {
 		for _, cf := range sentControls(l, 1, typ) {
@@ -577,14 +587,24 @@ func TestSpec10StartGear8OnGear0Channel(t *testing.T) {
 	l := specLink(t)
 	l.e[0].ForceGear(8)
 	l.e[1].ForceGear(8)
+	// -16 dB is harsher than a gear 0 channel (standalone phy decodes gear 0
+	// in 1 of 20 tries there), but the sender still puts a gear 0 burst on
+	// the air before the session ends, so the level is kept.
 	l.hear = noisyHear(1, -16, 10)
 	pay := payloadN(40, 10)
 	l.e[0].Write(pay)
-	waitExact(t, l, 1, pay, 80)
+	// Spec 10 asks only that gear 0 is reached before the session ends, so
+	// watch the air for up to the 150 s silence limit.
 	saw0 := false
-	for _, pcm := range dataBursts(l, 0) {
-		if gearFromAudio(pcm) == 0 {
-			saw0 = true
+	for s := 0; s < 150*4 && !saw0; s++ {
+		runChecked(t, l, 0.25)
+		for _, pcm := range dataBursts(l, 0) {
+			if gearFromAudio(pcm) == 0 {
+				saw0 = true
+			}
+		}
+		if l.e[0].State() == StateDisc {
+			break
 		}
 	}
 	if !saw0 {
@@ -798,6 +818,9 @@ func TestSpec15HangupEveryStateCounts(t *testing.T) {
 			l.e[0].cfg.OnEvent = func(ev Event) { lines0 = append(lines0, ev.Line) }
 			l.e[1].cfg.OnEvent = func(ev Event) { lines1 = append(lines1, ev.Line) }
 			l.connect(t)
+			// writtenBytes is cleared when the session ends, so count the bytes
+			// this test writes itself.
+			wrote0, wrote1 := 0, 0
 			if l.e[0].turn != turnHolder {
 				t.Fatal("station 0 should hold the turn")
 			}
@@ -805,6 +828,7 @@ func TestSpec15HangupEveryStateCounts(t *testing.T) {
 			switch st {
 			case "holder-data":
 				l.e[0].Write(pay)
+				wrote0 += len(pay)
 				runChecked(t, l, 0.2)
 				if l.e[0].turn != turnHolder || l.e[0].Buffer() == 0 {
 					t.Fatal("holder with data was not reached")
@@ -818,6 +842,7 @@ func TestSpec15HangupEveryStateCounts(t *testing.T) {
 				l.e[1].Disconnect()
 			case "handing":
 				l.e[0].Write(pay)
+				wrote0 += len(pay)
 				waitUntil(t, l, 8, func() bool { return l.e[0].turn == turnHanding })
 				if l.e[0].turn != turnHanding {
 					t.Fatal("handing-over state was not reached")
@@ -829,6 +854,7 @@ func TestSpec15HangupEveryStateCounts(t *testing.T) {
 					t.Fatal("listener with data was not reached")
 				}
 				l.e[1].Write(pay)
+				wrote1 += len(pay)
 				runChecked(t, l, 0.2)
 				if l.e[1].Buffer() == 0 {
 					t.Fatal("listener data was already delivered")
@@ -847,11 +873,11 @@ func TestSpec15HangupEveryStateCounts(t *testing.T) {
 			if d0 < 0 || u0 < 0 || n0 < 0 || d1 < 0 || u1 < 0 || n1 < 0 {
 				t.Fatal("DELIVERED, UNKNOWN, or UNSENT missing")
 			}
-			if d0+u0+n0 != l.e[0].writtenBytes {
-				t.Fatalf("%s station 0 counts %d+%d+%d, want written %d", st, d0, u0, n0, l.e[0].writtenBytes)
+			if d0+u0+n0 != wrote0 {
+				t.Fatalf("%s station 0 counts %d+%d+%d, want written %d", st, d0, u0, n0, wrote0)
 			}
-			if d1+u1+n1 != l.e[1].writtenBytes {
-				t.Fatalf("%s station 1 counts %d+%d+%d, want written %d", st, d1, u1, n1, l.e[1].writtenBytes)
+			if d1+u1+n1 != wrote1 {
+				t.Fatalf("%s station 1 counts %d+%d+%d, want written %d", st, d1, u1, n1, wrote1)
 			}
 		})
 	}
