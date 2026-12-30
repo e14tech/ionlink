@@ -2,6 +2,7 @@ package arq
 
 import (
 	"bytes"
+	"math/rand"
 	"testing"
 	"time"
 
@@ -162,21 +163,33 @@ func TestSpoiledFirstKeepsLaterFrames(t *testing.T) {
 			one := phy.FrameSamples(5)
 			bad := spoilBody(burst, proto.ChirpSamples, one)
 			if fade {
+				// A 0.05 fade alone still decodes frame 1, so add noise on top of
+				// the fade to make frame 1 really fail.
 				bad = append([]float64(nil), burst...)
+				rng := rand.New(rand.NewSource(11))
 				for i := proto.ChirpSamples; i < one && i < len(bad); i++ {
-					bad[i] *= 0.05
+					bad[i] = bad[i]*0.05 + rng.NormFloat64()*0.3
 				}
 			}
 			feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
+			first := pay[:proto.MaxPayload(5)]
 			want := pay[proto.MaxPayload(5) : 2*proto.MaxPayload(5)]
-			held := false
+			held, heldFirst := false, false
 			for _, v := range rx.rxHold {
 				if len(v) > 0 && bytes.Equal(v, want) {
 					held = true
 				}
+				if len(v) > 0 && bytes.Equal(v, first) {
+					heldFirst = true
+				}
 			}
 			got := make([]byte, rx.RxAvailable())
 			nread := rx.Read(got)
+			// Frame 1 must really have failed: nothing delivered yet and rxSeq
+			// still 0, and frame 1's bytes neither delivered nor held.
+			if nread != 0 || rx.rxSeq != 0 || heldFirst || bytes.Contains(got[:nread], first) {
+				t.Fatalf("sit %d fade=%v frame 1 did not fail (nread %d rxSeq %d held %v)", sit, fade, nread, rx.rxSeq, heldFirst)
+			}
 			if !held && (nread < len(want) || !bytes.Equal(got[:len(want)], want) && !bytes.Equal(got[max(0, nread-len(want)):nread], want)) {
 				t.Fatalf("sit %d fade=%v later frame bytes were not exact", sit, fade)
 			}

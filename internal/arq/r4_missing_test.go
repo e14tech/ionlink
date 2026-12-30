@@ -32,12 +32,31 @@ func TestMustFix1NoDoubleCount(t *testing.T) {
 	tx.Write(payloadN(proto.MaxPayload(5), 1))
 	burst := tx.PullTX()
 	bad := spoilBody(burst, proto.ChirpSamples, len(burst))
-	feedLive(rx, now, append(bad, make([]float64, 24000)...))
-	if len(rx.rxHARQ) != 0 {
-		t.Fatalf("rxHARQ len %d before placement, want 0", len(rx.rxHARQ))
+	// Check while the failed copy is still pending (burst open, nothing decoded
+	// yet). Once the burst closes, the copy is placed under seq 1 on purpose.
+	audio := append(bad, make([]float64, 24000)...)
+	pending := false
+	for off := 0; off < len(audio); off += 360 {
+		c := make([]float64, 360)
+		copy(c, audio[off:min(off+360, len(audio))])
+		rx.PushRX(c)
+		*now = now.Add(30 * time.Millisecond)
+		if rx.rxOpen && !rx.rxBurstKnown && len(rx.rxPendSoft) > 0 {
+			pending = true
+			if len(rx.rxHARQ) != 0 {
+				t.Fatalf("rxHARQ len %d before placement, want 0", len(rx.rxHARQ))
+			}
+		}
+	}
+	if !pending {
+		t.Fatal("failed copy was never pending, so the check before placement did not run")
 	}
 	tx2, rx2, now2 := pairEngines(5)
-	tx2.Write(payloadN(proto.MaxPayload(5)*2, 2))
+	// Four frames, so the burst stays open after frame 2 decodes and frame 1's
+	// soft bits can be seen before the reply. With two frames, frame 2 is the
+	// last one and is decoded only after the reply is due, so the NAK goes out
+	// in the same step and keepNAKSoftBits drops frame 1's bits.
+	tx2.Write(payloadN(proto.MaxPayload(5)*proto.DefaultBurst(5), 2))
 	burst2 := tx2.PullTX()
 	one := phy.FrameSamples(5)
 	bad2 := spoilBody(burst2, proto.ChirpSamples, one)
@@ -71,16 +90,13 @@ func TestMustFix1NoDoubleCount(t *testing.T) {
 	burst3 := tx3.PullTX()
 	one3 := phy.FrameSamples(5)
 	bad3 := append(spoilBody(burst3, proto.ChirpSamples, one3), make([]float64, proto.SampleRate)...)
-	placed := false
-	for off := 0; off < len(bad3); off += 360 {
-		c := make([]float64, 360)
-		copy(c, bad3[off:min(off+360, len(bad3))])
-		rx3.PushRX(c)
-		*now3 = now3.Add(30 * time.Millisecond)
-		if rx3.rxBurstDecoded && rx3.rxLastDecodeSeq == 2 {
-			placed = true
-		}
-	}
+	// Frame 2 is the last frame and is already delivered, so it is decoded only
+	// after the reply is due. The burst closes in the same step, which clears
+	// rxBurstDecoded and rxLastDecodeSeq. gotData stays set once a data frame
+	// is accepted, and frame 1 is spoiled, so it shows frame 2 decoded.
+	rx3.gotData = false
+	feedLive(rx3, now3, bad3)
+	placed := rx3.gotData
 	if !placed {
 		t.Fatal("later frame was not stored or placed")
 	}
@@ -213,11 +229,12 @@ func TestPartialResendFirstLost(t *testing.T) {
 	if len(nak) == 0 {
 		t.Fatal("no reply after the partial burst")
 	}
-	tx.PushRX(nak)
+	feedLive(tx, now, nak)
 	tx.NoteTXDone()
 	var resend []float64
 	for i := 0; i < 40 && len(resend) == 0; i++ {
 		resend = tx.PullTX()
+		tx.PushRX(make([]float64, 360))
 		*now = now.Add(30 * time.Millisecond)
 	}
 	if len(resend) == 0 {
@@ -278,8 +295,12 @@ func TestHeardNAKCombine(t *testing.T) {
 	tx.Write(pay)
 	burst := tx.PullTX()
 	one := phy.FrameSamples(5)
-	bad := spoilBody(burst, proto.ChirpSamples, one)
-	feedLive(rx, now, append(bad, make([]float64, proto.SampleRate)...))
+	// Frame 1 decodes and frame 2 fails, so frame 2 is the missing tail and its
+	// soft bits are kept at the NAK. 0.3 s of leading silence keeps the burst
+	// away from absolute sample 0.
+	bad := spoilBody(burst, one+proto.ChirpSamples, len(burst))
+	lead := make([]float64, 3600)
+	feedLive(rx, now, append(append(lead, bad...), make([]float64, proto.SampleRate)...))
 	nak := rx.PullTX()
 	if len(nak) == 0 {
 		nak = append([]float64(nil), rx.txPCM...)
@@ -292,12 +313,14 @@ func TestHeardNAKCombine(t *testing.T) {
 	var again []float64
 	for i := 0; i < 80 && len(again) == 0; i++ {
 		again = tx.PullTX()
+		tx.PushRX(make([]float64, 360))
 		*now = now.Add(30 * time.Millisecond)
 	}
 	if len(again) == 0 {
 		t.Fatal("sender did not repeat after the heard NAK")
 	}
-	feedLive(rx, now, append(spoilBody(again, proto.ChirpSamples, min(one, len(again))), make([]float64, proto.SampleRate)...))
+	// 2 s of trailing silence lets the failed resend be placed when its burst ends.
+	feedLive(rx, now, append(append(make([]float64, 3600), spoilBody(again, proto.ChirpSamples, len(again))...), make([]float64, 2*proto.SampleRate)...))
 	combined := rx.HARQCombines > 0
 	for _, hb := range rx.rxHARQ {
 		if hb != nil && hb.Passes >= 2 {
@@ -462,49 +485,52 @@ func TestWaitStartsAfterBurstLeaves(t *testing.T) {
 }
 
 // G4-4. Fails if a reply is queued while a new frame is still arriving.
+// Gear 7 carries 8-frame bursts, so after frame 1 the burst stays open for
+// longer than newBurstGapSamp (2 s) and its reply is not due yet. A new burst
+// that starts after that gap, while the old one is still open, must close the
+// old burst without a reply.
 func TestNoReplyWhileNewFrameArriving(t *testing.T) {
-	tx, rx, now := pairEngines(5)
-	tx.Write(payloadN(proto.MaxPayload(5)*2, 3))
+	tx, rx, now := pairEngines(7)
+	tx.Write(payloadN(proto.MaxPayload(7)*proto.DefaultBurst(7), 3))
 	burst := tx.PullTX()
-	one := phy.FrameSamples(5)
-	// Deliver frame 1, then start frame 2 and check no reply mid-frame.
+	one := phy.FrameSamples(7)
 	feedLive(rx, now, burst[:one])
-	feedLive(rx, now, make([]float64, 2400))
-	if !rx.rxOpen {
-		t.Fatal("old burst closed during the short gap")
-	}
-	if one < len(burst) {
-		feedLive(rx, now, burst[one:])
+	for g := 0; g < 25000; g += 360 {
+		rx.PushRX(make([]float64, 360))
+		*now = now.Add(30 * time.Millisecond)
 	}
 	if !rx.rxOpen {
 		t.Fatal("old burst closed before the new burst started")
 	}
-	_ = rx.PullTX()
-	rx.txPCM = nil
-	// 30 ms is past the 10 ms slot tolerance and still inside the 110 ms reply delay.
-	rx.PushRX(make([]float64, 360))
-	*now = now.Add(30 * time.Millisecond)
-	if !rx.rxOpen {
-		t.Fatal("old burst closed before the new frame began")
+	if len(rx.txPCM) != 0 {
+		t.Fatal("reply queued before the new burst started")
 	}
-	_ = rx.PullTX()
-	rx.txPCM = nil
-	tx2, _, now2 := pairEngines(5)
+	oldList := append([]byte(nil), rx.rxBurstList...)
+	tx2, _, now2 := pairEngines(7)
 	*now2 = *now
-	tx2.Write(payloadN(proto.MaxPayload(5)*2, 11))
+	tx2.seq = 4
+	tx2.Write(payloadN(proto.MaxPayload(7)*2, 11))
 	burst2 := tx2.PullTX()
 	if len(burst2) < proto.ChirpSamples {
 		t.Fatal("new burst chirp was short")
 	}
-	chirp := burst2[:proto.ChirpSamples]
-	for i := 0; i < len(chirp); i += 360 {
+	newBurst := false
+	for i := 0; i < one+proto.ChirpSamples; i += 360 {
 		c := make([]float64, 360)
-		copy(c, chirp[i:min(i+360, len(chirp))])
+		if i < len(burst2) {
+			copy(c, burst2[i:min(i+360, len(burst2))])
+		}
 		rx.PushRX(c)
 		*now = now.Add(30 * time.Millisecond)
 		if len(rx.txPCM) > 0 || len(rx.PullTX()) > 0 {
 			t.Fatal("reply queued while the new frame was still arriving")
 		}
+		if rx.rxOpen && !bytesEqual(rx.rxBurstList, oldList) {
+			newBurst = true
+		}
+	}
+	if !newBurst {
+		t.Fatal("the new burst was not recognised, so closeBurstBeforeNew was not exercised")
 	}
 }
 
@@ -551,6 +577,7 @@ func TestReplyTimingAfterResend(t *testing.T) {
 	var resend []float64
 	for i := 0; i < 80 && len(resend) == 0; i++ {
 		resend = tx.PullTX()
+		tx.PushRX(make([]float64, 360))
 		*now = now.Add(30 * time.Millisecond)
 	}
 	if len(resend) == 0 {
