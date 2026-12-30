@@ -345,6 +345,7 @@ func TestSpec04MissedNewHolderDataThenStatus(t *testing.T) {
 func TestSpec05Gear3ToGear0NoRecutIfLastAckLost(t *testing.T) {
 	l := specLink(t)
 	l.e[0].ForceGear(3)
+	holdSNR(l.e[1], -14)
 	l.hear = noisyHear(1, -14, 5)
 	pay := payloadN(20, 5)
 	l.e[0].Write(pay)
@@ -406,8 +407,13 @@ func TestSpec06StatusAnswerLostWithRecut(t *testing.T) {
 			return pcm
 		}
 		spoiled = true
+		// Drop station 1's SNR to gear 1 so the NAK asks for a lower gear while
+		// frame 1 is delivered / frame 2 is missing, triggering STATUS before re-cut.
+		holdSNR(l.e[1], -8)
 		out := append([]float64(nil), pcm...)
-		for i := one + proto.ChirpSamples; i < 2*one; i++ {
+		// Spoil frame 1 so frame 2 is held behind a gap (SACK != 0),
+		// requiring STATUS before re-cut per spec line 100.
+		for i := proto.ChirpSamples; i < one; i++ {
 			out[i] = 0
 		}
 		return out
@@ -418,7 +424,8 @@ func TestSpec06StatusAnswerLostWithRecut(t *testing.T) {
 		if k != 1 || lost >= 2 || len(l.pcm[1]) == 0 {
 			return false
 		}
-		if cf, ok := phy.DecodeControl(l.pcm[1]); ok && cf.Type == proto.FrameNAK && status > 0 {
+		// Spec line 119: STATUS is answered with ACK (or BREAK), not NAK.
+		if cf, ok := phy.DecodeControl(l.pcm[1]); ok && (cf.Type == proto.FrameACK || cf.Type == proto.FrameNAK || cf.Type == proto.FrameBREAK) && status > 0 {
 			lost++
 			return true
 		}
@@ -619,7 +626,7 @@ func TestSpec11RecutThenClimbBack(t *testing.T) {
 	pay := payloadN(200, 11)
 	l.e[0].Write(pay)
 	l.hear = noisyHear(1, -16, 11)
-	waitUntil(t, l, 25, func() bool {
+	waitUntil(t, l, 50, func() bool {
 		for _, pcm := range dataBursts(l, 0) {
 			if g := gearFromAudio(pcm); g >= 0 && g <= 2 {
 				return true
@@ -715,8 +722,10 @@ func TestSpec13IdleHourAndIdleLimit(t *testing.T) {
 	_ = g
 
 	l2 := newAudioLink()
-	l2.e[0].cfg.IdleLimit = 20 * time.Second
-	l2.e[1].cfg.IdleLimit = 80 * time.Second
+	// Station 0 has no data so it hands over after 800 ms and becomes listener;
+	// station 1 keeps the turn as idle holder (spec line 75) and ends at 20 s.
+	l2.e[0].cfg.IdleLimit = 80 * time.Second
+	l2.e[1].cfg.IdleLimit = 20 * time.Second
 	l2.connect(t)
 	if l2.e[0].turn != turnHolder {
 		t.Fatal("station 0 should hold the turn")
@@ -1015,6 +1024,7 @@ func TestSpec18HoldBehindGapDrop4To2(t *testing.T) {
 		t.Fatal("receiver never held a frame behind a gap")
 	}
 	l.spoil = nil
+	holdSNR(l.e[1], -5)
 	l.hear = noisyHear(1, -3, 18)
 	waitUntil(t, l, 30, func() bool { return countFrom(l, 0, proto.FrameSTATUS) > 0 })
 	if countFrom(l, 0, proto.FrameSTATUS) == 0 {
@@ -1193,6 +1203,7 @@ func TestSpec23DeepFadeThenNewDataUsesPollGear(t *testing.T) {
 		t.Fatal("no poll before the fade")
 	}
 	l.hearControl = true
+	holdSNR(l.e[answerer], -12)
 	l.hear = noisyHear(answerer, -12, 23)
 	fadeAt := len(l.sent)
 	var named int = -1

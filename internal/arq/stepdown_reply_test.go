@@ -80,9 +80,15 @@ func TestStepDownResendsHeldBytes(t *testing.T) {
 	if a.outstanding() != 1 || len(a.burst) < 2 {
 		t.Fatalf("outstanding %d of %d", a.outstanding(), len(a.burst))
 	}
+	// First send made progress (SACK 0->1), resetting tries to 0 (spec line 90).
+	// Two tries in a row without progress trigger step-down + STATUS (spec line 91).
 	cf := send(true)
 	if cf.Gear != 3 || cf.SACK == 0 {
 		t.Fatalf("second reply should still name gear 3 and report held frames: %+v", cf)
+	}
+	cf = send(true)
+	if cf.Gear != 3 || cf.SACK == 0 {
+		t.Fatalf("third reply should still name gear 3 and report held frames: %+v", cf)
 	}
 	if !a.awaitStatus {
 		t.Fatal("sender should send STATUS before a re-cut")

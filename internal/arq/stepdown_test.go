@@ -56,6 +56,8 @@ func TestStepDownAfterSelectiveACK(t *testing.T) {
 		b.PushRX(tx)
 		if bursts == 1 {
 			held = len(b.rxHold) == 1
+			// Spec line 124: a NAK names only the receiver's SNR choice.
+			holdSNR(b, -8)
 		}
 		r := b.PullTX()
 		if cf, ok := phy.DecodeControl(r); ok && proto.MaxPayload(int(cf.Gear)) == 27 {
