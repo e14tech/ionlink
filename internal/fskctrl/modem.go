@@ -101,6 +101,24 @@ func makeTables(cfoHz float64) *toneTables {
 	return t
 }
 
+func hannPeriodic(n int) float64 {
+	return 0.5 * (1 - math.Cos(2*math.Pi*float64(n)/float64(SymSamp)))
+}
+
+func toneEnergiesHann(seg []float64, tab *toneTables, out *[NTones]float64) {
+	for k := 0; k < NTones; k++ {
+		var re, im float64
+		c := tab.cos[k][:]
+		s := tab.sin[k][:]
+		for n := 0; n < SymSamp; n++ {
+			x := seg[n] * hannPeriodic(n)
+			re += x * c[n]
+			im += x * s[n]
+		}
+		out[k] = re*re + im*im
+	}
+}
+
 func toneEnergies(seg []float64, tab *toneTables, out *[NTones]float64) {
 	for k := 0; k < NTones; k++ {
 		var re, im float64
@@ -166,6 +184,25 @@ func hardTone(norm *[NTones]float64) int {
 
 // DemodSymbolEnergies returns per-symbol normalized 16-tone energies.
 func DemodSymbolEnergies(samples []float64, start int, nsym int, cfoHz float64) [][NTones]float64 {
+	raw := DemodSymbolEnergiesRaw(samples, start, nsym, cfoHz)
+	for s := range raw {
+		normalizeEnergies(&raw[s])
+	}
+	return raw
+}
+
+// DemodSymbolEnergiesRaw returns per-symbol un-normalized 16-tone energies.
+func DemodSymbolEnergiesRaw(samples []float64, start int, nsym int, cfoHz float64) [][NTones]float64 {
+	return demodSymbolEnergies(samples, start, nsym, cfoHz, false)
+}
+
+// DemodSymbolEnergiesSNR returns un-normalized tone energies with a periodic
+// Hann window. Used only by the SNR estimate.
+func DemodSymbolEnergiesSNR(samples []float64, start int, nsym int, cfoHz float64) [][NTones]float64 {
+	return demodSymbolEnergies(samples, start, nsym, cfoHz, true)
+}
+
+func demodSymbolEnergies(samples []float64, start int, nsym int, cfoHz float64, hann bool) [][NTones]float64 {
 	tab := makeTables(cfoHz)
 	out := make([][NTones]float64, nsym)
 	for s := 0; s < nsym; s++ {
@@ -174,8 +211,11 @@ func DemodSymbolEnergies(samples []float64, start int, nsym int, cfoHz float64) 
 			break
 		}
 		var e [NTones]float64
-		toneEnergies(samples[off:off+SymSamp], tab, &e)
-		normalizeEnergies(&e)
+		if hann {
+			toneEnergiesHann(samples[off:off+SymSamp], tab, &e)
+		} else {
+			toneEnergies(samples[off:off+SymSamp], tab, &e)
+		}
 		out[s] = e
 	}
 	return out
@@ -189,37 +229,4 @@ func dataSoftFromEnergies(length Length, energies [][NTones]float64) []float64 {
 		copy(soft[i*4:], llr[:])
 	}
 	return soft
-}
-
-func estimateSNR(length Length, energies [][NTones]float64) float64 {
-	var acc float64
-	n := 0
-	for _, g := range syncGroups(length) {
-		for i, tone := range g.tones {
-			e := energies[g.pos+i]
-			sig := e[tone]
-			noise := 0.0
-			for k := 0; k < NTones; k++ {
-				if k != tone {
-					noise += e[k]
-				}
-			}
-			noise /= 15
-			if noise < 1e-12 {
-				noise = 1e-12
-			}
-			acc += sig / noise
-			n++
-		}
-	}
-	if n == 0 {
-		return 0
-	}
-	toneSNR := acc / float64(n)
-	// Scale tone-bin SNR to a 2500 Hz noise bandwidth.
-	snr2500 := toneSNR * (ToneSpace / 2500.0)
-	if snr2500 < 1e-12 {
-		snr2500 = 1e-12
-	}
-	return 10 * math.Log10(snr2500)
 }

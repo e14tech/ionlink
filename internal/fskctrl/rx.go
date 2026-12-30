@@ -11,6 +11,12 @@ var (
 )
 
 // Result is a successfully CRC-checked slow-control frame.
+//
+// Callers must not act on the contents of a result with Reserved set, and
+// must check that Long (or Short) is non-nil before using it. Long can be
+// nil for a reserved or invalid-callsign frame even though CRC passed.
+// An ID whose ACK_ID inner type is reserved is still a CRC-good ID and
+// should count as an ID heard.
 type Result struct {
 	Detection
 	Payload []byte
@@ -30,15 +36,18 @@ func DecodeAt(samples []float64, d Detection) (Result, error) {
 	if d.Start < 0 || d.Start+need > len(samples) {
 		return Result{}, fmt.Errorf("detection out of range")
 	}
-	energies := DemodSymbolEnergies(samples, d.Start, d.Length.TotalSyms(), d.FreqHz)
-	soft := dataSoftFromEnergies(d.Length, energies)
+	raw := DemodSymbolEnergiesRaw(samples, d.Start, d.Length.TotalSyms(), d.FreqHz)
+	soft := dataSoftFromRaw(d.Length, raw)
 	payload, err := decodeSoft(d.Length, soft)
 	if err != nil {
 		return Result{}, err
 	}
 	res := Result{Detection: d, Payload: payload}
-	if d.SNRDB == 0 {
-		res.SNRDB = estimateSNR(d.Length, energies)
+	snrRaw := DemodSymbolEnergiesSNR(samples, d.Start, d.Length.TotalSyms(), d.FreqHz)
+	if tones := tonesFromPayload(d.Length, payload); tones != nil {
+		res.SNRDB, res.SNRValid = estimateSNR(d.Length, snrRaw, tones)
+	} else if !d.SNRValid {
+		res.SNRDB, res.SNRValid = estimateSNR(d.Length, snrRaw, nil)
 	}
 	if d.Length == LengthLong {
 		fr, err := UnpackLong(payload)
