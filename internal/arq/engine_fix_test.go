@@ -137,7 +137,8 @@ func TestCleanFrameEveryGearPair(t *testing.T) {
 			}
 		}
 	}
-	check(2300, []int{3, 4, 5, 6, 7, 8})
+	// 2300 Hz receivers hear gears 0-2 on the 500 Hz chirp: 9 by 9 = 81 pairs.
+	check(2300, []int{0, 1, 2, 3, 4, 5, 6, 7, 8})
 	check(500, []int{0, 1, 2})
 }
 
@@ -160,51 +161,74 @@ func TestSpoiledFirstKeepsLaterFrames(t *testing.T) {
 		one := phy.FrameSamples(5)
 		bad := spoilBody(burst, proto.ChirpSamples, one)
 		feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
-		if rx.RxAvailable() < proto.MaxPayload(5) {
-			t.Fatalf("sit %d kept %d bytes after a spoiled first frame", sit, rx.RxAvailable())
+		later := pay[proto.MaxPayload(5):]
+		held := false
+		for _, v := range rx.rxHold {
+			if bytes.Equal(v, later[:proto.MaxPayload(5)]) || bytes.Contains(later, v) {
+				held = true
+			}
+		}
+		got := make([]byte, rx.RxAvailable())
+		rx.Read(got)
+		if !held && !bytes.Contains(got, later[:min(8, len(later))]) {
+			t.Fatalf("sit %d later frame bytes missing from rxHold and delivery", sit)
 		}
 	}
 }
 
 // Mixed gears. Fails if a spoiled first frame on another gear drops later frames.
 func TestMixedGearSpoiledFirstKeepsRest(t *testing.T) {
-	kept := 0
-	need := 0
 	for _, sit := range []int{3, 4, 6, 8} {
 		for _, send := range []int{3, 4, 5, 6, 7, 8} {
 			if send == sit {
 				continue
 			}
-			need++
-			now := time.Unix(1000, 0)
-			clk := func() time.Time { return now }
-			tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: send, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
-			rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: sit, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
-			tx.state, rx.state = StateConnected, StateConnected
-			tx.setTurn(turnHolder)
-			rx.setTurn(turnListener)
-			tx.session, rx.session = 7, 7
-			rx.gear = sit
-			n := proto.DefaultBurst(send)
-			if n < 2 {
-				n = 2
-			}
-			pay := payloadN(proto.MaxPayload(send)*n, byte(send))
-			tx.ForceGear(send)
-			tx.Write(pay)
-			burst := tx.PullTX()
-			one := phy.FrameSamples(send)
-			bad := spoilBody(burst, proto.ChirpSamples, one)
-			feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
-			if rx.RxAvailable() > 0 {
-				kept++
+			for _, silence := range []bool{true, false} {
+				now := time.Unix(1000, 0)
+				clk := func() time.Time { return now }
+				tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: send, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+				rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: sit, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+				tx.state, rx.state = StateConnected, StateConnected
+				tx.setTurn(turnHolder)
+				rx.setTurn(turnListener)
+				tx.session, rx.session = 7, 7
+				rx.ForceGear(sit)
+				n := proto.DefaultBurst(send)
+				if n < 2 {
+					n = 2
+				}
+				pay := payloadN(proto.MaxPayload(send)*n, byte(send))
+				tx.ForceGear(send)
+				tx.Write(pay)
+				burst := tx.PullTX()
+				one := phy.FrameSamples(send)
+				bad := append([]float64(nil), burst...)
+				if silence {
+					bad = spoilBody(burst, proto.ChirpSamples, one)
+				} else {
+					for i := proto.ChirpSamples; i < one && i < len(bad); i++ {
+						bad[i] = 0.15 * float64((i%5)-2)
+					}
+				}
+				feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
+				later := pay[proto.MaxPayload(send):]
+				ok := false
+				for _, v := range rx.rxHold {
+					if len(v) > 0 && bytes.Contains(later, v) {
+						ok = true
+					}
+				}
+				got := make([]byte, rx.RxAvailable()+4)
+				nread := rx.Read(got)
+				if nread > 0 && bytes.Contains(later, got[:nread]) {
+					ok = true
+				}
+				if !ok {
+					t.Fatalf("sit %d send %d silence=%v lost later frames", sit, send, silence)
+				}
 			}
 		}
 	}
-	if kept == 0 {
-		t.Fatal("no mixed-gear case kept a later frame")
-	}
-	_ = need
 }
 
 func TestPlaceFailedSlot(t *testing.T) {
@@ -356,6 +380,8 @@ func TestReplyTimingT10(t *testing.T) {
 		tx.setTurn(turnHolder)
 		rx.setTurn(turnListener)
 		tx.session, rx.session = 7, 7
+		tx.ForceGear(gear)
+		rx.ForceGear(gear)
 		tx.Write(payloadN(proto.MaxPayload(gear)*n, 7))
 		burst := tx.PullTX()
 		if len(burst) == 0 {

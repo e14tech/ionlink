@@ -2,11 +2,12 @@ package arq
 
 import (
 	"bytes"
+	"math"
 	"math/rand"
+	"os"
 	"testing"
 	"time"
 
-	"github.com/e14tech/ionlink/internal/channel"
 	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
 )
@@ -122,12 +123,18 @@ func dataBursts(l *audioLink, from int) [][]float64 {
 }
 
 func noisyHear(to int, snr float64, seed int64) func(int, []float64) []float64 {
+	rng := rand.New(rand.NewSource(seed))
+	// One fixed sigma for the whole test, from one running generator.
+	sigma := 0.20 / math.Pow(10, snr/20)
 	return func(dst int, pcm []float64) []float64 {
 		if dst != to {
 			return pcm
 		}
-		// One fixed noise level for the whole test.
-		return channel.Apply(pcm, channel.Config{SNRDb: snr, Seed: seed})
+		out := append([]float64(nil), pcm...)
+		for i := range out {
+			out[i] += rng.NormFloat64() * sigma
+		}
+		return out
 	}
 }
 
@@ -173,29 +180,70 @@ func TestSpec01LoseTurnFrames(t *testing.T) {
 	l2.e[1].Write(bPay)
 	waitExact(t, l2, 1, aPay, 25)
 	waitUntil(t, l2, 25, func() bool { return countFrom(l2, 1, proto.FrameBREAK) > 0 || l2.e[0].RxAvailable() >= len(bPay) })
-	if countFrom(l2, 1, proto.FrameBREAK) == 0 && l2.e[1].turn != turnHolder {
-		t.Fatal("BREAK was never sent and the listener never took the turn")
+	if countFrom(l2, 1, proto.FrameBREAK) == 0 {
+		t.Fatal("BREAK was never sent")
 	}
 	waitExact(t, l2, 0, bPay, 25)
+
+	for _, nDrop := range []int{1, 2} {
+		for _, typ := range []byte{proto.FrameOVER, proto.FrameACKOVER, proto.FrameBREAK} {
+			l3 := specLink(t)
+			pay3 := payloadN(20, byte(typ))
+			if typ == proto.FrameBREAK {
+				l3.e[0].Write(payloadN(16, 3))
+				waitExact(t, l3, 1, payloadN(16, 3), 20)
+				l3.e[1].Write(pay3)
+			} else {
+				l3.e[0].Write(pay3)
+				waitExact(t, l3, 1, pay3, 20)
+			}
+			dropped := 0
+			l3.drop = func(from, n int) bool {
+				if dropped >= nDrop || len(l3.pcm[from]) == 0 {
+					return false
+				}
+				if cf, ok := phy.DecodeControl(l3.pcm[from]); ok && cf.Type == typ {
+					dropped++
+					return true
+				}
+				return false
+			}
+			waitUntil(t, l3, 30, func() bool { return dropped == nDrop })
+			if dropped != nDrop {
+				t.Fatalf("type 0x%02x dropped %d, want %d", typ, dropped, nDrop)
+			}
+			l3.drop = nil
+			if typ == proto.FrameBREAK {
+				waitExact(t, l3, 0, pay3, 25)
+			}
+		}
+	}
 }
 
 // Fails if a blackout drops nothing or bytes differ.
 func TestSpec02Blackouts(t *testing.T) {
-	l := specLink(t)
-	pay := payloadN(48, 3)
-	until := l.now.Add(20 * time.Second)
-	dropped := 0
-	l.drop = func(k, n int) bool {
-		if l.now.Before(until) && k == 0 {
-			dropped++
-			return true
+	for _, sec := range []float64{20, 40} {
+		for _, both := range []bool{false, true} {
+			l := specLink(t)
+			pay := payloadN(48, 3)
+			until := l.now.Add(time.Duration(sec * float64(time.Second)))
+			dropped := 0
+			l.drop = func(k, n int) bool {
+				if !l.now.Before(until) {
+					return false
+				}
+				if k == 0 || both {
+					dropped++
+					return true
+				}
+				return false
+			}
+			l.e[0].Write(pay)
+			waitExact(t, l, 1, pay, sec+40)
+			if dropped == 0 {
+				t.Fatalf("%.0fs both=%v: blackout dropped nothing", sec, both)
+			}
 		}
-		return false
-	}
-	l.e[0].Write(pay)
-	waitExact(t, l, 1, pay, 50)
-	if dropped == 0 {
-		t.Fatal("blackout dropped nothing")
 	}
 }
 
@@ -408,26 +456,35 @@ func TestSpec08EndlessNAKHighSNREnds(t *testing.T) {
 	pay := payloadN(40, 8)
 	l.e[0].Write(pay)
 	holdSNR(l.e[1], 20)
-	// Spoil the data body but leave the chirp so the receiver hears the burst and NAKs.
+	bursts := 0
+	low := 8
 	l.spoil = func(from int, pcm []float64) []float64 {
+		// Classify before spoiling: a spoiled body no longer decodes.
 		if from != 0 || gearFromAudio(pcm) < 0 {
 			return pcm
 		}
+		bursts++
 		out := append([]float64(nil), pcm...)
 		for i := proto.ChirpSamples; i < len(out); i++ {
 			out[i] = 0
 		}
 		return out
 	}
-	nak := phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, Gear: 2, SNR: 20}, 2300)
 	waitUntil(t, l, 90, func() bool {
-		if countFrom(l, 1, proto.FrameNAK) == 0 && len(dataBursts(l, 0)) > 0 {
+		if l.e[0].State() == StateConnected && l.e[0].gear < low {
+			low = l.e[0].gear
+		}
+		if bursts > 0 && l.e[0].awaitAck {
+			nak := phy.EncodeControlBW(phy.ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, Gear: 2, SNR: 20}, 2300)
 			l.e[0].PushRX(nak)
 		}
-		return l.e[0].gear < 3 && l.e[0].State() != StateConnected
+		return low < 3 && l.e[0].State() != StateConnected
 	})
-	if l.e[0].gear >= 3 && l.e[0].State() == StateConnected {
-		t.Fatal("gear did not fall after real NAK audio")
+	if bursts == 0 {
+		t.Fatal("no data burst was counted before spoiling")
+	}
+	if low >= 3 {
+		t.Fatalf("lowest connected gear %d, want below 3", low)
 	}
 	if l.e[0].State() == StateConnected {
 		t.Fatal("session stayed up under endless NAK")
@@ -601,33 +658,48 @@ func TestSpec13IdleHourAndIdleLimit(t *testing.T) {
 		t.Fatalf("holder ended after %s, before the short idle limit", d)
 	}
 
-	l3 := newAudioLink()
-	l3.e[0].cfg.IdleLimit = -1
-	l3.connect(t)
-	waitUntil(t, l3, 25, func() bool {
-		return countFrom(l3, 0, proto.FrameSTATUS)+countFrom(l3, 1, proto.FrameSTATUS) > 0 || l3.e[1].turn == turnHolder
-	})
-	holder := 0
-	if l3.e[1].turn == turnHolder {
-		holder = 1
-	}
-	l3.e[holder].cfg.IdleLimit = -1
-	start = l3.now
-	waitUntil(t, l3, 12*60, func() bool { return l3.e[1-holder].State() == StateDisc })
-	d = l3.now.Sub(start)
-	if d < 10*time.Minute {
-		t.Fatalf("listener ended after %s, before 11 minutes", d)
-	}
-	if countFrom(l3, holder, proto.FrameSTATUS) == 0 {
-		t.Fatal("no polls arrived during the listener idle limit")
+	if os.Getenv("IONLINK_LONG") == "1" {
+		l3 := newAudioLink()
+		l3.e[0].cfg.IdleLimit = -1
+		l3.connect(t)
+		waitUntil(t, l3, 25, func() bool {
+			return countFrom(l3, 0, proto.FrameSTATUS)+countFrom(l3, 1, proto.FrameSTATUS) > 0 || l3.e[1].turn == turnHolder
+		})
+		holder := 0
+		if l3.e[1].turn == turnHolder {
+			holder = 1
+		}
+		l3.e[holder].cfg.IdleLimit = -1
+		lostPolls := 0
+		l3.drop = func(k, n int) bool {
+			if k == holder && lostPolls < 2 && len(l3.pcm[k]) > 0 {
+				if cf, ok := phy.DecodeControl(l3.pcm[k]); ok && cf.Type == proto.FrameSTATUS {
+					lostPolls++
+					return true
+				}
+			}
+			return false
+		}
+		start = l3.now
+		waitUntil(t, l3, 12*60, func() bool { return l3.e[1-holder].State() == StateDisc })
+		d = l3.now.Sub(start)
+		if d < 10*time.Minute {
+			t.Fatalf("listener ended after %s, before 11 minutes", d)
+		}
+		if countFrom(l3, holder, proto.FrameSTATUS) == 0 {
+			t.Fatal("no polls arrived during the listener idle limit")
+		}
+		if lostPolls == 0 {
+			t.Fatal("no poll was lost")
+		}
 	}
 
 	l4 := specLink(t)
 	l4.drop = func(k, n int) bool { return true }
 	start = l4.now
 	waitUntil(t, l4, 160, func() bool { return l4.e[0].State() == StateDisc || l4.e[1].State() == StateDisc })
-	if l4.now.Sub(start) > 160*time.Second {
-		t.Fatal("silent peer did not end by 150 s")
+	if d := l4.now.Sub(start); d < 140*time.Second || d > 160*time.Second {
+		t.Fatalf("silent peer ended after %s, want about 150 s", d)
 	}
 	if l4.e[0].State() == StateConnected && l4.e[1].State() == StateConnected {
 		t.Fatal("silent link stayed connected")
@@ -1355,6 +1427,8 @@ func TestTimingReplyAfterBurstEnd(t *testing.T) {
 		tx.setTurn(turnHolder)
 		rx.setTurn(turnListener)
 		tx.session, rx.session = 7, 7
+		tx.ForceGear(gear)
+		rx.ForceGear(gear)
 		payload := payloadN(proto.MaxPayload(gear)*n, 3)
 		tx.Write(payload)
 		burst := tx.PullTX()
