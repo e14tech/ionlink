@@ -78,10 +78,9 @@ func sentControls(l *audioLink, from int, typ byte) []phy.ControlFrame {
 		if l.from[i] != from {
 			continue
 		}
-		if i < len(l.sentType) && l.sentType[i] == typ {
-			if cf, ok := phy.DecodeControl(pcm); ok {
-				out = append(out, cf)
-			}
+		_ = pcm
+		if i < len(l.sentType) && l.sentType[i] == typ && i < len(l.sentCtrlOK) && l.sentCtrlOK[i] {
+			out = append(out, l.sentCtrl[i])
 		}
 	}
 	return out
@@ -179,34 +178,58 @@ func TestSpec01LoseTurnFrames(t *testing.T) {
 	waitExact(t, l2, 0, bPay, 25)
 
 	for _, nDrop := range []int{1, 2} {
-		for _, typ := range []byte{proto.FrameOVER, proto.FrameACKOVER, proto.FrameBREAK, proto.FrameOVER} {
+		for _, name := range []string{"OVER", "ACK_OVER", "BREAK", "OVER-after-BREAK"} {
+			var typ byte = proto.FrameOVER
+			switch name {
+			case "ACK_OVER":
+				typ = proto.FrameACKOVER
+			case "BREAK":
+				typ = proto.FrameBREAK
+			}
 			l3 := specLink(t)
 			pay3 := payloadN(20, byte(typ))
-			if typ == proto.FrameBREAK {
-				l3.e[0].Write(payloadN(16, 3))
-				waitExact(t, l3, 1, payloadN(16, 3), 20)
-				l3.e[1].Write(pay3)
-			} else {
-				l3.e[0].Write(pay3)
-				waitExact(t, l3, 1, pay3, 20)
-			}
 			dropped := 0
+			sawBreak := false
 			l3.drop = func(from, n int) bool {
-				if dropped >= nDrop || len(l3.pcm[from]) == 0 {
+				if len(l3.pcm[from]) == 0 {
 					return false
 				}
-				if cf, ok := phy.DecodeControl(l3.pcm[from]); ok && cf.Type == typ {
+				cf, ok := phy.DecodeControl(l3.pcm[from])
+				if !ok {
+					return false
+				}
+				if cf.Type == proto.FrameBREAK {
+					sawBreak = true
+				}
+				if dropped >= nDrop {
+					return false
+				}
+				if name == "OVER-after-BREAK" {
+					if sawBreak && cf.Type == proto.FrameOVER {
+						dropped++
+						return true
+					}
+					return false
+				}
+				if cf.Type == typ {
 					dropped++
 					return true
 				}
 				return false
 			}
+			if name == "BREAK" || name == "OVER-after-BREAK" {
+				l3.e[0].Write(payloadN(16, 3))
+				waitExact(t, l3, 1, payloadN(16, 3), 20)
+				l3.e[1].Write(pay3)
+			} else {
+				l3.e[0].Write(pay3)
+			}
 			waitUntil(t, l3, 30, func() bool { return dropped == nDrop })
 			if dropped != nDrop {
-				t.Fatalf("type 0x%02x dropped %d, want %d", typ, dropped, nDrop)
+				t.Fatalf("%s dropped %d, want %d", name, dropped, nDrop)
 			}
 			l3.drop = nil
-			if typ == proto.FrameBREAK {
+			if name == "BREAK" {
 				waitExact(t, l3, 0, pay3, 25)
 			}
 		}
@@ -361,8 +384,8 @@ func TestSpec05Gear3ToGear0NoRecutIfLastAckLost(t *testing.T) {
 	if len(bursts) < 2 {
 		t.Fatal("repeat burst was not on the air before the bytes arrived")
 	}
-	if firstAir > 0 && len(bursts[1]) < firstAir {
-		t.Fatal("repeat burst was shorter, so frames were re-cut after only the last ACK was lost")
+	if firstAir > 0 && len(bursts[1]) != firstAir {
+		t.Fatalf("repeat length %d, want %d: any length change is a re-cut", len(bursts[1]), firstAir)
 	}
 	waitExact(t, l, 1, pay, 40)
 }
@@ -678,8 +701,22 @@ func TestSpec13IdleHourAndIdleLimit(t *testing.T) {
 	if l2.e[0].turn != turnHolder {
 		t.Fatal("station 0 should hold the turn")
 	}
+	lostPoll := 0
+	l2.drop = func(k, n int) bool {
+		if lostPoll == 0 && len(l2.pcm[k]) > 0 {
+			if cf, ok := phy.DecodeControl(l2.pcm[k]); ok && cf.Type == proto.FrameSTATUS {
+				lostPoll++
+				return true
+			}
+		}
+		return false
+	}
 	start := l2.now
 	waitUntil(t, l2, 40, func() bool { return l2.e[0].State() == StateDisc })
+	if lostPoll == 0 {
+		t.Fatal("short idle run lost no poll")
+	}
+	l2.drop = nil
 	d := l2.now.Sub(start)
 	if d < 18*time.Second {
 		t.Fatalf("holder ended after %s, before the short idle limit", d)
@@ -810,13 +847,11 @@ func TestSpec15HangupEveryStateCounts(t *testing.T) {
 			if d0 < 0 || u0 < 0 || n0 < 0 || d1 < 0 || u1 < 0 || n1 < 0 {
 				t.Fatal("DELIVERED, UNKNOWN, or UNSENT missing")
 			}
-			got0 := l.e[0].RxAvailable()
-			got1 := l.e[1].RxAvailable()
-			if d1 > 0 && got1 == 0 && st != "listener-idle" && st != "holder-idle" {
-				// Bytes may already have been read by wait paths; the count itself must be present.
+			if d0+u0+n0 != l.e[0].writtenBytes {
+				t.Fatalf("%s station 0 counts %d+%d+%d, want written %d", st, d0, u0, n0, l.e[0].writtenBytes)
 			}
-			if d0+u0+n0 != l.e[0].writtenBytes && d1+u1+n1 != l.e[1].writtenBytes && d0+d1 < got0+got1 {
-				t.Fatalf("%s counts %d/%d/%d and %d/%d/%d do not match bytes", st, d0, u0, n0, d1, u1, n1)
+			if d1+u1+n1 != l.e[1].writtenBytes {
+				t.Fatalf("%s station 1 counts %d+%d+%d, want written %d", st, d1, u1, n1, l.e[1].writtenBytes)
 			}
 		})
 	}
@@ -1323,6 +1358,7 @@ func TestSecondCallConnectSpacing(t *testing.T) {
 	l.e[0].dropSilentSession()
 	l.e[1].dropSilentSession()
 	l.sent, l.from, l.sentType, l.sentGear = nil, nil, nil, nil
+	l.sentAt, l.sentCtrl, l.sentCtrlOK = nil, nil, nil
 	l.e[0].cfg.Session = 11
 	dropped := false
 	l.drop = func(k, n int) bool {
@@ -1356,8 +1392,8 @@ func TestSecondCallConnectSpacing(t *testing.T) {
 	waitUntil(t, l, 8, func() bool {
 		stamps = stamps[:0]
 		for i := range l.sent {
-			if l.from[i] == 0 && i < len(l.sentType) && l.sentType[i] == proto.FrameCONNECT {
-				stamps = append(stamps, l.now)
+			if l.from[i] == 0 && i < len(l.sentType) && l.sentType[i] == proto.FrameCONNECT && i < len(l.sentAt) {
+				stamps = append(stamps, l.sentAt[i])
 			}
 		}
 		return len(stamps) >= 2
@@ -1640,6 +1676,10 @@ func TestTimingLostNAKRepeatsWholeBurst(t *testing.T) {
 	waitUntil(t, l, 40, func() bool { return lost && len(dataBursts(l, 0)) >= 2 })
 	if !lost {
 		t.Fatal("NAK was not dropped")
+	}
+	bursts := dataBursts(l, 0)
+	if len(bursts) < 2 || len(bursts[1]) != len(bursts[0]) {
+		t.Fatal("lost NAK did not repeat the whole burst")
 	}
 	waitExact(t, l, 1, pay, 20)
 }

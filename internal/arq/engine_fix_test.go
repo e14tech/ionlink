@@ -160,18 +160,22 @@ func TestSpoiledFirstKeepsLaterFrames(t *testing.T) {
 		burst := tx.PullTX()
 		one := phy.FrameSamples(5)
 		bad := spoilBody(burst, proto.ChirpSamples, one)
-		feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
-		later := pay[proto.MaxPayload(5):]
+		for i := proto.ChirpSamples; i < one && i < len(burst); i++ {
+			burst[i] *= 0.05
+		}
+		_ = bad
+		feedLive(rx, &now, append(burst, make([]float64, proto.SampleRate)...))
+		want := pay[proto.MaxPayload(5) : 2*proto.MaxPayload(5)]
 		held := false
 		for _, v := range rx.rxHold {
-			if bytes.Equal(v, later[:proto.MaxPayload(5)]) || bytes.Contains(later, v) {
+			if len(v) > 0 && bytes.Equal(v, want) {
 				held = true
 			}
 		}
 		got := make([]byte, rx.RxAvailable())
-		rx.Read(got)
-		if !held && !bytes.Contains(got, later[:min(8, len(later))]) {
-			t.Fatalf("sit %d later frame bytes missing from rxHold and delivery", sit)
+		nread := rx.Read(got)
+		if !held && (nread < len(want) || !bytes.Equal(got[:len(want)], want) && !bytes.Equal(got[max(0, nread-len(want)):nread], want)) {
+			t.Fatalf("sit %d later frame bytes were not exact", sit)
 		}
 	}
 }
@@ -183,7 +187,7 @@ func TestMixedGearSpoiledFirstKeepsRest(t *testing.T) {
 			if send == sit {
 				continue
 			}
-			for _, silence := range []bool{true, false} {
+			for _, spoil := range []string{"silence", "pattern", "fade"} {
 				now := time.Unix(1000, 0)
 				clk := func() time.Time { return now }
 				tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: send, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
@@ -203,28 +207,33 @@ func TestMixedGearSpoiledFirstKeepsRest(t *testing.T) {
 				burst := tx.PullTX()
 				one := phy.FrameSamples(send)
 				bad := append([]float64(nil), burst...)
-				if silence {
+				switch spoil {
+				case "silence":
 					bad = spoilBody(burst, proto.ChirpSamples, one)
-				} else {
+				case "pattern":
 					for i := proto.ChirpSamples; i < one && i < len(bad); i++ {
 						bad[i] = 0.15 * float64((i%5)-2)
 					}
+				default:
+					for i := proto.ChirpSamples; i < one && i < len(bad); i++ {
+						bad[i] *= 0.05
+					}
 				}
 				feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
-				later := pay[proto.MaxPayload(send):]
+				want := pay[proto.MaxPayload(send) : 2*proto.MaxPayload(send)]
 				ok := false
 				for _, v := range rx.rxHold {
-					if len(v) > 0 && bytes.Contains(later, v) {
+					if len(v) > 0 && bytes.Equal(v, want) {
 						ok = true
 					}
 				}
 				got := make([]byte, rx.RxAvailable()+4)
 				nread := rx.Read(got)
-				if nread > 0 && bytes.Contains(later, got[:nread]) {
+				if nread >= len(want) && (bytes.Equal(got[:len(want)], want) || bytes.Equal(got[nread-len(want):nread], want)) {
 					ok = true
 				}
 				if !ok {
-					t.Fatalf("sit %d send %d silence=%v lost later frames", sit, send, silence)
+					t.Fatalf("sit %d send %d spoil=%s lost later frames", sit, send, spoil)
 				}
 			}
 		}

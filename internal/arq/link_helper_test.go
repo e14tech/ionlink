@@ -41,6 +41,9 @@ type audioLink struct {
 	from        []int
 	sentType    []byte
 	sentGear    []int
+	sentAt      []time.Time
+	sentCtrl    []phy.ControlFrame
+	sentCtrlOK  []bool
 	dataTX      [2]bool
 	hearControl bool
 }
@@ -63,7 +66,8 @@ func (l *audioLink) run(sec float64) {
 				if tx := l.e[k].PullTX(); len(tx) > 0 {
 					// Classify before spoiling so a spoiled first frame still counts as data.
 					typ, gear := byte(0), -1
-					if cf, ok := phy.DecodeControl(tx); ok {
+					cf, ctrlOK := phy.DecodeControl(tx)
+					if ctrlOK {
 						typ = cf.Type
 					} else {
 						gear = gearFromAudio(tx)
@@ -79,6 +83,9 @@ func (l *audioLink) run(sec float64) {
 					l.from = append(l.from, k)
 					l.sentType = append(l.sentType, typ)
 					l.sentGear = append(l.sentGear, gear)
+					l.sentAt = append(l.sentAt, l.now)
+					l.sentCtrl = append(l.sentCtrl, cf)
+					l.sentCtrlOK = append(l.sentCtrlOK, ctrlOK)
 					l.dataTX[k] = gear >= 0
 				}
 			}

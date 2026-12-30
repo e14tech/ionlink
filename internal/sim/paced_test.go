@@ -219,11 +219,15 @@ func TestPacedBulkTransferAndTurnTaking(t *testing.T) {
 					ok++
 				} else {
 					recv := s.Stats.Delivered
-					if s.B.RxAvailable() > recv {
+					if reverse {
+						if s.A.RxAvailable() > recv {
+							recv = s.A.RxAvailable()
+						}
+					} else if s.B.RxAvailable() > recv {
 						recv = s.B.RxAvailable()
 					}
-					fmt.Printf("TRANSFER fail index=%d seed=%d channel=%s sent=%d recv=%d elapsed=%d state=%s/%s timeout=%v\n",
-						i, s.Seed, profile, len(body), recv, limit, s.A.State(), s.B.State(), !good)
+					fmt.Printf("TRANSFER fail index=%d seed=%d channel=%s sent=%d recv=%d elapsed=%d state=%s/%s reason=%s\n",
+						i, s.Seed, profile, len(body), recv, s.Stats.Elapsed, s.A.State(), s.B.State(), s.Stats.StopReason)
 				}
 				collisions += s.Stats.Collisions
 				mid += s.Stats.MidBurstReply

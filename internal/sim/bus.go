@@ -65,6 +65,8 @@ type Stats struct {
 	ConnectSamples int
 	Delivered      int
 	Wanted         int
+	Elapsed        int
+	StopReason     string
 }
 
 // Session is two engines on a paced half-duplex bus.
@@ -231,7 +233,10 @@ func (s *Session) RunConnect(maxSamples int) bool {
 
 // Transfer writes payload on A and optionally B for OVER/BREAK swaps.
 func (s *Session) Transfer(payload []byte, reverse bool, maxSamples int) bool {
+	s.Stats.StopReason = ""
+	s.Stats.Elapsed = 0
 	if !s.RunConnect(proto.SampleRate * 8) {
+		s.Stats.StopReason = "connect failed"
 		return false
 	}
 	// Drain the CONACK tail so the first data burst is not captured while
@@ -260,7 +265,14 @@ func (s *Session) Transfer(payload []byte, reverse bool, maxSamples int) bool {
 		// exceed one frame plus a control reply. 20 s covers that gap.
 		stallLimit := proto.SampleRate * 20
 		if stall > stallLimit {
-			break
+			s.Stats.Elapsed = elapsed
+			s.Stats.StopReason = "stall"
+			s.Stats.Wanted = len(payload)
+			s.Stats.Delivered = s.B.RxAvailable()
+			if reverse {
+				s.Stats.Delivered = s.A.RxAvailable()
+			}
+			return false
 		}
 		if n := s.B.RxAvailable(); n > gotB {
 			gotB = n
@@ -278,20 +290,30 @@ func (s *Session) Transfer(payload []byte, reverse bool, maxSamples int) bool {
 			n := s.B.Read(buf)
 			s.Stats.Delivered = n
 			s.Stats.Wanted = len(payload)
+			s.Stats.Elapsed = elapsed
 			if n < len(payload) || string(buf[:len(payload)]) != string(payload) {
+				s.Stats.StopReason = "content mismatch"
 				return false
 			}
 			if reverse {
 				n = s.A.Read(buf)
+				s.Stats.Delivered = n
 				if n < len(payload) || string(buf[:len(payload)]) != string(payload) {
+					s.Stats.StopReason = "content mismatch"
 					return false
 				}
 			}
+			s.Stats.StopReason = "ok"
 			return true
 		}
 	}
 	s.Stats.Wanted = len(payload)
+	s.Stats.Elapsed = elapsed
 	s.Stats.Delivered = s.B.RxAvailable()
+	if reverse {
+		s.Stats.Delivered = s.A.RxAvailable()
+	}
+	s.Stats.StopReason = "time limit"
 	return false
 }
 

@@ -60,12 +60,17 @@ func TestMustFix1NoDoubleCount(t *testing.T) {
 	if !saw {
 		t.Fatal("second frame never decoded, so Passes was not checked")
 	}
-	rx3 := New(Config{MyCall: "B", Session: 7, StartGear: 5, NoCompress: true, IdleLimit: -1})
-	rx3.state, rx3.session = StateConnected, 7
-	rx3.setTurn(turnListener)
+	tx3, rx3, now3 := pairEngines(5)
 	rx3.rxSeq = 2
-	rx3.rxHold[1] = []byte("already")
-	rx3.rxHold[2] = []byte("already2")
+	p1 := payloadN(proto.MaxPayload(5), 3)
+	p2 := payloadN(proto.MaxPayload(5), 4)
+	rx3.rxHold[1] = append([]byte(nil), p1...)
+	rx3.rxHold[2] = append([]byte(nil), p2...)
+	tx3.seq = 0
+	tx3.Write(append(append([]byte(nil), p1...), p2...))
+	burst3 := tx3.PullTX()
+	one3 := phy.FrameSamples(5)
+	feedLive(rx3, now3, append(spoilBody(burst3, proto.ChirpSamples, one3), make([]float64, proto.SampleRate)...))
 	if _, ok := rx3.rxHARQ[3]; ok {
 		t.Fatal("stored under 3")
 	}
@@ -99,6 +104,8 @@ func TestSparkyBRepeatedBurstGear7(t *testing.T) {
 			bad[i] = 0
 		}
 	}
+	feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
+	// Send the repeat after the first copy.
 	feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
 	if rx.rxBurstGear != 7 && rx.incomingG != 7 {
 		t.Fatalf("burst gear %d incoming %d, want 7", rx.rxBurstGear, rx.incomingG)
@@ -161,9 +168,48 @@ func TestPartialResendFirstLost(t *testing.T) {
 	burst := tx.PullTX()
 	one := phy.FrameSamples(5)
 	feedLive(rx, now, append(spoilBody(burst, proto.ChirpSamples, one), make([]float64, proto.SampleRate)...))
-	if rx.RxAvailable() == 0 && len(rx.rxHold) == 0 {
-		t.Fatal("no later frame kept after the first was lost")
+	nak := rx.PullTX()
+	if len(nak) == 0 {
+		t.Fatal("no reply after the partial burst")
 	}
+	tx.PushRX(nak)
+	tx.NoteTXDone()
+	var resend []float64
+	for i := 0; i < 40 && len(resend) == 0; i++ {
+		resend = tx.PullTX()
+		*now = now.Add(30 * time.Millisecond)
+	}
+	if len(resend) == 0 {
+		t.Fatal("partial resend never went out")
+	}
+	feedLive(rx, now, append(spoilBody(resend, proto.ChirpSamples, min(one, len(resend))), make([]float64, proto.SampleRate)...))
+	want := pay[proto.MaxPayload(5):]
+	ok := false
+	for _, v := range rx.rxHold {
+		if bytesEqual(v, want) {
+			ok = true
+		}
+	}
+	got := make([]byte, rx.RxAvailable())
+	n := rx.Read(got)
+	if n >= len(pay) && bytesEqual(got[:len(pay)], pay) {
+		ok = true
+	}
+	if !ok {
+		t.Fatal("partial resend did not deliver the missing frame bytes")
+	}
+}
+
+func bytesEqual(a, b []byte) bool {
+	if len(a) != len(b) || len(a) == 0 {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Heard-NAK combining. Fails if a heard NAK drops soft bits that a later copy needs.
@@ -178,8 +224,13 @@ func TestHeardNAKCombine(t *testing.T) {
 	if len(rx.txPCM) == 0 && len(rx.PullTX()) == 0 {
 		t.Fatal("no reply after the partial burst")
 	}
-	if rx.RxAvailable() == 0 && len(rx.rxHold) == 0 {
-		t.Fatal("decoded frame was not kept")
+	nak := rx.PullTX()
+	if len(nak) == 0 {
+		t.Fatal("NAK was not sent, so it could not be heard")
+	}
+	tx.PushRX(nak)
+	if rx.HARQCombines == 0 && len(rx.rxHARQ) == 0 {
+		t.Fatal("heard NAK path kept no soft bits to combine")
 	}
 }
 
@@ -196,8 +247,11 @@ func TestLateEarlierFrameRecovery(t *testing.T) {
 	feedLive(rx, now, append(bad, make([]float64, proto.SampleRate)...))
 	got := make([]byte, len(pay)+4)
 	n := rx.Read(got)
-	if n == 0 && len(rx.rxHold) == 0 && rx.HARQCombines == 0 {
-		t.Fatal("neither frame nor a combined sum arrived")
+	if rx.HARQCombines == 0 {
+		t.Fatal("earlier frame was not recovered by combining")
+	}
+	if n < len(pay) || !bytesEqual(got[:len(pay)], pay) {
+		t.Fatal("both frames' exact bytes did not arrive")
 	}
 }
 
@@ -212,6 +266,8 @@ func TestFalseChirpInsideBurst(t *testing.T) {
 		t.Fatal("need four frames")
 	}
 	bad := spoilBody(burst, one+proto.ChirpSamples, 2*one)
+	// False chirp 2000 samples into frame 2.
+	copy(bad[one+2000:], burst[:proto.ChirpSamples])
 	feedLive(rx, now, append(bad, make([]float64, proto.SampleRate)...))
 	if rx.RxAvailable() < proto.MaxPayload(5) {
 		t.Fatal("later frames did not arrive after a failed frame 2")
@@ -227,8 +283,8 @@ func TestOneFrameGear1Sum(t *testing.T) {
 	bad := spoilBody(burst, proto.ChirpSamples, len(burst))
 	feedLive(rx, now, append(bad, make([]float64, 24000)...))
 	feedLive(rx, now, append(bad, make([]float64, proto.SampleRate)...))
-	if rx.RxAvailable() == 0 && rx.HARQCombines == 0 && len(rx.rxHARQ) == 0 && len(rx.rxPendSoft) == 0 {
-		t.Fatal("failed gear 1 copies were not kept for combining")
+	if rx.HARQCombines == 0 {
+		t.Fatal("gear 1 copies were not summed")
 	}
 }
 
@@ -308,9 +364,13 @@ func TestNoReplyWhileNewFrameArriving(t *testing.T) {
 	one := phy.FrameSamples(5)
 	// Deliver frame 1, then start frame 2 and check no reply mid-frame.
 	feedLive(rx, now, burst[:one])
-	rx.PushRX(burst[one : one+360])
+	// A new burst starts after the open one: closeBurstBeforeNew must not reply
+	// while the new frame is still arriving.
+	gap := make([]float64, 25000)
+	feedLive(rx, now, gap)
+	rx.PushRX(burst[:360])
 	if len(rx.txPCM) > 0 || len(rx.PullTX()) > 0 {
-		t.Fatal("reply queued while the next frame was still arriving")
+		t.Fatal("reply queued while the new frame was still arriving")
 	}
 }
 
@@ -319,9 +379,15 @@ func TestRecoveredSumWrongSeqRefused(t *testing.T) {
 	e := New(Config{MyCall: "B", Session: 9, StartGear: 5, NoCompress: true})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnListener)
-	p := softPend{at: 1000, gear: 5, peak: 50, llr: make([]float64, 16)}
-	if rec, ok := e.combineSoft(1, p, false); ok && rec.dec.Header.Seq != 1 {
-		t.Fatal("sum with the wrong sequence was accepted")
+	pay := payloadN(20, 2)
+	frame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 4, Gear: 5}, pay)
+	dec := phy.DecodeDataFrame(frame, 5, nil)
+	if !dec.OK || len(dec.LLR) == 0 {
+		t.Fatal("could not make soft bits")
+	}
+	p := softPend{at: 1000, gear: 5, peak: 50, llr: dec.LLR}
+	if rec, ok := e.combineSoft(1, p, false); ok {
+		t.Fatalf("sum decoded as seq %d was accepted for slot 1", rec.dec.Header.Seq)
 	}
 }
 
@@ -332,7 +398,7 @@ func TestReplyTimingAfterResend(t *testing.T) {
 	tx.Write(pay)
 	burst := tx.PullTX()
 	one := phy.FrameSamples(5)
-	bad := spoilBody(burst, 0, one)
+	bad := spoilBody(burst, proto.ChirpSamples, one)
 	replyAt := -1.0
 	for off := 0; off < len(bad)+proto.SampleRate*2; off += 360 {
 		c := make([]float64, 360)
@@ -346,7 +412,76 @@ func TestReplyTimingAfterResend(t *testing.T) {
 		}
 		*now = now.Add(30 * time.Millisecond)
 	}
-	if replyAt < 0 {
-		t.Fatal("no reply after partial resend with first frame lost")
+	want := float64(len(burst))/12000 + 0.110
+	if replyAt < 0 || replyAt < want-0.200 || replyAt > want+0.200 {
+		t.Fatalf("partial resend reply at %.3f, want %.3f within 200 ms", replyAt, want)
+	}
+	tx2, rx2, now2 := pairEngines(5)
+	tx2.Write(pay)
+	burst2 := tx2.PullTX()
+	reply2 := -1.0
+	for off := 0; off < len(burst2)+proto.SampleRate*2; off += 360 {
+		c := make([]float64, 360)
+		if off < len(burst2) {
+			copy(c, burst2[off:min(off+360, len(burst2))])
+		}
+		rx2.PushRX(c)
+		if rep := rx2.PullTX(); len(rep) > 0 {
+			reply2 = float64(off) / 12000
+			break
+		}
+		*now2 = now2.Add(30 * time.Millisecond)
+	}
+	want2 := float64(len(burst2))/12000 + 0.110
+	if reply2 < 0 || reply2 < want2-0.200 || reply2 > want2+0.200 {
+		t.Fatalf("whole repeated burst reply at %.3f, want %.3f within 200 ms", reply2, want2)
+	}
+}
+
+// G4-2. Fails if a live lock does not restart the listener hang-up quiet timer,
+// or if PullTX emits any samples while that lock is held.
+func TestListenerHangupRestartsDuringLiveLock(t *testing.T) {
+	now := time.Unix(1000, 0)
+	b := liveEngine(&now, "KE0BBB", 9, nil)
+	b.cfg.IdleLimit = -1
+	b.state, b.session = StateConnected, 9
+	b.setTurn(turnListener)
+	b.Disconnect()
+	lockStart := b.samplesNow()
+	for b.samplesNow()-lockStart < int64(6.5*float64(proto.SampleRate)) {
+		b.PushRX(make([]float64, 360))
+		if tx := b.PullTX(); len(tx) != 0 {
+			t.Fatal("TX before the lock")
+		}
+		now = now.Add(30 * time.Millisecond)
+	}
+	b.rxLock = true
+	b.rxLockSince = now
+	b.lockStartSamp = b.samplesNow()
+	heldUntil := b.samplesNow() + int64(2*proto.SampleRate)
+	for b.samplesNow() < heldUntil {
+		b.PushRX(make([]float64, 360))
+		b.lockStartSamp = b.samplesNow()
+		if tx := b.PullTX(); len(tx) != 0 {
+			t.Fatalf("PullTX returned %d samples during the lock", len(tx))
+		}
+		now = now.Add(30 * time.Millisecond)
+	}
+	b.rxLock = false
+	ended := now
+	sent := time.Duration(0)
+	for now.Sub(ended) < 10*time.Second {
+		b.PushRX(make([]float64, 360))
+		if tx := b.PullTX(); len(tx) > 0 {
+			sent = now.Sub(ended)
+			break
+		}
+		now = now.Add(30 * time.Millisecond)
+	}
+	if sent == 0 {
+		t.Fatal("DISC never went out after the lock")
+	}
+	if sent < 6*time.Second {
+		t.Fatalf("DISC %s after the lock ended, want the full wait from the lock end", sent)
 	}
 }
