@@ -136,6 +136,7 @@ func (l *audioLink) connect(t *testing.T) {
 	t.Fatalf("not connected: %s / %s", l.e[0].State(), l.e[1].State())
 }
 
+// holdSNR: SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 func holdSNR(e *Engine, snr float64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()

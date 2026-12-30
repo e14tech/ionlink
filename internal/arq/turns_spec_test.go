@@ -385,6 +385,7 @@ func TestSpec04MissedNewHolderDataThenStatus(t *testing.T) {
 func TestSpec05Gear3ToGear0NoRecutIfLastAckLost(t *testing.T) {
 	l := specLink(t)
 	l.e[0].ForceGear(3)
+	// SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 	holdSNR(l.e[1], -14)
 	l.hear = noisyHear(1, -14, 5)
 	pay := payloadN(20, 5)
@@ -449,6 +450,7 @@ func TestSpec06StatusAnswerLostWithRecut(t *testing.T) {
 		spoiled = true
 		// Drop station 1's SNR to gear 1 so the NAK asks for a lower gear while
 		// frame 1 is delivered / frame 2 is missing, triggering STATUS before re-cut.
+		// SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 		holdSNR(l.e[1], -8)
 		out := append([]float64(nil), pcm...)
 		// Spoil frame 1 so frame 2 is held behind a gap (SACK != 0),
@@ -503,6 +505,7 @@ func TestSpec06StatusAnswerLostWithRecut(t *testing.T) {
 func TestSpec07WholeBurstMissedStatusGear1(t *testing.T) {
 	l := specLink(t)
 	l.e[0].ForceGear(4)
+	// SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 	holdSNR(l.e[1], -8)
 	pay := payloadN(90, 7)
 	l.e[0].Write(pay)
@@ -560,6 +563,7 @@ func TestSpec08EndlessNAKHighSNREnds(t *testing.T) {
 	l := specLink(t)
 	pay := payloadN(40, 8)
 	l.e[0].Write(pay)
+	// SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 	holdSNR(l.e[1], 20)
 	bursts := 0
 	low := 8
@@ -710,6 +714,7 @@ func TestSpec12EachNamesOwnMeasurement(t *testing.T) {
 	}
 	waitExact(t, l, 1, pay, 20)
 	waitUntil(t, l, 8, func() bool { return l.e[0].turn == turnListener })
+	// SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 	holdSNR(l.e[0], -13)
 	pay2 := payloadN(16, 13)
 	l.e[1].Write(pay2)
@@ -1076,6 +1081,7 @@ func TestSpec18HoldBehindGapDrop4To2(t *testing.T) {
 		t.Fatal("receiver never held a frame behind a gap")
 	}
 	l.spoil = nil
+	// SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 	holdSNR(l.e[1], -5)
 	l.hear = noisyHear(1, -3, 18)
 	waitUntil(t, l, 30, func() bool { return countFrom(l, 0, proto.FrameSTATUS) > 0 })
@@ -1255,6 +1261,7 @@ func TestSpec23DeepFadeThenNewDataUsesPollGear(t *testing.T) {
 		t.Fatal("no poll before the fade")
 	}
 	l.hearControl = true
+	// SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 	holdSNR(l.e[answerer], -12)
 	l.hear = noisyHear(answerer, -12, 23)
 	fadeAt := len(l.sent)
@@ -1299,6 +1306,7 @@ func TestSpec24BadDataDoesNotChangeReceiverGear(t *testing.T) {
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnListener)
 	e.gear, e.txGear, e.incomingG = 8, 8, 3
+	// SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 	holdSNR(e, 20)
 	for i := 0; i < 4; i++ {
 		e.rxOpen, e.rxBurstKnown, e.rxBurstDecoded, e.rxLastLeft = true, true, true, 1
@@ -1326,13 +1334,24 @@ func TestFalseLocksPauseWaitAtMost6s(t *testing.T) {
 		t.Fatal("no burst")
 	}
 	a.NoteTXDone()
-	// Alternate active false locks (~1.2 s) with brief quiet gaps (~0.15 s):
+	if !a.waitArmed || a.waitNeed <= 0 {
+		t.Fatal("no wait armed after the first burst")
+	}
+	actualWait := time.Duration(a.waitNeed) * time.Second / time.Duration(proto.SampleRate)
+	maxJitter := time.Duration(proto.RetryJitterPeerMaxMs) * time.Millisecond
+	if a.caller {
+		maxJitter = time.Duration(proto.RetryJitterCallerMaxMs) * time.Millisecond
+	}
+	// Add one 15-step lock/gap cycle (0.45 s) of slack: the wait can end
+	// during a lock, and the resend then waits for the next gap.
+	cycle := 15 * 30 * time.Millisecond
+	// Alternate active false locks (~0.36 s) with brief quiet gaps (~0.09 s):
 	// an active lock still blocks sending (fix1 line 12), while the wait pause
 	// is capped at 6 s so the resend fires in a gap once wait + 6 s + jitter elapses.
 	start := now
 	resent := time.Duration(0)
 	for i := 0; i < 550; i++ {
-		inLock := (i % 45) < 40
+		inLock := (i % 15) < 12
 		a.setRXLock(inLock)
 		a.PushRX(make([]float64, 360))
 		now = now.Add(30 * time.Millisecond)
@@ -1351,8 +1370,10 @@ func TestFalseLocksPauseWaitAtMost6s(t *testing.T) {
 	if resent < 6*time.Second {
 		t.Fatalf("resend after %s, the 6 s cap was not reached", resent)
 	}
-	if resent > 16*time.Second {
-		t.Fatalf("resend after %s, pause exceeded the 6 s cap plus wait", resent)
+	limit := actualWait + 6*time.Second + maxJitter + cycle
+	t.Logf("resend after %s; wait %s + 6 s + max jitter %s + cycle %s = %s", resent, actualWait, maxJitter, cycle, limit)
+	if resent > limit {
+		t.Fatalf("resend after %s, pause exceeded the 6 s cap plus wait, jitter and one cycle (%s)", resent, limit)
 	}
 }
 
