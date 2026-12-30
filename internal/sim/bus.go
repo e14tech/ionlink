@@ -237,6 +237,8 @@ func (s *Session) Transfer(payload []byte, reverse bool, maxSamples int) bool {
 	s.Stats.Elapsed = 0
 	if !s.RunConnect(proto.SampleRate * 8) {
 		s.Stats.StopReason = "connect failed"
+		s.Stats.Delivered = 0
+		s.Stats.Wanted = 0
 		return false
 	}
 	// Drain the CONACK tail so the first data burst is not captured while
@@ -291,6 +293,9 @@ func (s *Session) Transfer(payload []byte, reverse bool, maxSamples int) bool {
 			s.Stats.Delivered = n
 			s.Stats.Wanted = len(payload)
 			s.Stats.Elapsed = elapsed
+			if reverse {
+				s.Stats.Delivered = s.A.RxAvailable()
+			}
 			if n < len(payload) || string(buf[:len(payload)]) != string(payload) {
 				s.Stats.StopReason = "content mismatch"
 				return false

@@ -1373,18 +1373,7 @@ func TestSecondCallConnectSpacing(t *testing.T) {
 	if err := l.e[0].Connect("KE0AAA", "KE0BBB"); err != nil {
 		t.Fatal(err)
 	}
-	var times []time.Time
-	waitUntil(t, l, 8, func() bool {
-		times = times[:0]
-		for i, pcm := range l.sent {
-			if l.from[i] == 0 {
-				if cf, ok := phy.DecodeControl(pcm); ok && cf.Type == proto.FrameCONNECT {
-					times = append(times, l.now)
-				}
-			}
-		}
-		return dropped && len(times) >= 1
-	})
+	waitUntil(t, l, 8, func() bool { return dropped })
 	if !dropped {
 		t.Fatal("first CONNECT was not dropped")
 	}

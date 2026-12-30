@@ -145,37 +145,41 @@ func TestCleanFrameEveryGearPair(t *testing.T) {
 // N7. Fails if a spoiled first frame costs the later frames.
 func TestSpoiledFirstKeepsLaterFrames(t *testing.T) {
 	for _, sit := range []int{3, 5} {
-		now := time.Unix(1000, 0)
-		clk := func() time.Time { return now }
-		tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
-		rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: sit, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
-		tx.state, rx.state = StateConnected, StateConnected
-		tx.setTurn(turnHolder)
-		rx.setTurn(turnListener)
-		tx.session, rx.session = 7, 7
-		rx.gear, rx.txGear = sit, sit
-		n := proto.DefaultBurst(5)
-		pay := payloadN(proto.MaxPayload(5)*n, 4)
-		tx.Write(pay)
-		burst := tx.PullTX()
-		one := phy.FrameSamples(5)
-		bad := spoilBody(burst, proto.ChirpSamples, one)
-		for i := proto.ChirpSamples; i < one && i < len(burst); i++ {
-			burst[i] *= 0.05
-		}
-		_ = bad
-		feedLive(rx, &now, append(burst, make([]float64, proto.SampleRate)...))
-		want := pay[proto.MaxPayload(5) : 2*proto.MaxPayload(5)]
-		held := false
-		for _, v := range rx.rxHold {
-			if len(v) > 0 && bytes.Equal(v, want) {
-				held = true
+		for _, fade := range []bool{false, true} {
+			now := time.Unix(1000, 0)
+			clk := func() time.Time { return now }
+			tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+			rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: sit, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+			tx.state, rx.state = StateConnected, StateConnected
+			tx.setTurn(turnHolder)
+			rx.setTurn(turnListener)
+			tx.session, rx.session = 7, 7
+			rx.gear, rx.txGear = sit, sit
+			n := proto.DefaultBurst(5)
+			pay := payloadN(proto.MaxPayload(5)*n, 4)
+			tx.Write(pay)
+			burst := tx.PullTX()
+			one := phy.FrameSamples(5)
+			bad := spoilBody(burst, proto.ChirpSamples, one)
+			if fade {
+				bad = append([]float64(nil), burst...)
+				for i := proto.ChirpSamples; i < one && i < len(bad); i++ {
+					bad[i] *= 0.05
+				}
 			}
-		}
-		got := make([]byte, rx.RxAvailable())
-		nread := rx.Read(got)
-		if !held && (nread < len(want) || !bytes.Equal(got[:len(want)], want) && !bytes.Equal(got[max(0, nread-len(want)):nread], want)) {
-			t.Fatalf("sit %d later frame bytes were not exact", sit)
+			feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
+			want := pay[proto.MaxPayload(5) : 2*proto.MaxPayload(5)]
+			held := false
+			for _, v := range rx.rxHold {
+				if len(v) > 0 && bytes.Equal(v, want) {
+					held = true
+				}
+			}
+			got := make([]byte, rx.RxAvailable())
+			nread := rx.Read(got)
+			if !held && (nread < len(want) || !bytes.Equal(got[:len(want)], want) && !bytes.Equal(got[max(0, nread-len(want)):nread], want)) {
+				t.Fatalf("sit %d fade=%v later frame bytes were not exact", sit, fade)
+			}
 		}
 	}
 }
