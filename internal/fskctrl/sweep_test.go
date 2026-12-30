@@ -173,6 +173,7 @@ func TestSweepNoticeRates(t *testing.T) {
 		hit, miss, cancel := 0, 0, 0
 		for trial := 0; trial < 20; trial++ {
 			clip := append([]float64(nil), audio...)
+			clip = append(clip, make([]float64, SampleRate)...)
 			var p float64
 			for _, x := range audio {
 				p += x * x

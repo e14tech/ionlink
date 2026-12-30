@@ -85,6 +85,7 @@ type candidate struct {
 type heardFrame struct {
 	length Length
 	start  int
+	score  float64
 }
 
 type timedArm struct {
@@ -510,10 +511,7 @@ func (r *Receiver) refineStartGroup(coarseStart int, coarseCFO float64, length L
 		return coarseStart, coarseCFO, 0
 	}
 	score0, _, _ := r.startScoreAt(coarseStart, length)
-	scoreFn := func(start int, tab *toneTables) float64 {
-		return startGroupScoreExact(buf, start, length, tab)
-	}
-	st, cfo, sc := refineGeneric(buf, coarseStart-lin0, coarseCFO, score0, need, lo-lin0, hi-lin0, scoreFn)
+	st, cfo, sc := refineGroups(buf, coarseStart-lin0, coarseCFO, score0, need, lo-lin0, hi-lin0, []syncGroup{syncGroups(length)[0]})
 	return st + lin0, cfo, sc
 }
 
@@ -605,6 +603,9 @@ func (r *Receiver) considerIdlePeak(start int, length Length, minScore float64) 
 	if err != nil {
 		return
 	}
+	if r.rejectIdleGhost(res) {
+		return
+	}
 	r.emitFrame(res)
 }
 
@@ -644,7 +645,9 @@ func (r *Receiver) refineFull(coarseStart int, coarseCFO float64, length Length,
 	}
 	score0, _, _ := r.fullScoreAt(coarseStart, length)
 	p := peak{start: coarseStart - lin0, score: score0}
-	d := refinePeakWindow(buf, p, coarseCFO, length, lo-lin0, hi-lin0)
+	// A successful decode recomputes SNR from the payload tones, so skip
+	// the sync-only estimate here.
+	d := refinePeakWindowSNR(buf, p, coarseCFO, length, lo-lin0, hi-lin0, false)
 	d.Start += lin0
 	return d, true
 }
@@ -755,10 +758,8 @@ func (r *Receiver) recenterStartMiddle(around int, freq float64) (int, float64, 
 	if buf == nil {
 		return bestStart, bestCFO, bestScore
 	}
-	scoreFn := func(start int, tab *toneTables) float64 {
-		return startMiddleScoreExact(buf, start, tab)
-	}
-	st, cfo, sc := refineGeneric(buf, bestStart-lin0, bestCFO, bestScore, need, lo-lin0, hi-lin0, scoreFn)
+	g := syncGroups(LengthLong)
+	st, cfo, sc := refineGroups(buf, bestStart-lin0, bestCFO, bestScore, need, lo-lin0, hi-lin0, g[:2])
 	return st + lin0, cfo, sc
 }
 
@@ -794,6 +795,9 @@ func (r *Receiver) tryCandidateLength(c *candidate, length Length) bool {
 	}
 	res, err := r.decodeAbs(d)
 	if err != nil {
+		return false
+	}
+	if r.rejectIdleGhost(res) {
 		return false
 	}
 	c.framed = true
@@ -841,7 +845,24 @@ func (r *Receiver) finishCandidate(c *candidate, force bool) {
 	}
 }
 
+func (r *Receiver) closeCandidatesForFrame(start int) {
+	for _, c := range r.cands {
+		if c.closed {
+			continue
+		}
+		if absInt(c.start-start) <= sameFrameSamples {
+			c.framed = true
+			c.closed = true
+		}
+	}
+}
+
 func (r *Receiver) emitCancel(c *candidate) {
+	for _, h := range r.heard {
+		if absInt(h.start-c.start) <= sameFrameSamples {
+			return
+		}
+	}
 	for _, h := range r.cancels {
 		if absInt(h.start-c.start) <= sameFrameSamples {
 			return
@@ -868,7 +889,8 @@ func (r *Receiver) emitFrame(res Result) {
 			return
 		}
 	}
-	r.heard = append(r.heard, heardFrame{length: res.Length, start: res.Start})
+	r.heard = append(r.heard, heardFrame{length: res.Length, start: res.Start, score: res.Score})
+	r.closeCandidatesForFrame(res.Start)
 	r.events = append(r.events, Event{
 		Kind:        EventFrame,
 		Length:      res.Length,

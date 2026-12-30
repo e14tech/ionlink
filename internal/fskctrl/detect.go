@@ -99,25 +99,7 @@ func syncScore(sp spectro, cfoIdx, start int, length Length) float64 {
 }
 
 func scoreExact(samples []float64, start int, cfoHz float64, length Length, tab *toneTables) float64 {
-	var sum float64
-	n := 0
-	for _, g := range syncGroups(length) {
-		for i, tone := range g.tones {
-			off := start + (g.pos+i)*SymSamp
-			if off < 0 || off+SymSamp > len(samples) {
-				return 0
-			}
-			var e [NTones]float64
-			toneEnergies(samples[off:off+SymSamp], tab, &e)
-			normalizeEnergies(&e)
-			sum += e[tone]
-			n++
-		}
-	}
-	if n == 0 {
-		return 0
-	}
-	return sum / float64(n)
+	return groupsScoreExact(samples, start, tab, syncGroups(length))
 }
 
 type peak struct {
@@ -203,6 +185,10 @@ func refinePeak(samples []float64, p peak, coarseCFO float64, length Length) Det
 }
 
 func refinePeakWindow(samples []float64, p peak, coarseCFO float64, length Length, startLo, startHi int) Detection {
+	return refinePeakWindowSNR(samples, p, coarseCFO, length, startLo, startHi, true)
+}
+
+func refinePeakWindowSNR(samples []float64, p peak, coarseCFO float64, length Length, startLo, startHi int, withSNR bool) Detection {
 	need := length.Samples()
 	if startLo < 0 {
 		startLo = 0
@@ -211,83 +197,18 @@ func refinePeakWindow(samples []float64, p peak, coarseCFO float64, length Lengt
 	if startHi > maxStart {
 		startHi = maxStart
 	}
-	scoreFn := func(start int, tab *toneTables) float64 {
-		return scoreExact(samples, start, 0, length, tab)
+	bestStart, bestCFO, bestScore := refineGroups(samples, p.start, coarseCFO, p.score, need, startLo, startHi, syncGroups(length))
+	d := Detection{
+		Length: length,
+		Start:  bestStart,
+		FreqHz: bestCFO,
+		Score:  bestScore,
 	}
-	bestStart, bestCFO, bestScore := refineGeneric(samples, p.start, coarseCFO, p.score, need, startLo, startHi, scoreFn)
-	raw := DemodSymbolEnergiesSNR(samples, bestStart, length.TotalSyms(), bestCFO)
-	snr, valid := estimateSNR(length, raw, nil)
-	return Detection{
-		Length:   length,
-		Start:    bestStart,
-		FreqHz:   bestCFO,
-		Score:    bestScore,
-		SNRDB:    snr,
-		SNRValid: valid,
+	if withSNR {
+		raw := DemodSymbolEnergiesSNR(samples, bestStart, length.TotalSyms(), bestCFO)
+		d.SNRDB, d.SNRValid = estimateSNR(length, raw, nil)
 	}
-}
-
-func refineGeneric(samples []float64, start0 int, coarseCFO, score0 float64, need, startLo, startHi int, scoreFn func(start int, tab *toneTables) float64) (int, float64, float64) {
-	bestStart := start0
-	bestCFO := coarseCFO
-	bestScore := score0
-
-	inWindow := func(start int) bool {
-		return start >= startLo && start <= startHi && start >= 0 && start+need <= len(samples)
-	}
-	try := func(start int, cfo float64, tab *toneTables) {
-		if !inWindow(start) {
-			return
-		}
-		sc := scoreFn(start, tab)
-		if sc > bestScore {
-			bestScore = sc
-			bestStart = start
-			bestCFO = cfo
-		}
-	}
-
-	tab := makeTables(coarseCFO)
-	for ds := -refineTimeSpan; ds <= refineTimeSpan; ds++ {
-		try(start0+ds, coarseCFO, tab)
-	}
-	for df := -coarseCFOStep; df <= coarseCFOStep; df++ {
-		cfo := coarseCFO + df
-		if cfo < SearchCFOMin-5 || cfo > SearchCFOMax+5 {
-			continue
-		}
-		tab = makeTables(cfo)
-		try(bestStart, cfo, tab)
-	}
-	tab = makeTables(bestCFO)
-	for ds := -2; ds <= 2; ds++ {
-		try(bestStart+ds, bestCFO, tab)
-	}
-	const plateau = 1e-4
-	lo, hi := bestStart, bestStart
-	for s := bestStart - 3; s <= bestStart+3; s++ {
-		if !inWindow(s) {
-			continue
-		}
-		sc := scoreFn(s, tab)
-		if sc+plateau >= bestScore {
-			if s < lo {
-				lo = s
-			}
-			if s > hi {
-				hi = s
-			}
-		}
-	}
-	bestStart = (lo + hi) / 2
-	if bestStart < startLo {
-		bestStart = startLo
-	}
-	if bestStart > startHi {
-		bestStart = startHi
-	}
-	bestScore = scoreFn(bestStart, tab)
-	return bestStart, bestCFO, bestScore
+	return d
 }
 
 func bestPeakInWindow(samples []float64, length Length, lo, hi int) (peak, []float64, bool) {

@@ -56,10 +56,12 @@ Examples: KE0CPH 0x0002E1B148E; KE0CPH-7 0x0045C9C3A0D; KE0CPH-10 0x0062765DC68;
 The standalone streaming receiver (`NewReceiver`, `Feed`, `Flush`) reports frames without changing the wire format. Sample indices are absolute counts of samples fed since the receiver was created, starting at 0.
 
 - `EventArriving`: the 24-symbol start group of a candidate has been seen. Length is tentative. Idle start-group thresholds are 0.1553 (short) and 0.1477 (long). `ExpectedEnd` is `Start` plus 61,440 or 104,448 samples.
-- `EventCancelled`: an arriving candidate did not hold up. A cancelled long candidate can still be reported later by the full-frame idle search.
+- `EventCancelled`: an arriving candidate did not hold up. A cancelled long candidate can still be reported later by the full-frame idle search. A candidate whose frame was already reported is closed without `EventCancelled`.
 - `EventFrame`: a CRC-good frame decoded. `SNRDB` is the calibrated estimate below.
 
 Each physical frame produces at most one of each event. Timed-reply mode (`ArmTimedReply`) searches ±0.5 s around an expected start for both lengths; CRC decides, with no sync-score threshold.
+
+Idle search refinement visits every sample in ±32 of a coarse peak, using sliding correlators so repeated windows are not recomputed from scratch. After a successful idle decode the receiver re-encodes the payload and scores the overlapping audio at the current start and at each copy shift (short ±56 symbols; long ±67, ±91, ±134 and ±158 symbols). The decode is dropped when a shifted alignment beats the current one by at least 0.03, or when it overlaps an already reported frame of the same length by more than half a symbol with a lower score. A dropped decode is not recorded as heard. Timed-reply decoding does not apply this copy-alignment check.
 
 ## Calibrated SNR estimate
 SNR is referenced to a 2500 Hz noise bandwidth: `10 log10(mean signal power / noise power in 2500 Hz)`. The estimator uses un-normalized tone energies of the known symbols (sync symbols before decode; all symbols after a successful decode, with data tones regenerated from the payload). Those energies are measured with a periodic Hann window `w[n] = 0.5*(1-cos(2*pi*n/384))` so the 4 ms frequency ramps do not leak into the noise bins. Neighbour tones k-1, k and k+1 are left out of the noise estimate. Tone-bin SNR is converted with a Hann bin bandwidth of 46.875 Hz. Sync scoring and LLR demodulation keep the rectangular window. The estimate stays valid if the audio was filtered narrowly, because noise is measured inside the 16 tone bins. A steady carrier inside the 500 Hz band is counted as noise. Opt-in sweeps: `IONLINK_FSK_SWEEP=1 go test ./internal/fskctrl/ -run Sweep -v -timeout 60m`.
