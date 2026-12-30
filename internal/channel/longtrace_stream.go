@@ -25,6 +25,9 @@ import (
 //
 // LongTraceStream is not safe for concurrent use. The underlying
 // LongTrace may be shared with other streams and with FadeAt callers.
+//
+// A stream built from a nil trace passes audio through unchanged and does
+// not apply CFO.
 type LongTraceStream struct {
 	tr    *LongTrace
 	cfo   float64
@@ -47,6 +50,8 @@ func NewLongTraceStream(seed int64, itu string, cfoHz float64) *LongTraceStream 
 
 // NewLongTraceStreamFrom starts a stream on an existing shared trace.
 // seed selects the start offset only; the trace gains are not regenerated.
+// A nil trace yields a passthrough stream: Apply returns the input chunk
+// unchanged and does not apply CFO.
 func NewLongTraceStreamFrom(tr *LongTrace, seed int64, cfoHz float64) *LongTraceStream {
 	delay := 1
 	nAudio := 1
@@ -86,7 +91,8 @@ func (s *LongTraceStream) Trace() *LongTrace {
 
 // Apply fades one audio chunk and returns the same number of samples.
 // A nil receiver, nil input or empty chunk returns x unchanged, matching
-// Stream. AWGN is not added.
+// Stream. A stream built from a nil trace also returns x unchanged and
+// does not apply CFO. AWGN is not added.
 func (s *LongTraceStream) Apply(x []float64) []float64 {
 	if s == nil || len(x) == 0 {
 		return x

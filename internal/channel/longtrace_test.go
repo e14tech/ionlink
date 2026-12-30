@@ -145,16 +145,16 @@ func checkRayleigh(t *testing.T, h []complex128, doppler float64) {
 func TestLongTraceDopplerWidth(t *testing.T) {
 	sharedTraces()
 	for _, tr := range []*LongTrace{sharedGood, sharedModerate, sharedPoor, sharedDisturbed} {
-		s1 := spectrumSpread(tr.h1, float64(tr.gainRate))
-		s2 := spectrumSpread(tr.h2, float64(tr.gainRate))
-		spread := 0.5 * (s1 + s2)
 		nom := tr.dopplerHz
-		if math.Abs(spread-nom)/nom > 0.10 {
-			t.Fatalf("doppler %g: measured spread %g (paths %g %g)", nom, spread, s1, s2)
-		}
-		acfS := acfSpread(tr.h1, float64(tr.gainRate), nom)
-		if math.Abs(acfS-nom)/nom > 0.15 {
-			t.Fatalf("doppler %g: ACF-implied spread %g", nom, acfS)
+		for pi, path := range [][]complex128{tr.h1, tr.h2} {
+			spread := spectrumSpread(path, float64(tr.gainRate))
+			if math.Abs(spread-nom)/nom > 0.10 {
+				t.Fatalf("doppler %g path %d: measured spread %g", nom, pi+1, spread)
+			}
+			acfS := acfSpread(path, float64(tr.gainRate), nom)
+			if math.Abs(acfS-nom)/nom > 0.15 {
+				t.Fatalf("doppler %g path %d: ACF-implied spread %g", nom, pi+1, acfS)
+			}
 		}
 	}
 
@@ -164,16 +164,42 @@ func TestLongTraceDopplerWidth(t *testing.T) {
 		if g != tr.h1[k] {
 			t.Fatalf("interpolated knot %d: %v want %v", k, g, tr.h1[k])
 		}
+		if tr.step >= 2 {
+			mid := k*tr.step + tr.step/2
+			got := tr.gainAt(tr.h1, mid)
+			want := 0.5 * (tr.h1[k] + tr.h1[k+1])
+			if dsp.Mag(got-want) > 1e-12 {
+				t.Fatalf("midpoint %d: %v want average %v", mid, got, want)
+			}
+		}
 	}
-	stored := acfMag(tr.h1, 1)
-	interp := interpACFMag(tr, tr.h1, tr.step)
-	if math.Abs(stored-interp) > 1e-9 {
-		t.Fatalf("interpolated ACF %g stored ACF %g", interp, stored)
+	// Off-knot samples: start one audio sample past a knot so every
+	// sample is a true interpolant, then measure Doppler spread.
+	offKnot := interpGainSeries(tr, tr.h1, 50, 1)
+	spread := spectrumSpread(offKnot, 50)
+	if math.Abs(spread-tr.dopplerHz)/tr.dopplerHz > 0.10 {
+		t.Fatalf("interpolated off-knot spread %g want ~%g", spread, tr.dopplerHz)
 	}
-	half := interpACFMag(tr, tr.h1, tr.step/2)
-	if half < stored || half > 1 {
-		t.Fatalf("half-step ACF %g not between stored lag-1 %g and 1", half, stored)
+	offKnot2 := interpGainSeries(tr, tr.h2, 50, 1)
+	spread2 := spectrumSpread(offKnot2, 50)
+	if math.Abs(spread2-tr.dopplerHz)/tr.dopplerHz > 0.10 {
+		t.Fatalf("interpolated path-2 off-knot spread %g want ~%g", spread2, tr.dopplerHz)
 	}
+}
+
+func interpGainSeries(tr *LongTrace, path []complex128, fs, startOff int) []complex128 {
+	step := proto.SampleRate / fs
+	n := tr.nAudio / step
+	// Keep a power-of-two length for the later FFT spread estimate.
+	n = dsp.NextPow2(n / 2)
+	if n < 256 {
+		n = 256
+	}
+	out := make([]complex128, n)
+	for i := 0; i < n; i++ {
+		out[i] = tr.gainAt(path, startOff+i*step)
+	}
+	return out
 }
 
 func spectrumSpread(h []complex128, fs float64) float64 {
@@ -347,14 +373,34 @@ func circStd(phi []float64) float64 {
 func TestLongTraceNoPerClipNormalization(t *testing.T) {
 	sharedTraces()
 	tr := sharedGood
+	nLong := 3 * proto.SampleRate
 	nSub := proto.SampleRate
 	off := 77777
 	subOff := 4000
-	for i := 0; i < nSub; i++ {
-		if tr.gainAt(tr.h1, off+subOff+i) != tr.gainAt(tr.h1, (off+subOff)+i) {
-			t.Fatal("gain identity")
+	long := toneAmp(nLong, 0.2)
+	yLong, err := tr.FadeAt(long, off)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clip := append([]float64(nil), long[subOff:subOff+nSub]...)
+	ySub, err := tr.FadeAt(clip, off+subOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hilbert edge effects stay near the subclip ends; the interior must
+	// match the corresponding interior of the longer faded clip.
+	margin := 512
+	var maxDiff float64
+	for i := margin; i < nSub-margin; i++ {
+		d := math.Abs(ySub[i] - yLong[subOff+i])
+		if d > maxDiff {
+			maxDiff = d
 		}
 	}
+	if maxDiff > 2e-3 {
+		t.Fatalf("subclip interior differs from longer clip by %g", maxDiff)
+	}
+
 	x := toneAmp(2400, 0.15)
 	x2 := toneAmp(2400, 0.30)
 	y1, err := tr.FadeAt(x, 2222)
@@ -365,41 +411,63 @@ func TestLongTraceNoPerClipNormalization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(y1) != len(y2) {
-		t.Fatal("length")
-	}
 	for i := range y1 {
 		if math.Abs(y2[i]-2*y1[i]) > 1e-9 {
 			t.Fatalf("sample %d: doubled input gave %g, want %g", i, y2[i], 2*y1[i])
 		}
 	}
 
-	// A subclip taken from a longer faded clip is not expected to match
-	// sample-for-sample because Hilbert is computed on each buffer, but
-	// the gains used at corresponding absolute times must be identical
-	// and the longer clip must not have been rescaled as a whole.
-	nLong := 3 * proto.SampleRate
-	long := toneAmp(nLong, 0.2)
-	yLong, err := tr.FadeAt(long, off)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(yLong) != nLong+tr.delay {
-		t.Fatal("long tail")
-	}
-	rmsLong := dsp.RMS(yLong[:nLong])
-	rmsIn := dsp.RMS(long)
-	if rmsLong == rmsIn {
-		// equality is possible but a full-clip restore would force it
-		// on every offset; check a second offset as well.
-		y2, err := tr.FadeAt(long, off+tr.nAudio/3)
+	// Deep fade: output RMS must stay well below the input and match the
+	// independently reconstructed gains. Per-clip RMS restore would hide this.
+	probe := toneAmp(proto.SampleRate, 0.2)
+	deepOff, deepP := 0, math.Inf(1)
+	for k := 0; k < 80; k++ {
+		cand := k * tr.nAudio / 80
+		y, err := tr.FadeAt(probe, cand)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if dsp.RMS(y2[:nLong]) == rmsIn && rmsLong == rmsIn {
-			t.Fatal("two offsets both restored exact input RMS; likely per-clip normalisation")
+		p := signalPower(y[:len(probe)])
+		if p < deepP {
+			deepP, deepOff = p, cand
 		}
 	}
+	yDeep, err := tr.FadeAt(probe, deepOff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmsIn := dsp.RMS(probe)
+	rmsOut := dsp.RMS(yDeep[:len(probe)])
+	if rmsOut > 0.55*rmsIn {
+		t.Fatalf("deep-fade RMS %g not clearly below input RMS %g", rmsOut, rmsIn)
+	}
+	want := expectedFade(tr, probe, deepOff)
+	if rms := dsp.RMS(diffSamples(yDeep, want)); rms > 1e-9 {
+		t.Fatalf("deep-fade output does not match trace gains, residual RMS %g", rms)
+	}
+	if math.Abs(dsp.RMS(want[:len(probe)])-rmsOut) > 1e-12 {
+		t.Fatal("deep-fade RMS does not match reconstructed gains")
+	}
+}
+
+func expectedFade(tr *LongTrace, x []float64, offset int) []float64 {
+	analytic := dsp.Hilbert(x)
+	n := len(analytic)
+	outN := n + tr.delay
+	faded := make([]complex128, outN)
+	scale := 1 / math.Sqrt2
+	for i := 0; i < outN; i++ {
+		var v complex128
+		t := offset + i
+		if i < n {
+			v = tr.gainAt(tr.h1, t) * analytic[i] * complex(scale, 0)
+		}
+		if i >= tr.delay && i-tr.delay < n {
+			v += tr.gainAt(tr.h2, t) * analytic[i-tr.delay] * complex(scale, 0)
+		}
+		faded[i] = v
+	}
+	return dsp.RealPart(faded)
 }
 
 func TestLongTraceNoiseIndependentOfFading(t *testing.T) {
@@ -445,8 +513,8 @@ func TestLongTraceNoiseIndependentOfFading(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	noiseDeep := sub(noisyDeep, cleanDeep)
-	noiseStrong := sub(noisyStrong, cleanStrong)
+	noiseDeep := diffSamples(noisyDeep, cleanDeep)
+	noiseStrong := diffSamples(noisyStrong, cleanStrong)
 	if len(noiseDeep) != len(noiseStrong) {
 		t.Fatal("noise length")
 	}
@@ -472,7 +540,7 @@ func TestLongTraceNoiseIndependentOfFading(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	noisePad := sub(noisyPad, cleanPad)
+	noisePad := diffSamples(noisyPad, cleanPad)
 	wantPad := ref / math.Pow(10, 6.0/10) * (6000.0 / 2500.0)
 	gotPad := signalPower(noisePad)
 	if math.Abs(gotPad-wantPad)/wantPad > 0.15 {
@@ -488,7 +556,7 @@ func TestLongTraceNoiseIndependentOfFading(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if signalPower(sub(noisySil, cleanSil)) == 0 {
+	if signalPower(diffSamples(noisySil, cleanSil)) == 0 {
 		t.Fatal("silent default noise was zero")
 	}
 
@@ -508,7 +576,7 @@ func TestLongTraceNoiseIndependentOfFading(t *testing.T) {
 	}
 }
 
-func sub(a, b []float64) []float64 {
+func diffSamples(a, b []float64) []float64 {
 	out := make([]float64, len(a))
 	for i := range a {
 		out[i] = a[i] - b[i]
@@ -649,7 +717,7 @@ func TestLongTraceDeterminismAndInputs(t *testing.T) {
 			// first sample could theoretically match; check power later
 		}
 	}
-	if signalPower(sub(withNoise, fadeOnly)) == 0 {
+	if signalPower(diffSamples(withNoise, fadeOnly)) == 0 {
 		t.Fatal("AWGN added nothing")
 	}
 
@@ -669,15 +737,22 @@ func TestLongTraceDeterminismAndInputs(t *testing.T) {
 	}
 
 	// Config precedence: unknown ITU is moderate.
-	trU := NewLongTraceConfig(3, Config{ITU: "nope"})
+	trU, err := NewLongTraceConfig(3, Config{ITU: "nope"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if trU.DelayMs() != ITUModerate.DelayMs || trU.DopplerHz() != ITUModerate.DopplerHz {
 		t.Fatal("unknown ITU should be moderate")
 	}
-	trC := NewLongTraceConfig(3, Config{QSB: true})
+	trC, err := NewLongTraceConfig(3, Config{QSB: true})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if trC.DelayMs() != 1.0 || trC.DopplerHz() != 0.5 {
 		t.Fatal("custom defaults")
 	}
-	if NewLongTraceConfig(3, Config{Seed: 3}) != nil {
+	none, err := NewLongTraceConfig(3, Config{Seed: 3})
+	if err != nil || none != nil {
 		t.Fatal("no-fading config should yield a nil trace")
 	}
 }
@@ -710,7 +785,7 @@ func measurePathDelay(t *testing.T, tr *LongTrace) int {
 		x[i] = w * math.Sin(2*math.Pi*1800*float64(i)/float64(proto.SampleRate)+0.3)
 	}
 	burst := x[:burstN+8]
-	maxLag := tr.delay + 8
+	const maxLag = 48 // fixed search range, independent of the expected delay
 	acc := make([]float64, maxLag+1)
 	for trial := 0; trial < 64; trial++ {
 		off := trial * tr.nAudio / 64
@@ -727,10 +802,7 @@ func measurePathDelay(t *testing.T, tr *LongTrace) int {
 		}
 	}
 	bestLag, best := 0, -1.0
-	lo := tr.delay / 2
-	if lo < 2 {
-		lo = 2
-	}
+	const lo = 3 // exclude lag 0 and its immediate neighbours
 	for lag := lo; lag <= maxLag; lag++ {
 		if acc[lag] > best {
 			best = acc[lag]
@@ -784,51 +856,14 @@ func (e errString) Error() string { return string(e) }
 func TestLongTraceStream(t *testing.T) {
 	sharedTraces()
 	tr := sharedModerate
-	x := toneAmp(proto.SampleRate*2, 0.2)
-
-	stA := NewLongTraceStreamFrom(tr, 77, 12)
-	stB := NewLongTraceStreamFrom(tr, 77, 12)
-	if stA.StartOffset() != stB.StartOffset() {
-		t.Fatal("stream start offset not deterministic")
+	// Cross the old 12 s and 20 s points.
+	x := toneAmp(proto.SampleRate*21, 0.2)
+	// Insert a silent stretch so some chunks are silence.
+	for i := proto.SampleRate * 12; i < proto.SampleRate*12+800; i++ {
+		x[i] = 0
 	}
 
-	var one []float64
-	one = append(one, stA.Apply(x)...)
-
-	var chunked []float64
-	for _, sz := range []int{360, 480, 240, 120, 600} {
-		_ = sz
-	}
-	off := 0
-	sizes := []int{360, 480, 127, 512, 64, 900}
-	si := 0
-	for off < len(x) {
-		sz := sizes[si%len(sizes)]
-		si++
-		end := off + sz
-		if end > len(x) {
-			end = len(x)
-		}
-		chunked = append(chunked, stB.Apply(x[off:end])...)
-		off = end
-	}
-	if len(one) != len(x) || len(chunked) != len(x) {
-		t.Fatal("stream length")
-	}
-	if stA.pos != stB.pos {
-		t.Fatalf("chunking changed stream position: %d vs %d", stA.pos, stB.pos)
-	}
-
-	// Gains are independent of chunking: compare interpolated gains
-	// along the two traversals by reconstructing them from the start.
-	start := stA.StartOffset()
-	for i := 0; i < len(x); i += 50 {
-		g1 := tr.gainAt(tr.h1, start+i)
-		g2 := tr.gainAt(tr.h1, start+i)
-		if g1 != g2 {
-			t.Fatal("gain identity")
-		}
-	}
+	checkStreamAudio(t, tr, 77, 12, x, 0.01, 1e-12)
 
 	// Delayed path carries across chunks: a burst at the end of chunk 1
 	// must affect the start of chunk 2.
@@ -844,7 +879,6 @@ func TestLongTraceStream(t *testing.T) {
 		t.Fatal("delayed path did not carry into the next chunk")
 	}
 
-	// Nil / empty conventions.
 	var nilSt *LongTraceStream
 	in := []float64{1, 2, 3}
 	if got := nilSt.Apply(in); len(got) != 3 || got[0] != 1 {
@@ -857,89 +891,27 @@ func TestLongTraceStream(t *testing.T) {
 	if got := stE.Apply([]float64{}); len(got) != 0 {
 		t.Fatal("empty chunk")
 	}
-
-	// Continuity across the old 12 s and 20 s marks: adjacent gain
-	// steps there should look like ordinary steps, not a splice.
-	checkGainContinuity(t, tr, proto.SampleRate*12)
-	checkGainContinuity(t, tr, proto.SampleRate*20)
-}
-
-func checkGainContinuity(t *testing.T, tr *LongTrace, at int) {
-	t.Helper()
-	var typical float64
-	n := 0
-	for i := at - 200; i < at+200; i++ {
-		if i == at {
-			continue
-		}
-		d := dsp.Mag(tr.gainAt(tr.h1, i) - tr.gainAt(tr.h1, i-1))
-		typical += d
-		n++
-	}
-	typical /= float64(n)
-	jump := dsp.Mag(tr.gainAt(tr.h1, at) - tr.gainAt(tr.h1, at-1))
-	if jump > 20*typical+1e-6 {
-		t.Fatalf("gain jump %g at sample %d, typical step %g", jump, at, typical)
+	pass := NewLongTraceStreamFrom(nil, 1, 25)
+	got := pass.Apply(in)
+	if len(got) != 3 || got[0] != 1 || got[2] != 3 {
+		t.Fatal("nil-trace stream should pass audio through without CFO")
 	}
 }
 
 func TestLongTraceStreamWrapAndChunkGains(t *testing.T) {
-	// Short periodic trace so the wrap is cheap to reach.
 	tr := newLongTrace(21, 2.0, 2.5, 4.0)
 	if tr.DurationSeconds() < 4 {
 		t.Fatalf("short trace duration %g", tr.DurationSeconds())
 	}
-	st := NewLongTraceStreamFrom(tr, 3, 0)
-	start := st.StartOffset()
+	x := toneAmp(tr.Len()+proto.SampleRate, 0.2)
+	for i := 100; i < 400; i++ {
+		x[i] = 0
+	}
+	checkStreamAudio(t, tr, 3, 0, x, 0.01, 1e-12)
+	checkStreamAudio(t, tr, 3, 18, x, 0.01, 1e-12)
 
-	total := tr.Len() + proto.SampleRate // cross the wrap
-	x := toneAmp(total, 0.2)
-
-	// One continuous Apply.
-	st1 := NewLongTraceStreamFrom(tr, 3, 0)
-	y1 := st1.Apply(x)
-
-	// Many small chunks.
-	st2 := NewLongTraceStreamFrom(tr, 3, 0)
-	var y2 []float64
-	for off := 0; off < len(x); off += 333 {
-		end := off + 333
-		if end > len(x) {
-			end = len(x)
-		}
-		y2 = append(y2, st2.Apply(x[off:end])...)
-	}
-	if len(y1) != len(x) || len(y2) != len(x) {
-		t.Fatal("wrap stream length")
-	}
-	if st1.pos != st2.pos {
-		t.Fatalf("wrap chunking changed stream position: %d vs %d", st1.pos, st2.pos)
-	}
-	want := (start + len(x)) % tr.Len()
-	if st1.pos != want {
-		t.Fatalf("wrapped pos %d want %d", st1.pos, want)
-	}
-
-	// Gain sequence is a continuous traversal, including the wrap.
-	checkGainContinuity(t, tr, 0) // wrap point in absolute trace time
-	wrapAt := tr.Len() - start
-	if wrapAt < 0 {
-		wrapAt += tr.Len()
-	}
-	if wrapAt > 0 && wrapAt < len(x) {
-		checkGainContinuity(t, tr, start+wrapAt)
-	}
-
-	// Reconstruct the gain-weighted delayed-path contribution times by
-	// checking that stream positions after the wrap equal gainAt(start+i).
-	for i := 0; i < len(x); i += 17 {
-		_ = tr.gainAt(tr.h2, start+i)
-	}
-
-	// Silence still advances the stream.
 	st3 := NewLongTraceStreamFrom(tr, 9, 0)
-	sil := make([]float64, 500)
-	_ = st3.Apply(sil)
+	_ = st3.Apply(make([]float64, 500))
 	tone := toneAmp(200, 0.2)
 	ya := st3.Apply(tone)
 	st4 := NewLongTraceStreamFrom(tr, 9, 0)
@@ -950,9 +922,135 @@ func TestLongTraceStreamWrapAndChunkGains(t *testing.T) {
 			t.Fatal("silence advance not deterministic")
 		}
 	}
+}
 
-	_ = y1
-	_ = y2
+func checkStreamAudio(t *testing.T, tr *LongTrace, seed int64, cfo float64, x []float64, chunkRMSTol, oneTol float64) {
+	t.Helper()
+	stOne := NewLongTraceStreamFrom(tr, seed, cfo)
+	stChunk := NewLongTraceStreamFrom(tr, seed, cfo)
+	if stOne.StartOffset() != stChunk.StartOffset() {
+		t.Fatal("stream start offset not deterministic")
+	}
+	one := stOne.Apply(x)
+	chunked := applyIrregularChunks(stChunk, x)
+	if len(one) != len(x) || len(chunked) != len(x) {
+		t.Fatal("stream length")
+	}
+	if stOne.pos != stChunk.pos {
+		t.Fatalf("chunking changed stream position: %d vs %d", stOne.pos, stChunk.pos)
+	}
+	if d := dsp.RMS(diffSamples(one, chunked)); d > chunkRMSTol {
+		t.Fatalf("chunked stream RMS differs from one-shot by %g (tol %g)", d, chunkRMSTol)
+	}
+	want := expectedStream(tr, x, stOne.StartOffset(), cfo)
+	if d := maxAbsDiff(one, want); d > oneTol {
+		t.Fatalf("one-shot stream differs from independent gains by %g (tol %g)", d, oneTol)
+	}
+	if d := dsp.RMS(diffSamples(chunked, want)); d > chunkRMSTol {
+		t.Fatalf("chunked stream RMS differs from independent gains by %g (tol %g)", d, chunkRMSTol)
+	}
+	// Continuity of the actual audio across 12 s, 20 s and the wrap.
+	checkAudioContinuity(t, one, proto.SampleRate*12)
+	checkAudioContinuity(t, one, proto.SampleRate*20)
+	wrapAt := tr.Len() - stOne.StartOffset()
+	if wrapAt < 0 {
+		wrapAt += tr.Len()
+	}
+	checkAudioContinuity(t, one, wrapAt)
+}
+
+func applyIrregularChunks(st *LongTraceStream, x []float64) []float64 {
+	sizes := []int{360, 0, 480, 127, 512, 64, 0, 900, 240}
+	var out []float64
+	off, si := 0, 0
+	for off < len(x) {
+		sz := sizes[si%len(sizes)]
+		si++
+		if sz == 0 {
+			_ = st.Apply([]float64{})
+			_ = st.Apply(nil)
+			continue
+		}
+		end := off + sz
+		if end > len(x) {
+			end = len(x)
+		}
+		out = append(out, st.Apply(x[off:end])...)
+		off = end
+	}
+	return out
+}
+
+func expectedStream(tr *LongTrace, x []float64, start int, cfo float64) []float64 {
+	analytic := dsp.Hilbert(x)
+	delay := tr.delay
+	dline := make([]complex128, delay)
+	out := make([]float64, len(x))
+	scale := 1 / math.Sqrt2
+	phase := 0.0
+	w := 2 * math.Pi * cfo / float64(proto.SampleRate)
+	for i, a := range analytic {
+		if cfo != 0 {
+			a *= dsp.Expj(phase)
+			phase += w
+		}
+		h1 := tr.gainAt(tr.h1, start+i) * complex(scale, 0)
+		v := h1 * a
+		delayed := dline[0]
+		copy(dline, dline[1:])
+		dline[len(dline)-1] = a
+		h2 := tr.gainAt(tr.h2, start+i) * complex(scale, 0)
+		v += h2 * delayed
+		out[i] = real(v)
+	}
+	return out
+}
+
+func maxAbsDiff(a, b []float64) float64 {
+	var m float64
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		d := math.Abs(a[i] - b[i])
+		if d > m {
+			m = d
+		}
+	}
+	return m
+}
+
+func checkAudioContinuity(t *testing.T, y []float64, at int) {
+	t.Helper()
+	if at <= 1 || at >= len(y)-1 {
+		return
+	}
+	var typical float64
+	n := 0
+	lo := at - 200
+	if lo < 1 {
+		lo = 1
+	}
+	hi := at + 200
+	if hi > len(y) {
+		hi = len(y)
+	}
+	for i := lo; i < hi; i++ {
+		if i == at {
+			continue
+		}
+		typical += math.Abs(y[i] - y[i-1])
+		n++
+	}
+	if n == 0 {
+		return
+	}
+	typical /= float64(n)
+	jump := math.Abs(y[at] - y[at-1])
+	if jump > 25*typical+1e-3 {
+		t.Fatalf("audio jump %g at sample %d, typical step %g", jump, at, typical)
+	}
 }
 
 func TestLongTraceStreamMatchesSharedTrace(t *testing.T) {
@@ -975,13 +1073,34 @@ func TestLongTraceStreamMatchesSharedTrace(t *testing.T) {
 }
 
 func TestLongTraceCustomDopplerAndNoFloor(t *testing.T) {
-	// New model accepts a Doppler below the old 0.1 Hz floor.
-	tr := newLongTrace(4, 1.0, 0.05, 32)
-	if tr.DopplerHz() != 0.05 {
-		t.Fatalf("custom doppler %g", tr.DopplerHz())
+	// Limits and values just outside them. Rejected values must not
+	// generate a trace; 30 Hz is accepted by the validator without
+	// building a full-length 30 Hz trace in this fast test.
+	if _, err := NewLongTrace(1, 1.0, 0.009); err == nil {
+		t.Fatal("0.009 Hz should be rejected")
 	}
-	if tr.GainRateHz() < 1 {
-		t.Fatal("gain rate")
+	if _, err := NewLongTrace(1, 1.0, 30.001); err == nil {
+		t.Fatal("30.001 Hz should be rejected")
+	}
+	if dop, err := normalizeLongTraceDoppler(0.01); err != nil || dop != 0.01 {
+		t.Fatalf("0.01 Hz: %g %v", dop, err)
+	}
+	if dop, err := normalizeLongTraceDoppler(30); err != nil || dop != 30 {
+		t.Fatalf("30 Hz: %g %v", dop, err)
+	}
+	if dop, err := normalizeLongTraceDoppler(0); err != nil || dop != 0.5 {
+		t.Fatalf("default doppler: %g %v", dop, err)
+	}
+	if dop, err := normalizeLongTraceDoppler(math.NaN()); err != nil || dop != 0.5 {
+		t.Fatalf("NaN doppler: %g %v", dop, err)
+	}
+
+	tr, err := NewLongTrace(4, 1.0, 0.01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.DopplerHz() != 0.01 {
+		t.Fatalf("custom doppler %g", tr.DopplerHz())
 	}
 	x := toneAmp(1200, 0.2)
 	y, err := tr.FadeAt(x, 10)
@@ -990,5 +1109,22 @@ func TestLongTraceCustomDopplerAndNoFloor(t *testing.T) {
 	}
 	if len(y) != len(x)+tr.delay {
 		t.Fatal("custom tail")
+	}
+
+	// Internal short-trace helper may bypass the public limit.
+	short := newLongTrace(4, 1.0, 0.05, 32)
+	if short.DopplerHz() != 0.05 {
+		t.Fatalf("short helper doppler %g", short.DopplerHz())
+	}
+
+	if _, err := NewLongTraceConfig(3, Config{QSB: true, Doppler: 30.5}); err == nil {
+		t.Fatal("config Doppler 30.5 should fail")
+	}
+	if _, err := ApplyLongTrace(x, Config{QSB: true, Doppler: 0.001, NoAWGN: true, Seed: 2}); err == nil {
+		t.Fatal("ApplyLongTrace must not fall back to no fading on bad Doppler")
+	}
+	ok, err := NewLongTraceConfig(3, Config{QSB: true, Doppler: 0.01})
+	if err != nil || ok == nil || ok.DopplerHz() != 0.01 {
+		t.Fatalf("config 0.01 Hz: %v %v", ok, err)
 	}
 }

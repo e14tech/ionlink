@@ -37,7 +37,9 @@ const (
 // After construction the gain sequences are immutable. FadeAt and ApplyAt
 // are safe for concurrent use. Fade and Apply draw a random offset from an
 // internal generator and may be called concurrently with each other; they
-// remain independent of FadeAt.
+// remain independent of FadeAt. Concurrent random-offset callers cannot
+// rely on LastOffset for replay: another caller may overwrite it. Capture
+// the offset from a single-threaded Fade/Apply, or use FadeAt/ApplyAt.
 //
 // One trace is enough for a few hundred clips. Thousands of clips on slow
 // fading (ITU Good, 0.1 Hz) should use several seeds so the clips are not
@@ -71,49 +73,74 @@ type LongTraceOptions struct {
 	NoiseRefPower float64
 }
 
+const (
+	longTraceMinDopplerHz = 0.01
+	longTraceMaxDopplerHz = 30.0
+)
+
 // NewLongTrace builds a long fading trace for the given delay and Doppler
 // spread. Non-positive delay defaults to 1.0 ms; non-positive or non-finite
-// Doppler defaults to 0.5 Hz. Any positive finite Doppler is accepted.
-// Very slow custom values produce fewer independent fades in one trace.
-func NewLongTrace(seed int64, delayMs, dopplerHz float64) *LongTrace {
-	return newLongTrace(seed, delayMs, dopplerHz, longTraceMinSeconds)
+// Doppler defaults to 0.5 Hz. Custom Doppler must otherwise lie in
+// [0.01, 30] Hz; values outside that range return an error. Very slow
+// custom values produce fewer independent fades in one trace.
+func NewLongTrace(seed int64, delayMs, dopplerHz float64) (*LongTrace, error) {
+	dop, err := normalizeLongTraceDoppler(dopplerHz)
+	if err != nil {
+		return nil, err
+	}
+	return newLongTrace(seed, delayMs, dop, longTraceMinSeconds), nil
 }
 
 // NewLongTraceITU builds a long fading trace for an ITU-R F.1487 preset.
 func NewLongTraceITU(seed int64, p ITUPreset) *LongTrace {
-	return NewLongTrace(seed, p.DelayMs, p.DopplerHz)
+	return newLongTrace(seed, p.DelayMs, p.DopplerHz, longTraceMinSeconds)
 }
 
 // NewLongTraceConfig builds a trace using the same Config precedence as
 // Apply: a nonempty ITU name selects PresetByName (unknown names mean
 // moderate); otherwise QSB or Watterson use custom DelayMs and Doppler,
 // with the same defaults. If the configuration enables no fading, the
-// returned trace is nil.
-func NewLongTraceConfig(seed int64, cfg Config) *LongTrace {
-	delay, dop, ok := fadingParams(cfg)
-	if !ok {
-		return nil
+// returned trace is nil and the error is nil. An unsupported custom
+// Doppler returns an error and a nil trace; it never falls back to no fading.
+func NewLongTraceConfig(seed int64, cfg Config) (*LongTrace, error) {
+	delay, dop, ok, err := fadingParams(cfg)
+	if err != nil {
+		return nil, err
 	}
-	return NewLongTrace(seed, delay, dop)
+	if !ok {
+		return nil, nil
+	}
+	return newLongTrace(seed, delay, dop, longTraceMinSeconds), nil
 }
 
-func fadingParams(cfg Config) (delayMs, dopplerHz float64, ok bool) {
+func fadingParams(cfg Config) (delayMs, dopplerHz float64, ok bool, err error) {
 	if cfg.ITU != "" {
 		p := PresetByName(cfg.ITU)
-		return p.DelayMs, p.DopplerHz, true
+		return p.DelayMs, p.DopplerHz, true, nil
 	}
 	if cfg.QSB || cfg.Watterson {
-		dop := cfg.Doppler
-		if dop <= 0 || math.IsNaN(dop) || math.IsInf(dop, 0) {
-			dop = 0.5
+		dop, err := normalizeLongTraceDoppler(cfg.Doppler)
+		if err != nil {
+			return 0, 0, false, err
 		}
 		delay := cfg.DelayMs
 		if delay <= 0 || math.IsNaN(delay) || math.IsInf(delay, 0) {
 			delay = 1.0
 		}
-		return delay, dop, true
+		return delay, dop, true, nil
 	}
-	return 0, 0, false
+	return 0, 0, false, nil
+}
+
+// normalizeLongTraceDoppler applies the public custom-Doppler rules.
+func normalizeLongTraceDoppler(dopplerHz float64) (float64, error) {
+	if dopplerHz <= 0 || math.IsNaN(dopplerHz) || math.IsInf(dopplerHz, 0) {
+		return 0.5, nil
+	}
+	if dopplerHz < longTraceMinDopplerHz || dopplerHz > longTraceMaxDopplerHz {
+		return 0, fmt.Errorf("channel: long-trace Doppler %g Hz is outside [0.01, 30] Hz", dopplerHz)
+	}
+	return dopplerHz, nil
 }
 
 func newLongTrace(seed int64, delayMs, dopplerHz, minSeconds float64) *LongTrace {
@@ -233,7 +260,8 @@ func (tr *LongTrace) DurationSeconds() float64 {
 }
 
 // LastOffset is the start offset chosen by the most recent Fade or Apply
-// call, or -1 if none has been drawn.
+// call, or -1 if none has been drawn. Concurrent random-offset callers
+// cannot rely on LastOffset for replay.
 func (tr *LongTrace) LastOffset() int {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
@@ -401,7 +429,10 @@ func ApplyLongTraceRef(samples []float64, cfg Config, noiseRefPower float64) ([]
 	if len(samples) == 0 {
 		return []float64{}, nil
 	}
-	tr := NewLongTraceConfig(cfg.Seed, cfg)
+	tr, err := NewLongTraceConfig(cfg.Seed, cfg)
+	if err != nil {
+		return nil, err
+	}
 	opt := LongTraceOptions{RandomOffset: true, NoiseRefPower: noiseRefPower}
 	if tr == nil {
 		opt.RandomOffset = false
