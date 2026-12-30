@@ -118,8 +118,12 @@ type Tracker struct {
 	newestUnclean bool
 	holdGear      string
 	holdMinDB     float64
+	burstGen      int
 	haveChoice    bool
 	lastChoice    Choice
+	choiceGen     int
+	choiceBW      int
+	choiceLadder  []Gear
 }
 
 // New builds a tracker. Invalid configs are rejected: window < 1,
@@ -163,12 +167,17 @@ func (t *Tracker) AddBurst(b Burst) {
 	}
 	t.recoveryUsed = false
 	t.haveChoice = false
+	t.burstGen++
 	sb := storeBurst(b)
 	if len(sb.readings) == 0 {
 		t.newestUnclean = true
+		t.clearHold()
 		return
 	}
 	t.newestUnclean = false
+	if !sb.clean {
+		t.clearHold()
+	}
 	t.bursts = append(t.bursts, sb)
 	if len(t.bursts) > t.cfg.WindowBursts {
 		t.bursts = append([]storedBurst(nil), t.bursts[len(t.bursts)-t.cfg.WindowBursts:]...)
@@ -240,6 +249,10 @@ func (t *Tracker) Reset() {
 	t.newestUnclean = false
 	t.clearHold()
 	t.haveChoice = false
+	t.burstGen = 0
+	t.choiceGen = 0
+	t.choiceBW = 0
+	t.choiceLadder = nil
 }
 
 // Choose selects a gear from the caller-supplied active ladder. ladder is
@@ -250,6 +263,7 @@ func (t *Tracker) Choose(ladder []Gear, bwHz int, current string, now int64) Cho
 	if t == nil {
 		return Choice{}
 	}
+	t.expire(now)
 	if bwHz != 500 && bwHz != 2300 {
 		return Choice{}
 	}
@@ -257,18 +271,19 @@ func (t *Tracker) Choose(ladder []Gear, bwHz int, current string, now int64) Cho
 	if len(allowed) == 0 {
 		return Choice{}
 	}
-	if t.haveChoice {
+	if t.reuseRecoveryChoice(ladder, bwHz) {
 		return t.lastChoice
 	}
 	sum := t.Summary(now)
 	if !sum.Valid {
+		t.haveChoice = false
 		return Choice{}
 	}
 	direct := pickDirect(allowed, sum.LowDB)
 	curIdx := indexGear(allowed, current)
 	if current == "" || curIdx < 0 {
 		out := Choice{Valid: true, Gear: direct, Candidate: direct}
-		t.rememberChoice(out)
+		t.rememberChoice(out, ladder, bwHz)
 		return out
 	}
 	cur := allowed[curIdx]
@@ -285,19 +300,19 @@ func (t *Tracker) Choose(ladder []Gear, bwHz int, current string, now int64) Cho
 	}
 	out := Choice{Valid: true, Gear: normal, Candidate: direct}
 	if gearIndex(allowed, normal.Name) < curIdx {
-		t.rememberChoice(out)
+		t.rememberChoice(out, ladder, bwHz)
 		return out
 	}
 	if gearIndex(allowed, normal.Name) > curIdx {
-		t.rememberChoice(out)
+		t.rememberChoice(out, ladder, bwHz)
 		return out
 	}
 	if t.recoveryUsed || !sum.Recovery {
-		t.rememberChoice(out)
+		t.rememberChoice(out, ladder, bwHz)
 		return out
 	}
 	if curIdx+1 >= len(allowed) {
-		t.rememberChoice(out)
+		t.rememberChoice(out, ladder, bwHz)
 		return out
 	}
 	next := allowed[curIdx+1]
@@ -308,13 +323,42 @@ func (t *Tracker) Choose(ladder []Gear, bwHz int, current string, now int64) Cho
 		t.holdGear = next.Name
 		t.holdMinDB = next.MinDB
 	}
-	t.rememberChoice(out)
+	t.rememberChoice(out, ladder, bwHz)
 	return out
 }
 
-func (t *Tracker) rememberChoice(c Choice) {
+func (t *Tracker) reuseRecoveryChoice(ladder []Gear, bwHz int) bool {
+	if !t.haveChoice || !t.lastChoice.Recovery {
+		return false
+	}
+	if t.choiceGen != t.burstGen || t.choiceBW != bwHz {
+		return false
+	}
+	return sameLadder(t.choiceLadder, ladder)
+}
+
+func (t *Tracker) rememberChoice(c Choice, ladder []Gear, bwHz int) {
+	if !c.Recovery {
+		t.haveChoice = false
+		return
+	}
 	t.lastChoice = c
 	t.haveChoice = true
+	t.choiceGen = t.burstGen
+	t.choiceBW = bwHz
+	t.choiceLadder = append([]Gear(nil), ladder...)
+}
+
+func sameLadder(a, b []Gear) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (t *Tracker) clearHold() {
@@ -468,6 +512,9 @@ func storeBurst(b Burst) storedBurst {
 			n := f.ExpectedBlocks
 			if n < 1 {
 				n = 1
+			}
+			if n > maxBlocksPerBurst {
+				n = maxBlocksPerBurst
 			}
 			for i := 0; i < n; i++ {
 				sb.readings = append(sb.readings, reading{db: db, substituted: true})

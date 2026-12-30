@@ -490,14 +490,23 @@ func TestRecoveryHoldMultiBurstAndRelease(t *testing.T) {
 		t.Fatalf("same burst climbed twice: %+v", again)
 	}
 
-	// Release: newest unclean.
-	tr.AddBurst(Burst{End: 50, Clean: false, Frames: []Frame{{Failed: true, ExpectedBlocks: 2, Blocks: []Block{{SNRDB: 16, Valid: true}}}}})
-	ch = tr.Choose(ladder, 2300, cur, 50)
-	if ch.Gear.Name == cur && tr.Summary(50).LowDB < 6 {
-		// unclean newest must drop the hold so pooled downshift can apply
-		if ch.Gear.Name != "g0" && ch.Gear.Name != "g1" {
-			t.Fatalf("unclean newest should release hold: %+v summary %+v", ch, tr.Summary(50))
-		}
+	// Release: newest unclean, immediately after the first recovery climb.
+	tr = mustTracker(t, DefaultConfig())
+	tr.AddBurst(burstSNR(10, true, bad...))
+	tr.AddBurst(burstSNR(20, true, bad...))
+	tr.AddBurst(burstSNR(30, true, good...))
+	ch = tr.Choose(ladder, 2300, "g1", 30)
+	if !ch.Recovery || ch.Gear.Name != "g2" {
+		t.Fatalf("setup recovery climb: %+v", ch)
+	}
+	tr.AddBurst(Burst{
+		End:    40,
+		Clean:  false,
+		Frames: []Frame{{Failed: true, Blocks: []Block{{SNRDB: 16, Valid: true}, {SNRDB: 16, Valid: true}}}},
+	})
+	ch = tr.Choose(ladder, 2300, "g2", 40)
+	if ch.Gear.Name != "g0" && ch.Gear.Name != "g1" {
+		t.Fatalf("unclean newest should release hold and downshift: %+v", ch)
 	}
 
 	// Release: newest below current MinDB.
@@ -555,6 +564,88 @@ func TestRecoveryHoldMultiBurstAndRelease(t *testing.T) {
 	_ = tr.Summary(50)
 	if tr.holdGear != "" {
 		t.Fatal("expiry left hold")
+	}
+}
+
+func TestAddBurstClearsHoldWithoutChoose(t *testing.T) {
+	ladder := []Gear{
+		{Name: "g0", MinDB: -8, BW2300: true},
+		{Name: "g1", MinDB: 0, BW2300: true},
+		{Name: "g2", MinDB: 6, BW2300: true},
+		{Name: "g3", MinDB: 12, BW2300: true},
+	}
+	bad := make([]float64, 18)
+	for i := range bad {
+		bad[i] = 1
+	}
+	tr := mustTracker(t, DefaultConfig())
+	tr.AddBurst(burstSNR(10, true, bad...))
+	tr.AddBurst(burstSNR(20, true, bad...))
+	tr.AddBurst(burstSNR(30, true, 16, 16))
+	ch := tr.Choose(ladder, 2300, "g1", 30)
+	if !ch.Recovery || tr.holdGear != "g2" {
+		t.Fatalf("setup hold: %+v hold %s", ch, tr.holdGear)
+	}
+	tr.AddBurst(Burst{End: 40, Clean: false, Frames: []Frame{{Failed: true, ExpectedBlocks: 2}}})
+	if tr.holdGear != "" {
+		t.Fatalf("unclean AddBurst left hold %s", tr.holdGear)
+	}
+}
+
+func TestChooseCacheExpiryAndBandwidth(t *testing.T) {
+	ladder := []Gear{
+		{Name: "slow", MinDB: -5, BW500: true, BW2300: true},
+		{Name: "mid", MinDB: 4, BW500: true, BW2300: true},
+		{Name: "fast", MinDB: 12, BW2300: true},
+	}
+
+	cfg := DefaultConfig()
+	cfg.MaxAge = 50
+	tr := mustTracker(t, cfg)
+	tr.AddControl(2, true, 10)
+	ch := tr.Choose(ladder, 500, "", 10)
+	if !ch.Valid || ch.Gear.Name != "slow" {
+		t.Fatalf("control-only start: %+v", ch)
+	}
+	tr.AddControl(14, true, 20)
+	ch = tr.Choose(ladder, 500, "", 20)
+	if !ch.Valid || ch.Gear.Name != "mid" {
+		t.Fatalf("control-only update: %+v", ch)
+	}
+	ch = tr.Choose(ladder, 500, "", 71)
+	if ch.Valid {
+		t.Fatalf("expired control still chose %+v", ch)
+	}
+
+	tr = mustTracker(t, cfg)
+	tr.AddBurst(burstSNR(10, true, 14, 14, 14, 14))
+	ch = tr.Choose(ladder, 2300, "", 10)
+	if !ch.Valid || ch.Gear.Name != "fast" {
+		t.Fatalf("data start: %+v", ch)
+	}
+	ch = tr.Choose(ladder, 2300, "", 61)
+	if ch.Valid {
+		t.Fatalf("expired data still chose %+v", ch)
+	}
+
+	cfg = DefaultConfig()
+	cfg.RecoveryBlend = 1
+	tr = mustTracker(t, cfg)
+	low := []float64{5, 5, 5, 5, 5, 5, 5, 5}
+	high := []float64{16, 16, 16, 16, 16, 16, 16, 16}
+	tr.AddBurst(burstSNR(10, true, low...))
+	tr.AddBurst(burstSNR(20, true, low...))
+	tr.AddBurst(burstSNR(30, true, high...))
+	ch = tr.Choose(ladder, 2300, "mid", 30)
+	if !ch.Recovery || ch.Gear.Name != "fast" {
+		t.Fatalf("expected recovery on 2300: %+v", ch)
+	}
+	ch500 := tr.Choose(ladder, 500, "mid", 30)
+	if !ch500.Valid {
+		t.Fatal("500 Hz choice invalid")
+	}
+	if ch500.Gear.Name == "fast" {
+		t.Fatalf("changed bandwidth reused 2300 recovery choice: %+v", ch500)
 	}
 }
 
