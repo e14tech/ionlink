@@ -30,9 +30,44 @@ func CRC16BitsMSB(bits []byte) uint16 {
 	return crc
 }
 
+// CRC24OpenPGP computes CRC-24/OPENPGP over bytes in standard non-augmented
+// form: poly 0x864CFB, init 0xB704CE, MSB-first, no final XOR.
+func CRC24OpenPGP(data []byte) uint32 {
+	crc := uint32(0xB704CE)
+	for _, b := range data {
+		crc ^= uint32(b) << 16
+		for i := 0; i < 8; i++ {
+			crc <<= 1
+			if crc&0x1000000 != 0 {
+				crc ^= 0x1864CFB
+			}
+			crc &= 0xFFFFFF
+		}
+	}
+	return crc
+}
+
+// CRC24BitsMSB computes CRC-24/OPENPGP over a 0/1 bit slice, MSB-first,
+// without feeding extra zero bits.
+func CRC24BitsMSB(bits []byte) uint32 {
+	crc := uint32(0xB704CE)
+	for _, b := range bits {
+		msb := (crc >> 23) & 1
+		crc = (crc << 1) & 0xFFFFFF
+		if msb^uint32(b&1) != 0 {
+			crc ^= 0x864CFB
+		}
+	}
+	return crc
+}
+
 func appendBitCRC(s *spec, payload []byte) []byte {
 	out := make([]byte, len(payload)+s.crcBits)
 	copy(out, payload)
+	if s.typ == TypeFL8 {
+		putBits(out, len(payload), int(CRC24BitsMSB(payload)), crc24Bits)
+		return out
+	}
 	putBits(out, len(payload), int(CRC16BitsMSB(payload)), crc16Bits)
 	return out
 }
@@ -43,6 +78,9 @@ func checkBitCRC(s *spec, info []byte) bool {
 	}
 	payload := info[:s.payloadBits]
 	got := getBits(info, s.payloadBits, s.crcBits)
+	if s.typ == TypeFL8 {
+		return int(CRC24BitsMSB(payload)) == got
+	}
 	return int(CRC16BitsMSB(payload)) == got
 }
 

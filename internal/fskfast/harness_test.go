@@ -260,6 +260,15 @@ func TestSweepOverrideParsing(t *testing.T) {
 	if len(cfg.types) != 2 || cfg.channels[0] != "poor" || cfg.trials != 12 || cfg.snrMin != -8 || cfg.snrMax != -4 || !cfg.snrSet {
 		t.Fatalf("valid override parsed as %+v", cfg)
 	}
+	os.Unsetenv("IONLINK_FAST_TYPES")
+	t.Setenv("IONLINK_FAST_TYPES", "FL8")
+	cfg, err = parseSweepOverrides(AllTypes, []string{"awgn", "good", "moderate", "poor"}, 100, -14, -2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.types) != 1 || cfg.types[0] != TypeFL8 {
+		t.Fatalf("FL8 override parsed as %+v", cfg.types)
+	}
 
 	bad := []struct {
 		key, val string

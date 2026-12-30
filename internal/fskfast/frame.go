@@ -22,7 +22,9 @@ const (
 	searchCFOMax = 60.0
 
 	shortPayloadBits = 34
+	longPayloadBits  = 104
 	crc16Bits        = 16
+	crc24Bits        = 24
 	convTailBits     = 6
 
 	refineCFOStep   = 0.25
@@ -32,16 +34,18 @@ const (
 	snrFloorDB = -30.0
 	snrRefHz   = 2500.0
 
-	sessionBitOff = 4
-	sessionBitLen = 8
+	sessionBitOff     = 4
+	longSessionBitOff = 6
+	sessionBitLen     = 8
 )
 
 // Type identifies one fast control-frame candidate.
 type Type int
 
 const (
-	TypeF4 Type = 1 // 4-FSK short, recommended
-	TypeF8 Type = 2 // 8-FSK short, multipath comparison
+	TypeF4  Type = 1 // 4-FSK short, recommended
+	TypeF8  Type = 2 // 8-FSK short, multipath comparison
+	TypeFL8 Type = 3 // 8-FSK long, built on F8
 )
 
 func (t Type) String() string {
@@ -50,6 +54,8 @@ func (t Type) String() string {
 		return "F4"
 	case TypeF8:
 		return "F8"
+	case TypeFL8:
+		return "FL8"
 	default:
 		return "unknown"
 	}
@@ -57,11 +63,16 @@ func (t Type) String() string {
 
 // Valid reports whether t is a known fast frame type.
 func (t Type) Valid() bool {
-	return t == TypeF4 || t == TypeF8
+	return t == TypeF4 || t == TypeF8 || t == TypeFL8
 }
 
-// AllTypes is the two fast frame types, in table order.
+// AllTypes is the two short fast frame types, in table order.
+// Detect, Decode and the original sweeps default to this list.
 var AllTypes = []Type{TypeF4, TypeF8}
+
+// LongTypes is the fast long frame list. Multi-type entry points include
+// FL8 only when the caller allows it or through this list.
+var LongTypes = []Type{TypeFL8}
 
 type syncGroup struct {
 	pos   int
@@ -108,9 +119,10 @@ func (s *spec) samples() int { return s.totalSyms * s.symSamp }
 func (s *spec) nData() int { return len(s.dataPos) }
 
 var (
-	specF4 spec
-	specF8 spec
-	specs  [3]*spec
+	specF4  spec
+	specF8  spec
+	specFL8 spec
+	specs   [4]*spec
 )
 
 func specOf(t Type) *spec {
@@ -211,14 +223,48 @@ func init() {
 		hybridMinMean: 0.365476,
 		snrBinHz:      1.5 * 62.5,
 	}
+	specFL8 = spec{
+		typ:            TypeFL8,
+		nTones:         8,
+		bitsPerSym:     3,
+		symSamp:        192,
+		toneSpace:      62.5,
+		cztDFHz:        0.625,
+		coarseHop:      32,
+		coarseCFOStep:  5.0,
+		refineTimeSpan: 32,
+		refineTimeStep: 8,
+		refineCFOSpan:  2.5,
+		refineFineSpan: 7,
+		totalSyms:      106,
+		payloadBits:    longPayloadBits,
+		crcBits:        crc24Bits,
+		infoBits:       longPayloadBits + crc24Bits,
+		motherBits:     (longPayloadBits + crc24Bits + convTailBits) * 2, // 268
+		codedBits:      270,
+		ilvS:           167,
+		idleThreshold:  0.340,
+		partialRepeat:  true,
+		syncGroups: []syncGroup{
+			{0, []int{5, 1, 7, 2, 4, 0}},
+			{51, []int{3, 6, 0, 5}},
+			{100, []int{1, 6, 3, 7, 0, 4}},
+		},
+		hybridLowest:  4,
+		hybridMinMean: 0.365476,
+		snrBinHz:      1.5 * 62.5,
+	}
 
 	fillSpecMaps(&specF4)
 	fillSpecMaps(&specF8)
-	fillF8Repeat(&specF8)
+	fillSpecMaps(&specFL8)
+	fillPartialRepeat(&specF8)
+	fillPartialRepeat(&specFL8)
 	fillPassThrough(&specF4)
 
 	specs[TypeF4] = &specF4
 	specs[TypeF8] = &specF8
+	specs[TypeFL8] = &specFL8
 }
 
 func fillSpecMaps(s *spec) {
@@ -247,7 +293,7 @@ func fillPassThrough(s *spec) {
 	}
 }
 
-func fillF8Repeat(s *spec) {
+func fillPartialRepeat(s *spec) {
 	nRep := s.codedBits - s.motherBits // 2
 	s.repeatPos = make([]int, nRep)
 	for j := 0; j < nRep; j++ {
@@ -271,8 +317,20 @@ func hannWindow(n int) []float64 {
 }
 
 func payloadSession(payload []byte) int {
-	if len(payload) < sessionBitOff+sessionBitLen {
+	return payloadSessionAt(payload, sessionBitOff)
+}
+
+func payloadSessionFor(t Type, payload []byte) int {
+	off := sessionBitOff
+	if t == TypeFL8 {
+		off = longSessionBitOff
+	}
+	return payloadSessionAt(payload, off)
+}
+
+func payloadSessionAt(payload []byte, off int) int {
+	if len(payload) < off+sessionBitLen {
 		return -1
 	}
-	return getBits(payload, sessionBitOff, sessionBitLen)
+	return getBits(payload, off, sessionBitLen)
 }
