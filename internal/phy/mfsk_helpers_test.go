@@ -131,7 +131,7 @@ func fskCtrlAddAWGN2500(samples []float64, snrDB float64, rng *rand.Rand) {
 func fskCtrlConcatLead(lead []float64, frame []float64) []float64 { return mfskConcatLead(lead, frame) }
 
 func fskCtrlGoldenShortPayload() []byte {
-	bits, err := PackFSKCtrlShort(FSKCtrlShortFrame{Type: FSKCtrlShortACK, Session: 0xA5, APP: true, SACK: 0x55, NextExp: 0x3C, Gear: 4, Length: 2})
+	bits, err := PackFSKCtrlShort(FSKCtrlShortFrame{Type: FSKCtrlShortACK, Session: 0xA5, APP: true, SACK: 0x55, NextExp: 0x3C, Gear: 6, Length: 2})
 	if err != nil {
 		panic(err)
 	}

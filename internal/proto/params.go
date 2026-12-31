@@ -50,7 +50,7 @@ const (
 	TypeMask   = 0x7f
 	RVShift    = 6    // Length byte bits 7–6: HARQ redundancy version 0–3
 	LenMask    = 0x3f // Length byte bits 5–0: on-air payload length 0–63
-	MaxGear    = 8
+	MaxGear    = 10
 	MaxRV      = 3
 	MaxUserLen = 512 // decompressed user bytes per frame (zip-bomb cap)
 	MaxBurst   = 8   // maximum data codewords in one TX burst
@@ -92,10 +92,22 @@ const (
 	DictSize   = 12371
 )
 
-// Gear describes one rung of the adaptive speed ladder.
+// Waveform markers so callers can tell gear L, 16-FSK and OFDM apart
+// without comparing bare wire codes.
+const (
+	WaveGearL    = "L"
+	WaveFSK16    = "16-FSK"
+	WaveOFDM     = "OFDM"
+	WaveReserved = "reserved"
+)
+
+// Gear describes one rung of the adaptive speed ladder. Index is the
+// permanent wire code. Label is the human-facing name and may change
+// later without renumbering.
 type Gear struct {
 	Index      int
 	Name       string
+	Label      string
 	BWHz       int
 	Mod        string
 	Rate       string
@@ -106,20 +118,24 @@ type Gear struct {
 	BitsPerCar int
 	Reserved   int // peak-reduction tones taken from the data-carrier set
 	OFDM       bool
+	Active     bool
+	Wave       string
 }
 
-// Gears is the implemented speed ladder (L, 1–8). Gear L is index 0 on the
-// wire and in TNC commands; GearLabel is the human-facing name.
+// Gears is the permanent 12-code table (wire codes 0..10). Code 4 is
+// reserved and inactive in v0.7.0. Code 11 stays reserved and is not listed.
 var Gears = []Gear{
-	{0, "Survival 16-FSK R=1/2", 500, "16-FSK", "1/2", LDPCNShort, 288, 576, 0, 4, 0, false},
-	{1, "500 Hz BPSK R=1/2", 500, "BPSK", "1/2", LDPCNShort, 288, 576, 7, 1, 0, true},
-	{2, "500 Hz QPSK R=1/2", 500, "QPSK", "1/2", LDPCNShort, 288, 576, 7, 2, 0, true},
-	{3, "2300 Hz BPSK R=1/2", 2300, "BPSK", "1/2", LDPCNLong, 576, 1152, 36, 1, 0, true},
-	{4, "2300 Hz QPSK R=1/2", 2300, "QPSK", "1/2", LDPCNLong, 576, 1152, 36, 2, 0, true},
-	{5, "2300 Hz QPSK R=3/4", 2300, "QPSK", "3/4", LDPCNLong, 576, 768, 36, 2, 0, true},
-	{6, "2300 Hz 8PSK R=3/4", 2300, "8PSK", "3/4", LDPCNLong, 576, 768, 36, 3, 0, true},
-	{7, "2300 Hz 16QAM R=3/4", 2300, "16QAM", "3/4", LDPCNLong, 576, 768, 36, 4, 0, true},
-	{8, "2300 Hz 64QAM R=3/4", 2300, "64QAM", "3/4", LDPCNLong, 576, 768, 26, 6, 10, true},
+	{Index: 0, Name: "Gear L 32-FSK R=1/4", Label: "L", BWHz: 500, Mod: "32-FSK", Rate: "1/4", LDPCN: 0, InfoBits: 288, TxBits: 1155, DataCar: 0, BitsPerCar: 5, Reserved: 0, OFDM: false, Active: true, Wave: WaveGearL},
+	{Index: 1, Name: "Survival 16-FSK R=1/2", Label: "1", BWHz: 500, Mod: "16-FSK", Rate: "1/2", LDPCN: LDPCNShort, InfoBits: 288, TxBits: 576, DataCar: 0, BitsPerCar: 4, Reserved: 0, OFDM: false, Active: true, Wave: WaveFSK16},
+	{Index: 2, Name: "500 Hz BPSK R=1/2", Label: "2", BWHz: 500, Mod: "BPSK", Rate: "1/2", LDPCN: LDPCNShort, InfoBits: 288, TxBits: 576, DataCar: 7, BitsPerCar: 1, Reserved: 0, OFDM: true, Active: true, Wave: WaveOFDM},
+	{Index: 3, Name: "500 Hz QPSK R=1/2", Label: "3", BWHz: 500, Mod: "QPSK", Rate: "1/2", LDPCN: LDPCNShort, InfoBits: 288, TxBits: 576, DataCar: 7, BitsPerCar: 2, Reserved: 0, OFDM: true, Active: true, Wave: WaveOFDM},
+	{Index: 4, Name: "reserved", Label: "reserved", BWHz: 0, Mod: "", Rate: "", LDPCN: 0, InfoBits: 0, TxBits: 0, DataCar: 0, BitsPerCar: 0, Reserved: 0, OFDM: false, Active: false, Wave: WaveReserved},
+	{Index: 5, Name: "2300 Hz BPSK R=1/2", Label: "5", BWHz: 2300, Mod: "BPSK", Rate: "1/2", LDPCN: LDPCNLong, InfoBits: 576, TxBits: 1152, DataCar: 36, BitsPerCar: 1, Reserved: 0, OFDM: true, Active: true, Wave: WaveOFDM},
+	{Index: 6, Name: "2300 Hz QPSK R=1/2", Label: "6", BWHz: 2300, Mod: "QPSK", Rate: "1/2", LDPCN: LDPCNLong, InfoBits: 576, TxBits: 1152, DataCar: 36, BitsPerCar: 2, Reserved: 0, OFDM: true, Active: true, Wave: WaveOFDM},
+	{Index: 7, Name: "2300 Hz QPSK R=3/4", Label: "7", BWHz: 2300, Mod: "QPSK", Rate: "3/4", LDPCN: LDPCNLong, InfoBits: 576, TxBits: 768, DataCar: 36, BitsPerCar: 2, Reserved: 0, OFDM: true, Active: true, Wave: WaveOFDM},
+	{Index: 8, Name: "2300 Hz 8PSK R=3/4", Label: "8", BWHz: 2300, Mod: "8PSK", Rate: "3/4", LDPCN: LDPCNLong, InfoBits: 576, TxBits: 768, DataCar: 36, BitsPerCar: 3, Reserved: 0, OFDM: true, Active: true, Wave: WaveOFDM},
+	{Index: 9, Name: "2300 Hz 16QAM R=3/4", Label: "9", BWHz: 2300, Mod: "16QAM", Rate: "3/4", LDPCN: LDPCNLong, InfoBits: 576, TxBits: 768, DataCar: 36, BitsPerCar: 4, Reserved: 0, OFDM: true, Active: true, Wave: WaveOFDM},
+	{Index: 10, Name: "2300 Hz 64QAM R=3/4", Label: "10", BWHz: 2300, Mod: "64QAM", Rate: "3/4", LDPCN: LDPCNLong, InfoBits: 576, TxBits: 768, DataCar: 26, BitsPerCar: 6, Reserved: 10, OFDM: true, Active: true, Wave: WaveOFDM},
 }
 
 // Frame types carried in data-frame headers and 32-bit control payloads.
@@ -232,10 +248,139 @@ func CtrlBodySamples(bw int) int {
 	return CtrlOFDMSymbols(bw) * SymbolLen
 }
 
-// MaxPayload is the largest on-air payload that fits in one LDPC information block
-// after the 5-byte header and 4-byte CRC-32C. Length is stored in 6 bits (0–63).
+// GearOK reports whether g is a listed wire code, including reserved 4.
+func GearOK(g int) bool {
+	return g >= 0 && g <= MaxGear && g < len(Gears)
+}
+
+// GearActive reports whether g is a transmittable wire code.
+func GearActive(g int) bool {
+	return GearOK(g) && Gears[g].Active
+}
+
+// IsGearL reports whether g is the gear L waveform (wire code 0).
+func IsGearL(g int) bool {
+	return GearOK(g) && Gears[g].Wave == WaveGearL
+}
+
+// IsFSK16 reports whether g is the 16-FSK survival waveform (wire code 1).
+func IsFSK16(g int) bool {
+	return GearOK(g) && Gears[g].Wave == WaveFSK16
+}
+
+// IsOFDMGear reports whether g is an active OFDM data gear.
+func IsOFDMGear(g int) bool {
+	return GearActive(g) && Gears[g].OFDM
+}
+
+// ActiveGears returns the active wire codes for bw in ladder order.
+// 500 Hz uses [0, 1, 2, 3]; 2300 Hz uses every active code.
+func ActiveGears(bw int) []int {
+	out := make([]int, 0, len(Gears))
+	for _, g := range Gears {
+		if !g.Active {
+			continue
+		}
+		if bw == 500 && g.Index > 3 {
+			continue
+		}
+		out = append(out, g.Index)
+	}
+	return out
+}
+
+func gearInLadder(g int, ladder []int) int {
+	for i, x := range ladder {
+		if x == g {
+			return i
+		}
+	}
+	return -1
+}
+
+// NextGear moves to the next active code and stops at the top of the ladder.
+func NextGear(g, bw int) int {
+	ladder := ActiveGears(bw)
+	if i := gearInLadder(g, ladder); i >= 0 {
+		if i+1 < len(ladder) {
+			return ladder[i+1]
+		}
+		return g
+	}
+	for _, x := range ladder {
+		if x > g {
+			return x
+		}
+	}
+	if len(ladder) == 0 {
+		return g
+	}
+	return ladder[len(ladder)-1]
+}
+
+// PrevGear moves to the previous active code and stops at the bottom.
+func PrevGear(g, bw int) int {
+	ladder := ActiveGears(bw)
+	if i := gearInLadder(g, ladder); i >= 0 {
+		if i > 0 {
+			return ladder[i-1]
+		}
+		return g
+	}
+	for i := len(ladder) - 1; i >= 0; i-- {
+		if ladder[i] < g {
+			return ladder[i]
+		}
+	}
+	if len(ladder) == 0 {
+		return g
+	}
+	return ladder[0]
+}
+
+// StepGear moves delta active steps along the ladder for bw.
+func StepGear(g, bw, delta int) int {
+	if delta > 0 {
+		for i := 0; i < delta; i++ {
+			n := NextGear(g, bw)
+			if n == g {
+				return g
+			}
+			g = n
+		}
+		return g
+	}
+	for i := 0; i < -delta; i++ {
+		n := PrevGear(g, bw)
+		if n == g {
+			return g
+		}
+		g = n
+	}
+	return g
+}
+
+// ClampGear maps an inactive or out-of-range code to the nearest active
+// code at or below it, or the lowest active code. It never returns 4.
+func ClampGear(g, bw int) int {
+	ladder := ActiveGears(bw)
+	if len(ladder) == 0 {
+		return 0
+	}
+	best := ladder[0]
+	for _, x := range ladder {
+		if x <= g {
+			best = x
+		}
+	}
+	return best
+}
+
+// MaxPayload is the largest on-air payload that fits in one information
+// block after the 5-byte header and 4-byte CRC-32C. Length is stored in
+// 6 bits (0–63). Reserved and invalid codes return 0.
 func MaxPayload(gear int) int {
-	if gear < 0 || gear > MaxGear {
+	if !GearActive(gear) {
 		return 0
 	}
 	n := Gears[gear].InfoBits/8 - HeaderLen - CRC32Size
@@ -270,44 +415,53 @@ func UnpackGearBurst(b byte) (gear, framesLeft int) {
 }
 
 // DefaultBurst is the nominal ARQ burst size for a gear before SNR/QRN fallback.
+// Wire codes 0–3 send 1 frame; 5 and 6 send 2; 7 and 8 send 4; 9 and 10 send 8.
+// Reserved 4 returns 1 and is never transmitted. Config.MaxBurst and MaxBurst
+// still cap the result at the caller.
 func DefaultBurst(gear int) int {
-	switch {
-	case gear <= 2:
+	switch gear {
+	case 0, 1, 2, 3, 4:
 		return 1
-	case gear <= 4:
+	case 5, 6:
 		return 2
-	case gear <= 6:
+	case 7, 8:
 		return 4
-	default:
+	case 9, 10:
 		return 8
+	default:
+		return 1
 	}
 }
 
 // DataOFDMSymbols returns the number of data OFDM symbols needed to carry TxBits
 // at the gear's bits-per-OFDM-symbol, including padding.
 func DataOFDMSymbols(gear int) int {
-	g := Gears[gear]
-	if !g.OFDM {
+	if !IsOFDMGear(gear) {
 		return 0
 	}
+	g := Gears[gear]
 	bps := g.DataCar * g.BitsPerCar
+	if bps <= 0 {
+		return 0
+	}
 	return (g.TxBits + bps - 1) / bps
 }
 
 // Rate34 reports whether the gear uses the punctured R=3/4 code.
 func Rate34(gear int) bool {
-	if gear < 0 || gear > MaxGear {
+	if !GearOK(gear) {
 		return false
 	}
 	return Gears[gear].Rate == "3/4"
 }
 
 // GearLabel returns the human-facing name of a speed-ladder gear.
-// Gear 0 is shown as "L" (low/granny gear). Protocol frames, bitfields,
-// gear indices, and TNC commands still encode that gear as integer 0.
+// Labels equal the wire code except that code 0 is "L" and code 4 is
+// "reserved". Labels stay separate from wire codes so a label can change
+// later without renumbering.
 func GearLabel(gear int) string {
-	if gear == 0 {
-		return "L"
+	if GearOK(gear) {
+		return Gears[gear].Label
 	}
 	return strconv.Itoa(gear)
 }

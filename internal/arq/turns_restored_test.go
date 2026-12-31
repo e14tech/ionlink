@@ -15,7 +15,7 @@ func TestSNROverwriteAndIdleACK(t *testing.T) {
 	e.setTurn(turnHolder)
 	e.snr = -13
 	before := e.recommendGear()
-	cf, ok := wireControl(ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 1, SNR: 14, Gear: 3})
+	cf, ok := wireControl(ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 1, SNR: 14, Gear: 5})
 	if !ok {
 		t.Fatal("ACK did not survive the wire")
 	}
@@ -29,7 +29,7 @@ func TestSNROverwriteAndIdleACK(t *testing.T) {
 }
 
 func TestReceiverStepDownDoesNotMutateOwnGear(t *testing.T) {
-	e := New(Config{MyCall: "B", Session: 9, StartGear: 8})
+	e := New(Config{MyCall: "B", Session: 9, StartGear: 10})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnListener)
 	e.gear, e.txGear, e.incomingG, e.snr = 8, 8, 3, 20
@@ -45,30 +45,30 @@ func TestReceiverStepDownDoesNotMutateOwnGear(t *testing.T) {
 func TestPrevBurstNDoesNotCauseEarlyReply(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	clk := func() time.Time { return now }
-	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 	rx.state, rx.session = StateConnected, 7
 	rx.setTurn(turnListener)
 	rx.rxBurstKnown = false
 	// A previous burst is received first so a leftover burst length cannot
 	// make the next reply early.
-	prev := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	prev := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 	prev.state, prev.session = StateConnected, 7
 	prev.setTurn(turnHolder)
-	prev.Write(payloadN(proto.MaxPayload(5), 1))
+	prev.Write(payloadN(proto.MaxPayload(7), 1))
 	if b0 := prev.PullTX(); len(b0) > 0 {
 		rx.PushRX(b0)
 		rx.PushRX(make([]float64, proto.SampleRate))
 		_ = rx.PullTX()
 	}
-	tx := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	tx := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 	tx.state, tx.session = StateConnected, 7
 	tx.setTurn(turnHolder)
-	tx.Write(payloadN(proto.MaxPayload(5)*4, 3))
+	tx.Write(payloadN(proto.MaxPayload(7)*4, 3))
 	b := tx.PullTX()
 	if len(b) == 0 {
 		t.Fatal("no burst")
 	}
-	fl := phy.FrameSamples(5)
+	fl := phy.FrameSamples(7)
 	rng := rand.New(rand.NewSource(42))
 	for i := proto.ChirpSamples; i < fl; i++ {
 		b[i] = rng.NormFloat64() * 0.2
@@ -144,11 +144,11 @@ func TestDISCClearsQueuedTX(t *testing.T) {
 }
 
 func TestOVEROnHolderDoesNotChangeGear(t *testing.T) {
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 9})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, Session: 9})
 	b.state, b.session, b.gear, b.txGear = StateConnected, 9, 5, 5
 	b.setTurn(turnHolder)
 	b.turnN = 0
-	cf, ok := wireControl(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 0, Gear: 2})
+	cf, ok := wireControl(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 0, Gear: 3})
 	if !ok {
 		t.Fatal("OVER did not decode")
 	}
@@ -160,7 +160,7 @@ func TestOVEROnHolderDoesNotChangeGear(t *testing.T) {
 
 func TestACKOVERAndSTATUSSurviveWire(t *testing.T) {
 	for _, ty := range []byte{proto.FrameACKOVER, proto.FrameSTATUS, proto.FrameOVER} {
-		in := ctrlFrame{Type: ty, Session: 9, Seq: 17, SNR: 6, Gear: 3}
+		in := ctrlFrame{Type: ty, Session: 9, Seq: 17, SNR: 6, Gear: 5}
 		out, ok := wireControl(in)
 		if !ok {
 			t.Fatalf("type 0x%02x did not decode", ty)
@@ -200,7 +200,7 @@ func TestGear3FrameOnHigherReceiver(t *testing.T) {
 	for _, sit := range []int{4, 5, 8} {
 		now := time.Unix(1000, 0)
 		clk := func() time.Time { return now }
-		tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 3, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+		tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 		rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: sit, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 		tx.state, rx.state = StateConnected, StateConnected
 		tx.setTurn(turnHolder)
@@ -208,7 +208,7 @@ func TestGear3FrameOnHigherReceiver(t *testing.T) {
 		tx.session, rx.session = 7, 7
 		rx.ForceGear(sit)
 		pay := payloadN(40, byte(sit))
-		tx.ForceGear(3)
+		tx.ForceGear(5)
 		tx.Write(pay)
 		burst := tx.PullTX()
 		if len(burst) == 0 {
@@ -238,13 +238,13 @@ func TestGear3FrameOnHigherReceiver(t *testing.T) {
 }
 
 func TestOVERGearBeatsOldPoll(t *testing.T) {
-	e := New(Config{MyCall: "B", Session: 9, StartGear: 3, NoCompress: true})
+	e := New(Config{MyCall: "B", Session: 9, StartGear: 5, NoCompress: true})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnListener)
 	e.turnN = 0
 	e.pollGear = 3
 	e.Write(payloadN(20, 5))
-	cf, ok := wireControl(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 4})
+	cf, ok := wireControl(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 6})
 	if !ok {
 		t.Fatal("OVER did not decode")
 	}

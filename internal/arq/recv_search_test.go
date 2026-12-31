@@ -85,7 +85,7 @@ func TestSilentTailKeepsLongerFrame(t *testing.T) {
 			now := time.Unix(1000, 0)
 			rx := searchListener(&now, rg)
 			p := randBytes(5, 20)
-			f := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, Gear: 3}, p)
+			f := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, Gear: 5}, p)
 			audio := make([]float64, lead+2*len(f)+gap+24000)
 			copy(audio[lead:], f)
 			clear(audio[lead+phy.FrameSamples(rg) : lead+len(f)])
@@ -93,7 +93,7 @@ func TestSilentTailKeepsLongerFrame(t *testing.T) {
 			locked := false
 			got := searchFeed(rx, &now, audio, 1e-4, func() {
 				at := int(rx.rxSamples) - lead
-				if at < phy.FrameSamples(rg) || at >= phy.FrameSamples(3) {
+				if at < phy.FrameSamples(rg) || at >= phy.FrameSamples(5) {
 					return
 				}
 				// The cut before the chirp is allowed, the chirp itself must still be there.
@@ -121,9 +121,9 @@ func TestReleasedWeakLockNotTakenAgain(t *testing.T) {
 		t.Run(fmt.Sprintf("chirp %.2f noise %.2f", c.chirp, c.noise), func(t *testing.T) {
 			now := time.Unix(1000, 0)
 			rx := searchListener(&now, 3)
-			p := randBytes(5, proto.MaxPayload(3))
-			fs := phy.FrameSamples(3)
-			f := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, Gear: 3}, p)
+			p := randBytes(5, proto.MaxPayload(5))
+			fs := phy.FrameSamples(5)
+			f := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, Gear: 5}, p)
 			level := levelOf(f[:proto.ChirpSamples])
 			audio := make([]float64, lead+2*fs+24000)
 			copy(audio[lead:], syncx.PreambleBW(level*c.chirp, 2300))
@@ -147,7 +147,7 @@ func TestReleasedWeakLockNotTakenAgain(t *testing.T) {
 // before all of it has arrived. ITU good is only a fixed notch on clips this
 // short (the fading simulator freezes it), so only ITU poor really moves.
 func TestOVERHeardInFading(t *testing.T) {
-	over := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3})
+	over := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 5})
 	for _, ch := range []string{"good", "poor"} {
 		for _, snr := range []float64{-2, 4} {
 			t.Run(fmt.Sprintf("ITU %s %+.0f dB", ch, snr), func(t *testing.T) {
@@ -171,7 +171,7 @@ func TestOVERHeardInFading(t *testing.T) {
 // A slow-FSK OVER has no chirp. Fails if a connected listener does not take
 // the turn when that OVER arrives in noise.
 func TestOVERHeardInNoise(t *testing.T) {
-	over := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3})
+	over := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 5})
 	noise := levelOf(over) * math.Sqrt(2.4/math.Pow(10, -2.0/10))
 	now := time.Unix(1000, 0)
 	rx := searchListener(&now, 3)
@@ -186,18 +186,18 @@ func TestOVERHeardInNoise(t *testing.T) {
 // takes it and throws the data frame away.
 func TestWrongControlDoesNotEatData(t *testing.T) {
 	for _, bad := range []ctrlFrame{
-		{Type: proto.FrameACK, Session: 71, Seq: 2, Gear: 3},
-		{Type: proto.FrameCONNECT, Session: 9, Gear: 3},
+		{Type: proto.FrameACK, Session: 71, Seq: 2, Gear: 5},
+		{Type: proto.FrameCONNECT, Session: 9, Gear: 5},
 	} {
 		for _, bw := range []int{500, 2300} {
 			t.Run(fmt.Sprintf("type %#x session %d, %d Hz", bad.Type, bad.Session, bw), func(t *testing.T) {
 				now := time.Unix(1000, 0)
-				rx := New(Config{MyCall: "KE0BBB", Bandwidth: bw, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
+				rx := New(Config{MyCall: "KE0BBB", Bandwidth: bw, Listen: true, StartGear: 5, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
 				rx.state, rx.session = StateConnected, 9
 				rx.gear, rx.txGear = 1, 1
 				rx.setTurn(turnListener)
 				p := randBytes(5, 20)
-				f := phy.EncodeDataFrame(0, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
+				f := phy.EncodeDataFrame(1, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
 				ctl := encodeCtrlPCM(bad)
 				if cf, ok := decodeCtrlPCM(ctl); !ok || cf.Session != bad.Session || cf.Type != bad.Type {
 					t.Fatalf("control frame not readable (ok %v), so this tests nothing", ok)
@@ -217,17 +217,17 @@ func TestWrongControlDoesNotEatData(t *testing.T) {
 // Many gear 3 frames are lost to this fading even alone, so the burst after
 // gear 0 is compared with the same burst without gear 0.
 func TestGear3BurstAfterGear0InFading(t *testing.T) {
-	nb := proto.DefaultBurst(3)
+	nb := proto.DefaultBurst(5)
 	after, alone := 0, 0
 	for seed := int64(1); seed <= 2; seed++ {
-		p0 := randBytes(seed, proto.MaxPayload(0))
-		x := phy.EncodeDataFrame(0, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p0)
+		p0 := randBytes(seed, proto.MaxPayload(1))
+		x := phy.EncodeDataFrame(1, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p0)
 		x = append(x, make([]float64, 5*proto.SampleRate)...)
 		off := len(x)
 		pays := make([][]byte, nb)
 		for j := range pays {
-			pays[j] = randBytes(1000*seed+int64(j), proto.MaxPayload(3))
-			x = append(x, phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: byte(2 + j), Gear: 3, FramesLeft: byte(nb - 1 - j)}, pays[j])...)
+			pays[j] = randBytes(1000*seed+int64(j), proto.MaxPayload(5))
+			x = append(x, phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: byte(2 + j), Gear: 5, FramesLeft: byte(nb - 1 - j)}, pays[j])...)
 		}
 		only := append(make([]float64, off), x[off:]...)
 		for _, clip := range [][]float64{x, only} {

@@ -10,7 +10,7 @@ import (
 )
 
 func TestTrainCFOSignAndRange(t *testing.T) {
-	for _, gear := range []int{1, 4} {
+	for _, gear := range []int{2, 6} {
 		frame := EncodeDataFrame(gear, DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}, []byte("train-cfo"))
 		body := frame[proto.ChirpSamples:]
 		mode := ModeForGear(gear)
@@ -29,7 +29,7 @@ func TestTrainCFOSignAndRange(t *testing.T) {
 
 func TestTrainCFOBeatsFineCFOOnRoomEcho(t *testing.T) {
 	payload := []byte("echo-cfo")
-	frame := EncodeDataFrame(1, DataHeader{Type: proto.FrameDATA, Session: 2, Seq: 1}, payload)
+	frame := EncodeDataFrame(2, DataHeader{Type: proto.FrameDATA, Session: 2, Seq: 1}, payload)
 	const want = 4.0
 	var trainSSE, fineSSE float64
 	seeds := []int64{3, 5, 7, 11, 13, 17, 19, 23}

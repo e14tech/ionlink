@@ -57,7 +57,7 @@ func TestTNCCommandAndDataPorts(t *testing.T) {
 	if got := send("LISTEN ON"); got != "OK" {
 		t.Fatalf("LISTEN %q", got)
 	}
-	if got := send("GEAR"); got != "GEAR 3" {
+	if got := send("GEAR"); got != "GEAR 5" {
 		t.Fatalf("GEAR %q", got)
 	}
 
@@ -86,8 +86,8 @@ func TestTNCCommandAndDataPorts(t *testing.T) {
 }
 
 func TestTNCTCPLoopbackTransfer(t *testing.T) {
-	a := arq.New(arq.Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: 8})
-	b := arq.New(arq.Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: 8})
+	a := arq.New(arq.Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 8})
+	b := arq.New(arq.Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 8})
 	sa, err := Listen(8300, 8301, a)
 	if err != nil {
 		t.Fatal(err)

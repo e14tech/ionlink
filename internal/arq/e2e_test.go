@@ -10,8 +10,8 @@ import (
 )
 
 func TestE2EAdaptiveQRNQSB(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 24, Session: 9})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 24, Session: 9})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 24, Session: 9})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 24, Session: 9})
 	a.Connect("KE0AAA", "KE0BBB")
 
 	payload := bytes.Repeat([]byte("IonLink-HF-ARQ-"), 40) // 600 bytes
@@ -109,8 +109,8 @@ func TestE2EHARQChaseRecovery(t *testing.T) {
 
 func runHARQScenario(t *testing.T, payload []byte, base int64) (bool, int, string) {
 	t.Helper()
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 16, Session: 7})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 16, Session: 7})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 16, Session: 7})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 16, Session: 7})
 	// Keep the retry on gear 4 so the second copy can Chase-combine with the first.
 	holdSNR(a, 12)
 	holdSNR(b, 12)
@@ -132,7 +132,7 @@ func runHARQScenario(t *testing.T, payload []byte, base int64) (bool, int, strin
 			// Channel noise at 3 dB now either decodes alone or fails both
 			// copies without combining. Use a pair that fails alone and
 			// recovers only after Chase combining, still on gear 4.
-			if wrote && len(tx) == phy.FrameSamples(4) {
+			if wrote && len(tx) == phy.FrameSamples(6) {
 				dataSeen++
 				if dataSeen <= 2 {
 					if pair[0] == nil {

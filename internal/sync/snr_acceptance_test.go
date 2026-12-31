@@ -188,7 +188,7 @@ func snrRunLevelCase(t *testing.T, id string, bw int, double bool, gear int, chN
 
 func snrRunBurstCase(t *testing.T, id string, bw int, chName string, levels []float64, trials int) {
 	t.Helper()
-	gear := 3
+	gear := 5
 	if bw == 500 {
 		gear = 1
 	}

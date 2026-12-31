@@ -296,7 +296,7 @@ func TestSpec03OldOverAndOldData(t *testing.T) {
 		recv = 0
 	}
 	beforeTurn, beforeN := l.e[recv].turn, l.e[recv].turnN
-	old := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 3})
+	old := encodeCtrlPCM(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 5})
 	l.e[recv].PushRX(old)
 	runChecked(t, l, 0.5)
 	if l.e[recv].turn != beforeTurn || l.e[recv].turnN != beforeN {
@@ -304,7 +304,7 @@ func TestSpec03OldOverAndOldData(t *testing.T) {
 	}
 	// Next handoff may wait for a 5.12 s control frame before entering turnHanding.
 	waitUntil(t, l, 20, func() bool { return l.e[0].turn == turnHanding || l.e[1].turn == turnHanding })
-	stale := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 0}, payloadN(8, 9))
+	stale := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 0}, payloadN(8, 9))
 	listener := 1
 	if l.e[0].turn == turnListener || l.e[0].turn == turnHanding {
 		listener = 0
@@ -325,8 +325,8 @@ func TestSpec03OldOverAndOldData(t *testing.T) {
 // Fails if STATUS is not the first control the old holder hears after two missed gear-5 bursts.
 func TestSpec04MissedNewHolderDataThenStatus(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(5)
-	l.e[1].ForceGear(5)
+	l.e[0].ForceGear(7)
+	l.e[1].ForceGear(7)
 	pay := payloadN(70, 5)
 	l.e[1].Write(pay)
 	setup := len(l.sent)
@@ -367,7 +367,7 @@ func TestSpec04MissedNewHolderDataThenStatus(t *testing.T) {
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnHolder)
 	e.turnN = 1
-	e.ForceGear(1)
+	e.ForceGear(2)
 	e.Write(payloadN(20, 4))
 	_ = e.PullTX()
 	e.NoteTXDone()
@@ -375,7 +375,7 @@ func TestSpec04MissedNewHolderDataThenStatus(t *testing.T) {
 	if e.Gear() != 1 {
 		t.Fatalf("gear after 1st try = %d, want 1", e.Gear())
 	}
-	e.handleOVER(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 5})
+	e.handleOVER(ctrlFrame{Type: proto.FrameOVER, Session: 9, Seq: 1, Gear: 7})
 	if e.Gear() != 0 {
 		t.Fatalf("gear after repeated OVER on gear 1 = %d, want 0 (must step down, not adopt OVER gear)", e.Gear())
 	}
@@ -390,7 +390,7 @@ func TestSpec04MissedNewHolderDataThenStatus(t *testing.T) {
 // T13: fails if the last ACK is lost and the next data burst is re-cut, or if gear 0 was never named.
 func TestSpec05Gear3ToGear0NoRecutIfLastAckLost(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(3)
+	l.e[0].ForceGear(5)
 	// SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 	holdSNR(l.e[1], -14)
 	l.hear = noisyHear(1, -14, 5)
@@ -441,15 +441,15 @@ func TestSpec05Gear3ToGear0NoRecutIfLastAckLost(t *testing.T) {
 // T12/T13: fails if STATUS answers are not dropped or no re-cut follows.
 func TestSpec06StatusAnswerLostWithRecut(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(4)
-	pay := payloadN(proto.MaxPayload(4)*2, 6)
+	l.e[0].ForceGear(6)
+	pay := payloadN(proto.MaxPayload(6)*2, 6)
 	l.e[0].Write(pay)
 	spoiled := false
 	l.spoil = func(from int, pcm []float64) []float64 {
 		if from != 0 || spoiled || gearFromAudio(pcm) < 0 {
 			return pcm
 		}
-		one := phy.FrameSamples(4)
+		one := phy.FrameSamples(6)
 		if len(pcm) < 2*one {
 			return pcm
 		}
@@ -512,7 +512,7 @@ func TestSpec06StatusAnswerLostWithRecut(t *testing.T) {
 // T12: fails if fewer than two bursts are dropped or STATUS is not sent.
 func TestSpec07WholeBurstMissedStatusGear1(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(4)
+	l.e[0].ForceGear(6)
 	// SNR is forced because estimateSNR (internal/sync/chirp.go) reads control frames about 8-17 dB high; remove once that is fixed.
 	holdSNR(l.e[1], -8)
 	pay := payloadN(90, 7)
@@ -593,7 +593,7 @@ func TestSpec08EndlessNAKHighSNREnds(t *testing.T) {
 			low = l.e[0].gear
 		}
 		if bursts > 0 && l.e[0].awaitAck {
-			nak := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, Gear: 2, SNR: 20})
+			nak := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, Gear: 3, SNR: 20})
 			l.e[0].PushRX(nak)
 		}
 		return low < 3 && l.e[0].State() != StateConnected
@@ -645,8 +645,8 @@ func TestSpec09OnlyRepliesLostNoRecut(t *testing.T) {
 // T8: fails if real noise never drives the air gear to 0.
 func TestSpec10StartGear8OnGear0Channel(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(8)
-	l.e[1].ForceGear(8)
+	l.e[0].ForceGear(10)
+	l.e[1].ForceGear(10)
 	// -12 dB is a real gear 0 channel (standalone phy decodes gear 0 20/20
 	// and gears 1-3 0/20). Require a gear 0 burst on the air within the 150 s
 	// silence limit, and exact delivery of the 40-byte payload.
@@ -675,13 +675,13 @@ func TestSpec10StartGear8OnGear0Channel(t *testing.T) {
 // T13: fails if no re-cut happens or the gear never climbs back on the air.
 func TestSpec11RecutThenClimbBack(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(4)
+	l.e[0].ForceGear(6)
 	pay := payloadN(200, 11)
 	l.e[0].Write(pay)
 	l.hear = noisyHear(1, -16, 11)
 	waitUntil(t, l, 50, func() bool {
 		for _, pcm := range dataBursts(l, 0) {
-			if g := gearFromAudio(pcm); g >= 0 && g <= 2 {
+			if g := gearFromAudio(pcm); g >= 0 && g <= 3 {
 				return true
 			}
 		}
@@ -689,7 +689,7 @@ func TestSpec11RecutThenClimbBack(t *testing.T) {
 	})
 	low := false
 	for _, pcm := range dataBursts(l, 0) {
-		if g := gearFromAudio(pcm); g >= 0 && g <= 2 {
+		if g := gearFromAudio(pcm); g >= 0 && g <= 3 {
 			low = true
 		}
 	}
@@ -761,8 +761,8 @@ func TestSpec12EachNamesOwnMeasurement(t *testing.T) {
 // T5: listener 11 min with polls still arriving; silent peer ends at 270 s.
 func TestSpec13IdleHourAndIdleLimit(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(8)
-	l.e[1].ForceGear(8)
+	l.e[0].ForceGear(10)
+	l.e[1].ForceGear(10)
 	g := -1
 	waitUntil(t, l, 8, func() bool {
 		for _, pcm := range dataBursts(l, 0) {
@@ -1015,7 +1015,7 @@ func hasCount(lines []string) bool {
 // T18: fails if the turn never wraps, or CONNECT is answered after data.
 func TestSpec16TurnWrapAndRepeatedCONNECT(t *testing.T) {
 	l := specLink(t)
-	cf, ok := wireControl(ctrlFrame{Type: proto.FrameCONNECT, Session: 9, Gear: 3})
+	cf, ok := wireControl(ctrlFrame{Type: proto.FrameCONNECT, Session: 9, Gear: 5})
 	if !ok {
 		t.Fatal("CONNECT did not decode")
 	}
@@ -1061,7 +1061,7 @@ func TestSpec17NAKCancelledByOverOrStatus(t *testing.T) {
 		if typ == proto.FrameSTATUS {
 			seq = 0
 		}
-		in, ok := wireControl(ctrlFrame{Type: typ, Session: 9, Seq: seq, Gear: 3})
+		in, ok := wireControl(ctrlFrame{Type: typ, Session: 9, Seq: seq, Gear: 5})
 		if !ok {
 			t.Fatal("control did not decode")
 		}
@@ -1079,7 +1079,7 @@ func TestSpec17NAKCancelledByOverOrStatus(t *testing.T) {
 // T12/T13: fails if no gap is held, STATUS is not sent, or the air gear is not 2.
 func TestSpec18HoldBehindGapDrop4To2(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(4)
+	l.e[0].ForceGear(6)
 	pay := payloadN(180, 18)
 	l.e[0].Write(pay)
 	spoiled := false
@@ -1087,7 +1087,7 @@ func TestSpec18HoldBehindGapDrop4To2(t *testing.T) {
 		if from != 0 || spoiled || gearFromAudio(pcm) < 0 {
 			return pcm
 		}
-		one := phy.FrameSamples(4)
+		one := phy.FrameSamples(6)
 		if len(pcm) < 2*one {
 			return pcm
 		}
@@ -1147,14 +1147,14 @@ func TestSpec19CompressibleDropToGear0to2OneFrame(t *testing.T) {
 
 func TestSpec20FirstNAKGear1FollowedAtOnce(t *testing.T) {
 	// Fails if the first NAK naming gear 1 is not followed at once.
-	e := New(Config{MyCall: "A", Session: 9, StartGear: 3, NoCompress: true})
+	e := New(Config{MyCall: "A", Session: 9, StartGear: 5, NoCompress: true})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnHolder)
 	e.gear, e.txGear = 3, 3
 	e.Write(payloadN(40, 20))
 	e.fillBurst()
 	e.awaitAck = true
-	nak, ok := wireControl(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: e.burst[0].seq, Gear: 1, SNR: -8})
+	nak, ok := wireControl(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: e.burst[0].seq, Gear: 2, SNR: -8})
 	if !ok {
 		t.Fatal("NAK did not decode")
 	}
@@ -1168,16 +1168,16 @@ func TestSpec20FirstNAKGear1FollowedAtOnce(t *testing.T) {
 func TestSpec21LeftoverListenerFrameNotDecodedLater(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clk := func() time.Time { return now }
-	tx := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
-	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	tx := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 	tx.state, rx.state = StateConnected, StateConnected
 	tx.setTurn(turnHolder)
 	rx.setTurn(turnListener)
 	tx.session, rx.session = 7, 7
-	pay := payloadN(proto.MaxPayload(5)*2, 21)
+	pay := payloadN(proto.MaxPayload(7)*2, 21)
 	tx.Write(pay)
 	burst := tx.PullTX()
-	one := phy.FrameSamples(5)
+	one := phy.FrameSamples(7)
 	if len(burst) < 2*one {
 		t.Fatal("expected two frames")
 	}
@@ -1281,7 +1281,7 @@ func TestSpec23DeepFadeThenNewDataUsesPollGear(t *testing.T) {
 	if l.e[1].turn == turnHolder {
 		holder = 1
 	}
-	l.e[holder].ForceGear(8)
+	l.e[holder].ForceGear(10)
 	answerer := 1 - holder
 	l.hear = noisyHear(0, -12, 23)
 	// IdleStatusPeriodMs is 75 s (was 20 s).
@@ -1311,8 +1311,8 @@ func TestSpec23DeepFadeThenNewDataUsesPollGear(t *testing.T) {
 	if named < 0 {
 		t.Fatal("no poll answer after the fade")
 	}
-	if named > 2 {
-		t.Fatalf("poll answer named gear %d, want 2 or lower", named)
+	if named > 3 {
+		t.Fatalf("poll answer named gear %d, want 3 or lower", named)
 	}
 	pay := payloadN(20, 23)
 	l.e[holder].Write(pay)
@@ -1333,7 +1333,7 @@ func TestSpec23DeepFadeThenNewDataUsesPollGear(t *testing.T) {
 }
 
 func TestSpec24BadDataDoesNotChangeReceiverGear(t *testing.T) {
-	e := New(Config{MyCall: "B", Session: 9, StartGear: 8})
+	e := New(Config{MyCall: "B", Session: 9, StartGear: 10})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnListener)
 	e.gear, e.txGear, e.incomingG = 8, 8, 3
@@ -1414,13 +1414,13 @@ func TestFalseLocksPauseWaitAtMost20s(t *testing.T) {
 // T15: real sender, lost NAK, second copy combines. Fails if either copy alone would have been enough, or bytes never arrive.
 func TestSoftCombineGear5LostNAK(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(5)
-	l.e[1].ForceGear(5)
-	pay := payloadN(proto.MaxPayload(5)*2, 5)
+	l.e[0].ForceGear(7)
+	l.e[1].ForceGear(7)
+	pay := payloadN(proto.MaxPayload(7)*2, 5)
 	l.e[0].Write(pay)
 	copies := 0
 	nakLost := false
-	one := phy.FrameSamples(5)
+	one := phy.FrameSamples(7)
 	// Impair only frame 2 of each gear 5 burst with independent noise so frame 1
 	// decodes (triggering a real NAK per spec line 138) while frame 2 fails alone
 	// on each copy and recovers via HARQ soft combining.
@@ -1466,9 +1466,9 @@ func TestSoftCombineGear5LostNAK(t *testing.T) {
 // Fails if a whole repeated burst with its first frame lost does not deliver exact bytes.
 func TestRepeatedBurstFirstFrameLost(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(5)
-	l.e[1].ForceGear(5)
-	pay := payloadN(proto.MaxPayload(5)*2, 6)
+	l.e[0].ForceGear(7)
+	l.e[1].ForceGear(7)
+	pay := payloadN(proto.MaxPayload(7)*2, 6)
 	l.e[0].Write(pay)
 	acks := 0
 	l.drop = func(k, n int) bool {
@@ -1487,7 +1487,7 @@ func TestRepeatedBurstFirstFrameLost(t *testing.T) {
 		if repeats != 2 {
 			return pcm
 		}
-		one := phy.FrameSamples(5)
+		one := phy.FrameSamples(7)
 		out := append([]float64(nil), pcm...)
 		if len(out) > one {
 			for i := 0; i < one; i++ {
@@ -1661,15 +1661,15 @@ func TestHangupAfterGapFills(t *testing.T) {
 	l := specLink(t)
 	var lines []string
 	l.e[0].cfg.OnEvent = func(ev Event) { lines = append(lines, ev.Line) }
-	pay := payloadN(proto.MaxPayload(3)*2, 4)
-	l.e[0].ForceGear(3)
+	pay := payloadN(proto.MaxPayload(5)*2, 4)
+	l.e[0].ForceGear(5)
 	l.e[0].Write(pay)
 	spoiled := false
 	l.spoil = func(from int, pcm []float64) []float64 {
 		if from != 0 || spoiled || gearFromAudio(pcm) != 3 {
 			return pcm
 		}
-		one := phy.FrameSamples(3)
+		one := phy.FrameSamples(5)
 		if len(pcm) < 2*one {
 			return pcm
 		}
@@ -1740,12 +1740,12 @@ func TestTwoHandoffsEachWayWithStatus(t *testing.T) {
 }
 
 func TestTimingReplyAfterBurstEnd(t *testing.T) {
-	for gear := 0; gear <= 8; gear++ {
+	for _, gear := range []int{1, 2, 3, 5, 6, 7, 8, 9, 10} {
 		now := time.Unix(1_700_000_000, 0)
 		clk := func() time.Time { return now }
 		n := proto.DefaultBurst(gear)
 		bw := 2300
-		if gear <= 2 {
+		if gear <= 3 {
 			bw = 500
 		}
 		tx := New(Config{MyCall: "KE0AAA", Bandwidth: bw, Listen: true, StartGear: gear, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
@@ -1828,15 +1828,15 @@ func TestTimingFirstFrameLockFails(t *testing.T) {
 
 func TestTimingLostNAKRepeatsWholeBurst(t *testing.T) {
 	l := specLink(t)
-	l.e[0].ForceGear(5)
-	pay := payloadN(proto.MaxPayload(5)*2, 1)
+	l.e[0].ForceGear(7)
+	pay := payloadN(proto.MaxPayload(7)*2, 1)
 	l.e[0].Write(pay)
 	spoiled := false
 	l.spoil = func(from int, pcm []float64) []float64 {
 		if from != 0 || spoiled || gearFromAudio(pcm) < 0 {
 			return pcm
 		}
-		one := phy.FrameSamples(5)
+		one := phy.FrameSamples(7)
 		if len(pcm) < 2*one {
 			return pcm
 		}
@@ -1869,11 +1869,11 @@ func TestTimingLostNAKRepeatsWholeBurst(t *testing.T) {
 }
 
 func TestGear8SendsEightFrames(t *testing.T) {
-	e := New(Config{MyCall: "A", Session: 9, StartGear: 8, NoCompress: true, IdleLimit: -1})
+	e := New(Config{MyCall: "A", Session: 9, StartGear: 10, NoCompress: true, IdleLimit: -1})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnHolder)
 	e.gear, e.txGear = 8, 8
-	e.Write(payloadN(proto.MaxPayload(8)*8, 8))
+	e.Write(payloadN(proto.MaxPayload(10)*8, 8))
 	e.maybeSendData()
 	if e.LastBurst != 8 {
 		t.Fatalf("LastBurst %d, want 8", e.LastBurst)

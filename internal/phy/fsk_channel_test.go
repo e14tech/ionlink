@@ -24,7 +24,7 @@ func TestControlOFDMTimingAndGear0Orthogonal(t *testing.T) {
 }
 
 func TestControlDecodeRoomEchoAndHFMultipath(t *testing.T) {
-	in := ControlFrame{Type: proto.FrameCONNECT, Session: 21, Seq: 0, SNR: 4, Gear: 3}
+	in := ControlFrame{Type: proto.FrameCONNECT, Session: 21, Seq: 0, SNR: 4, Gear: 5}
 	clean := EncodeControl(in)
 
 	room := channel.ApplyAcoustic(clean, channel.RoomEchoes(), 8, 12, 40, 7)
@@ -47,13 +47,13 @@ func TestControlDecodeRoomEchoAndHFMultipath(t *testing.T) {
 
 func TestGear0DecodeRoomEcho(t *testing.T) {
 	payload := []byte("gear0-room")
-	frame := EncodeDataFrame(0, DataHeader{Type: proto.FrameDATA, Session: 2, Seq: 1}, payload)
+	frame := EncodeDataFrame(1, DataHeader{Type: proto.FrameDATA, Session: 2, Seq: 1}, payload)
 	impaired := channel.ApplyAcoustic(frame, channel.RoomEchoes(), 10, 8, 30, 9)
 	r := sync.Detect(impaired, 0.12)
 	if !r.Found {
 		t.Fatal("gear 0 preamble")
 	}
-	need := FrameSamples(0)
+	need := FrameSamples(1)
 	ok := false
 	for _, d := range []int{0, -8, 8, -16, 16, -32, 32, -48, 48, -64, 64} {
 		off := r.Offset + d
@@ -64,7 +64,7 @@ func TestGear0DecodeRoomEcho(t *testing.T) {
 		if r.CFOHz > 0.5 || r.CFOHz < -0.5 {
 			aligned = sync.ApplyCFOCorrection(impaired, r.CFOHz)[off:]
 		}
-		dec := DecodeDataFrame(aligned[:need], 0, nil)
+		dec := DecodeDataFrame(aligned[:need], 1, nil)
 		if dec.OK && string(dec.Payload) == string(payload) {
 			ok = true
 			break

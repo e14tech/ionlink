@@ -17,7 +17,7 @@ func TestGear8CIRMultipathModerate(t *testing.T) {
 		var harq fec.HARQBuffer
 		hit := false
 		for rv := 0; rv <= proto.MaxRV; rv++ {
-			frame := EncodeDataFrame(8, DataHeader{Type: proto.FrameDATA, Session: 2, Seq: byte(seed), RV: byte(rv)}, payload)
+			frame := EncodeDataFrame(10, DataHeader{Type: proto.FrameDATA, Session: 2, Seq: byte(seed), RV: byte(rv)}, payload)
 			impaired := channel.Apply(frame, channel.Config{ITU: "moderate", SNRDb: 30, Seed: seed + int64(rv)*11})
 			dec := decodeGear8Search(impaired)
 			if dec.OK && string(dec.Payload) == string(payload) {
@@ -47,13 +47,13 @@ func TestGear4ITUModerateTimingSearch(t *testing.T) {
 	payload := []byte("g4-mod")
 	ok := 0
 	for seed := int64(1); seed <= 6; seed++ {
-		frame := EncodeDataFrame(4, DataHeader{Type: proto.FrameDATA, Session: 3, Seq: byte(seed)}, payload)
+		frame := EncodeDataFrame(6, DataHeader{Type: proto.FrameDATA, Session: 3, Seq: byte(seed)}, payload)
 		impaired := channel.Apply(append(frame, make([]float64, 64)...), channel.Config{ITU: "moderate", SNRDb: 18, Seed: seed})
 		r := sync.Detect(impaired, 0.10)
 		if !r.Found {
 			continue
 		}
-		need := FrameSamples(4)
+		need := FrameSamples(6)
 		for _, d := range []int{0, -4, 4, -8, 8, -12, 12, -16, 16, -24, 24} {
 			off := r.Offset + d
 			if off < 0 || off+need > len(impaired) {
@@ -66,7 +66,7 @@ func TestGear4ITUModerateTimingSearch(t *testing.T) {
 			if off+need > len(aligned) {
 				continue
 			}
-			dec := DecodeDataFrame(aligned[off:off+need], 4, nil)
+			dec := DecodeDataFrame(aligned[off:off+need], 6, nil)
 			if dec.OK && string(dec.Payload) == string(payload) {
 				ok++
 				break
@@ -80,7 +80,7 @@ func TestGear4ITUModerateTimingSearch(t *testing.T) {
 
 func TestOFDMDecodeAt3HzCFO(t *testing.T) {
 	payload := []byte("ofdm-3hz")
-	for _, gear := range []int{2, 4, 7, 8} {
+	for _, gear := range []int{3, 6, 9, 10} {
 		frame := EncodeDataFrame(gear, DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}, payload)
 		shifted := channel.Apply(frame, channel.Config{CFOHz: 3, NoAWGN: true, Seed: 4})
 		dec := DecodeDataFrame(shifted, gear, nil)

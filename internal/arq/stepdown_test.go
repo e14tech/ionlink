@@ -12,8 +12,8 @@ import (
 // drops the link from 63-byte to 27-byte frames, so the sender re-cuts bytes
 // the receiver had already held at the old size.
 func TestStepDownAfterSelectiveACK(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: 16, Session: 9, NoCompress: true})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: 16, Session: 9, NoCompress: true})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 16, Session: 9, NoCompress: true})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 16, Session: 9, NoCompress: true})
 	a.Connect("KE0AAA", "KE0BBB")
 	b.PushRX(a.PullTX())
 	a.PushRX(b.PullTX())

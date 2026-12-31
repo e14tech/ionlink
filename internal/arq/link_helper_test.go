@@ -11,7 +11,7 @@ import (
 // liveEngine is one station with a shared simulated clock.
 func liveEngine(now *time.Time, call string, sess byte, lines *[]string) *Engine {
 	return New(Config{
-		MyCall: call, Bandwidth: 2300, Listen: true, StartGear: 3, NoCompress: true,
+		MyCall: call, Bandwidth: 2300, Listen: true, StartGear: 5, NoCompress: true,
 		LiveTiming: true, Session: sess,
 		Now: func() time.Time { return *now },
 		OnEvent: func(ev Event) {
@@ -141,7 +141,17 @@ func holdSNR(e *Engine, snr float64) {
 }
 
 func gearFromAudio(pcm []float64) int {
-	for g := 0; g <= proto.MaxGear; g++ {
+	if len(pcm) >= phy.GearLSamples {
+		for _, d := range phy.DetectGearL(pcm) {
+			if res, err := phy.DecodeAtGearL(pcm, d); err == nil && !res.Reserved {
+				return 0
+			}
+		}
+	}
+	for _, g := range proto.ActiveGears(2300) {
+		if proto.IsGearL(g) {
+			continue
+		}
 		n := phy.FrameSamples(g)
 		if len(pcm) < n {
 			continue

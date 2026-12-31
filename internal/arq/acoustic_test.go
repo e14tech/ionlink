@@ -14,7 +14,7 @@ import (
 )
 
 func TestLivePullTXWaitsForReplyWindow(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 3, ReplyWait: 400 * time.Millisecond})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 3, ReplyWait: 400 * time.Millisecond})
 	a.Connect("KE0AAA", "KE0BBB")
 	first := a.PullTX()
 	if len(first) == 0 {
@@ -41,7 +41,7 @@ func TestSNREmittedOnceWhileStreamingFrame(t *testing.T) {
 	eng.gear, eng.txGear = 3, 3
 	eng.setTurn(turnListener)
 	// Slow FSK CONNECT has no chirp. SNR is measured on the data chirp.
-	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 8, Seq: 1}, []byte("snr-once"))
+	frame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 8, Seq: 1}, []byte("snr-once"))
 	wav := append(make([]float64, 1440), frame...)
 	rng := rand.New(rand.NewSource(8))
 	// 30 ms live chunks with deterministic low-level noise.
@@ -78,7 +78,7 @@ func TestFalseChirpDoesNotDropFollowingConnect(t *testing.T) {
 	// Weak false preamble-like spike, then a real CONNECT.
 	copy(noise[200:], sync.Preamble(0.03))
 	eng.PushRX(noise)
-	wav := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: 4, SNR: 5, Gear: 3})
+	wav := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: 4, SNR: 5, Gear: 5})
 	for off := 0; off < len(wav); off += 360 {
 		end := off + 360
 		if end > len(wav) {
@@ -95,8 +95,8 @@ func TestFalseChirpDoesNotDropFollowingConnect(t *testing.T) {
 
 func TestAcousticStreamingConnectDataGearshift(t *testing.T) {
 	now := time.Unix(1000, 0)
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 64, Session: 17, NoCompress: true, LiveTiming: true, Now: func() time.Time { return now }})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 64, Session: 17, NoCompress: true, LiveTiming: true, Now: func() time.Time { return now }})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 64, Session: 17, NoCompress: true, LiveTiming: true, Now: func() time.Time { return now }})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 64, Session: 17, NoCompress: true, LiveTiming: true, Now: func() time.Time { return now }})
 	a.Connect("KE0AAA", "KE0BBB")
 
 	payload := bytes.Repeat([]byte("IonLink-air-modem-"), 58) // 1044 bytes
@@ -245,8 +245,8 @@ func pushChunk(eng *Engine, q []float64, chunk int) []float64 {
 }
 
 func TestHFMultipathStreamingControl(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: 16, Session: 19, ReplyWait: 4 * time.Second})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: 16, Session: 19, ReplyWait: 4 * time.Second})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 16, Session: 19, ReplyWait: 4 * time.Second})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 16, Session: 19, ReplyWait: 4 * time.Second})
 	a.Connect("KE0AAA", "KE0BBB")
 	var toA, toB []float64
 	seed := int64(41)

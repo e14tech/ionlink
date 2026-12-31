@@ -36,7 +36,7 @@ func TestResendDropsOldAudio(t *testing.T) {
 		now = now.Add(30 * time.Millisecond)
 	}
 	a.NoteTXDone()
-	nak := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 1})
+	nak := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 2})
 	// Complete but not yet searched when the reply timer runs out.
 	a.rxPCM = append([]float64(nil), nak...)
 	a.rxScanLen = len(a.rxPCM)
@@ -79,11 +79,11 @@ func TestPingAnswerIsNotAnAck(t *testing.T) {
 // A NAK that names a lower gear is applied without treating a later stale
 // copy as a reason to keep the old air payload after the gear has moved.
 func TestCombinedNAKDoesNotRecut(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 3, NoCompress: true, Session: 9})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, NoCompress: true, Session: 9})
 	a.Connect("KE0AAA", "KE0BBB")
 	a.PullTX()
 	injectCONACK(a, 9, "KE0BBB")
-	pay := make([]byte, proto.MaxPayload(1))
+	pay := make([]byte, proto.MaxPayload(2))
 	a.Write(pay)
 	a.PullTX()
 	if len(a.burst) == 0 {
@@ -93,7 +93,7 @@ func TestCombinedNAKDoesNotRecut(t *testing.T) {
 		t.Fatal("sender was not waiting for the reply")
 	}
 	size := len(a.burst[0].air)
-	a.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 1})
+	a.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 2})
 	if a.awaitAck {
 		t.Fatal("NAK was ignored")
 	}
@@ -119,7 +119,7 @@ func TestConnectIgnoredUnlessIdle(t *testing.T) {
 			a.Write(make([]byte, 200))
 		}
 		want, queued := a.State(), len(a.txData)
-		cf, ok := wireControl(ctrlFrame{Type: proto.FrameCONNECT, Session: 5, Gear: 3, To: "KE0AAA", From: "KE0CCC"})
+		cf, ok := wireControl(ctrlFrame{Type: proto.FrameCONNECT, Session: 5, Gear: 5, To: "KE0AAA", From: "KE0CCC"})
 		if !ok {
 			t.Fatal("CONNECT did not decode")
 		}

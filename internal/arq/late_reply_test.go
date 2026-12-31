@@ -22,7 +22,7 @@ type lateCfg struct {
 func lateTransfer(seed int64, c lateCfg) string {
 	rng := rand.New(rand.NewSource(seed))
 	mk := func(call string) *Engine {
-		return New(Config{MyCall: call, Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: c.maxRetry, NoCompress: true})
+		return New(Config{MyCall: call, Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: c.maxRetry, NoCompress: true})
 	}
 	a, b := mk("KE0AAA"), mk("KE0BBB")
 	var cf ctrlFrame

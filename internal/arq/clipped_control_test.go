@@ -12,7 +12,7 @@ func TestClippedCONNECTStillConnects(t *testing.T) {
 	for _, cutMs := range cuts {
 		for seed := int64(1); seed <= 2; seed++ {
 			eng := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, NoCompress: true, Session: 5})
-			frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: 5, SNR: 8, Gear: 3})
+			frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: 5, SNR: 8, Gear: 5})
 			rx := clipLeadAWGN(frame, cutMs, seed)
 			pushChunks(eng, rx, 360)
 			if eng.State() != StateConnected {
@@ -26,13 +26,13 @@ func TestClippedCONACKStillConnects(t *testing.T) {
 	cuts := []int{0, 80, 120, 160}
 	for _, cutMs := range cuts {
 		for seed := int64(1); seed <= 2; seed++ {
-			caller := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 11, NoCompress: true})
+			caller := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 11, NoCompress: true})
 			caller.Connect("KE0AAA", "KE0BBB")
 			if tx := caller.PullTX(); len(tx) == 0 {
 				t.Fatal("expected CONNECT burst")
 			}
 			caller.NoteTXDone()
-			frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONACK, Session: 11, SNR: 8, Gear: 3})
+			frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONACK, Session: 11, SNR: 8, Gear: 5})
 			rx := clipLeadAWGN(frame, cutMs, seed)
 			pushChunks(caller, rx, 360)
 			if caller.State() != StateConnected {

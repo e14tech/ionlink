@@ -22,9 +22,9 @@ var Mode500 = Mode{BinLo: proto.BW500BinLo, BinHi: proto.BW500BinHi, K: proto.BW
 // Mode2300 is the 2300 Hz OFDM mode.
 var Mode2300 = Mode{BinLo: proto.BW2300BinLo, BinHi: proto.BW2300BinHi, K: proto.BW2300K, BWHz: 2300, NPilot: 9}
 
-// ModeForGear returns the OFDM mode for gears 1–8.
+// ModeForGear returns the OFDM mode for an OFDM wire code.
 func ModeForGear(gear int) Mode {
-	if gear <= 2 {
+	if proto.GearOK(gear) && proto.Gears[gear].BWHz == 500 {
 		return Mode500
 	}
 	return Mode2300
@@ -58,7 +58,7 @@ func isPilot(pilots []int, bin int) bool {
 
 func reservedBins(mode Mode, gear, sym int) []int {
 	n := 0
-	if gear >= 0 && gear <= proto.MaxGear {
+	if proto.GearOK(gear) {
 		n = proto.Gears[gear].Reserved
 	}
 	if n <= 0 {
@@ -339,6 +339,9 @@ func trainValue(bin int) complex128 {
 // ModulateOFDM maps interleaved coded bits onto OFDM symbols, prepending
 // two known training symbols. Returns real passband samples.
 func ModulateOFDM(bits []byte, gear int, amp float64) []float64 {
+	if !proto.IsOFDMGear(gear) {
+		return nil
+	}
 	g := proto.Gears[gear]
 	mode := ModeForGear(gear)
 	bps := g.BitsPerCar
@@ -382,7 +385,7 @@ func ModulateOFDM(bits []byte, gear int, amp float64) []float64 {
 		// Per-symbol ICF ends on the out-of-band filter and IFFT.
 		if mode.BWHz == 500 {
 			dsp.ICFSymbolOS(useful, 5.4, 6, 8, mode.BinLo, mode.BinHi)
-		} else if gear >= 8 {
+		} else if proto.GearOK(gear) && proto.Gears[gear].Reserved > 0 {
 			if s >= proto.TrainSymbols {
 				toneReserve(useful, mode, gear, s-proto.TrainSymbols, 5.6, 80)
 			}
@@ -412,7 +415,7 @@ func ModulateOFDM(bits []byte, gear int, amp float64) []float64 {
 			dsp.CancelPeaks(out, rms*math.Pow(10, 7.25/20), mode.BinLo, mode.BinHi, 32)
 			dsp.Bandlimit(out, mode.BinLo, mode.BinHi)
 		}
-	} else if gear >= 8 {
+	} else if proto.GearOK(gear) && proto.Gears[gear].Reserved > 0 {
 		for pass := 0; pass < 12 && dsp.PAPR(out) > 7.45; pass++ {
 			rms := dsp.RMS(out)
 			if rms == 0 {
@@ -438,6 +441,9 @@ func ModulateOFDM(bits []byte, gear int, amp float64) []float64 {
 // DemodOFDM extracts soft LLRs from OFDM samples that begin at the first
 // training symbol. nDataSym is the expected number of data symbols.
 func DemodOFDM(samples []float64, gear int) []float64 {
+	if !proto.IsOFDMGear(gear) {
+		return nil
+	}
 	g := proto.Gears[gear]
 	mode := ModeForGear(gear)
 	bps := g.BitsPerCar
@@ -501,7 +507,7 @@ func DemodOFDM(samples []float64, gear int) []float64 {
 				Hp[i] = Y[b] / X
 			}
 		}
-		if gear >= 8 {
+		if proto.GearOK(gear) && proto.Gears[gear].Reserved > 0 {
 			H = cirInterpolate(H, mode, pilots, Hp, 16)
 		} else {
 			H = interpolateH(H, mode, pilots, Hp)
@@ -516,7 +522,7 @@ func DemodOFDM(samples []float64, gear int) []float64 {
 		for i, b := range dbins {
 			h := H[b]
 			mag := dsp.Mag(h)
-			if gear >= 8 && medH > 0 && mag < 0.38*medH {
+			if proto.GearOK(gear) && proto.Gears[gear].Reserved > 0 && medH > 0 && mag < 0.38*medH {
 				fade[i] = true
 				continue
 			}

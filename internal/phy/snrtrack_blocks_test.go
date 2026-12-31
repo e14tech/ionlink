@@ -74,7 +74,7 @@ func snrTrackDecodedFromEncode(gear int, payload []byte) *DecodeResult {
 func TestSNRTrackOFDMAWGNTrackedAndInternal(t *testing.T) {
 	payload := snrTrackTestPayload()
 	snrs := []float64{-5, 5, 15}
-	for gear := 1; gear <= 8; gear++ {
+	for _, gear := range []int{2, 3, 5, 6, 7, 8, 9, 10} {
 		clean := EncodeDataFrame(gear, snrTrackTestHeader(), payload)
 		nFrames := 6
 		if proto.Gears[gear].BWHz == 500 {
@@ -129,7 +129,7 @@ func TestSNRTrackOFDMAWGNTrackedAndInternal(t *testing.T) {
 
 func TestSNRTrackOFDMCFO(t *testing.T) {
 	payload := snrTrackTestPayload()
-	for _, gear := range []int{1, 4, 8} {
+	for _, gear := range []int{2, 6, 10} {
 		clean := EncodeDataFrame(gear, snrTrackTestHeader(), payload)
 		for _, cfo := range []float64{50, -50} {
 			shifted := channel.Apply(clean, channel.Config{CFOHz: cfo, NoAWGN: true, Seed: 3})
@@ -149,7 +149,7 @@ func TestSNRTrackOFDMCFO(t *testing.T) {
 }
 
 func TestSNRTrackOFDMHalfFade(t *testing.T) {
-	gear := 3
+	gear := 5
 	clean := EncodeDataFrame(gear, snrTrackTestHeader(), snrTrackTestPayload())
 	half := proto.ChirpSamples + (len(clean)-proto.ChirpSamples)/2
 	faded := snrTrackClone(clean)
@@ -176,7 +176,7 @@ func TestSNRTrackOFDMHalfFade(t *testing.T) {
 }
 
 func TestSNRTrackOFDMFailedDecodeUsesPilots(t *testing.T) {
-	gear := 4
+	gear := 6
 	clean := EncodeDataFrame(gear, snrTrackTestHeader(), snrTrackTestPayload())
 	rng := rand.New(rand.NewSource(11))
 	noisy, pwr := snrTrackAddAWGN(clean, 8, rng)
@@ -200,21 +200,21 @@ func TestSNRTrackOFDMFailedDecodeUsesPilots(t *testing.T) {
 
 func TestSNRTrackOFDMShortHighestGearAndRemainder(t *testing.T) {
 	payload := snrTrackTestPayload()
-	clean8 := EncodeDataFrame(8, snrTrackTestHeader(), payload)
+	clean8 := EncodeDataFrame(10, snrTrackTestHeader(), payload)
 	rng := rand.New(rand.NewSource(12))
 	noisy, pwr := snrTrackAddAWGN(clean8, 12, rng)
-	fr := MeasureBlockSNROFDM(noisy, 0, 8, 0, snrTrackTrueNoise(pwr, 12, 2300), nil)
+	fr := MeasureBlockSNROFDM(noisy, 0, 10, 0, snrTrackTrueNoise(pwr, 12, 2300), nil)
 	if len(fr.Blocks) != 1 || !fr.Blocks[0].Valid {
 		t.Fatalf("short gear 8 should be one valid block, got %+v", fr.Blocks)
 	}
 
-	clean1 := EncodeDataFrame(1, snrTrackTestHeader(), payload)
-	nSym1 := proto.TrainSymbols + proto.DataOFDMSymbols(1)
+	clean1 := EncodeDataFrame(2, snrTrackTestHeader(), payload)
+	nSym1 := proto.TrainSymbols + proto.DataOFDMSymbols(2)
 	if nSym1%snrTrackOFDMBlock != snrTrackOFDMHalf {
 		t.Fatalf("gear 1 symbols %d should leave a remainder of %d", nSym1, snrTrackOFDMHalf)
 	}
 	noisy1, pwr1 := snrTrackAddAWGN(clean1, 12, rand.New(rand.NewSource(13)))
-	fr1 := MeasureBlockSNROFDM(noisy1, 0, 1, 0, snrTrackTrueNoise(pwr1, 12, 500), nil)
+	fr1 := MeasureBlockSNROFDM(noisy1, 0, 2, 0, snrTrackTrueNoise(pwr1, 12, 500), nil)
 	want1 := nSym1 / snrTrackOFDMBlock
 	if nSym1%snrTrackOFDMBlock >= snrTrackOFDMHalf {
 		want1++
@@ -228,13 +228,13 @@ func TestSNRTrackOFDMShortHighestGearAndRemainder(t *testing.T) {
 	}
 
 	// Gear 3 leaves 4 symbols, shorter than half a block, so they merge.
-	nSym3 := proto.TrainSymbols + proto.DataOFDMSymbols(3)
+	nSym3 := proto.TrainSymbols + proto.DataOFDMSymbols(5)
 	if rem := nSym3 % snrTrackOFDMBlock; rem == 0 || rem >= snrTrackOFDMHalf {
 		t.Fatalf("gear 3 symbols %d should leave a merged remainder, rem %d", nSym3, rem)
 	}
-	clean3 := EncodeDataFrame(3, snrTrackTestHeader(), payload)
+	clean3 := EncodeDataFrame(5, snrTrackTestHeader(), payload)
 	noisy3, pwr3 := snrTrackAddAWGN(clean3, 12, rand.New(rand.NewSource(14)))
-	fr3 := MeasureBlockSNROFDM(noisy3, 0, 3, 0, snrTrackTrueNoise(pwr3, 12, 2300), nil)
+	fr3 := MeasureBlockSNROFDM(noisy3, 0, 5, 0, snrTrackTrueNoise(pwr3, 12, 2300), nil)
 	want3 := nSym3 / snrTrackOFDMBlock
 	if len(fr3.Blocks) != want3 {
 		t.Fatalf("gear 3 blocks %d, want %d after remainder merge", len(fr3.Blocks), want3)
@@ -248,7 +248,7 @@ func TestSNRTrackOFDMShortHighestGearAndRemainder(t *testing.T) {
 
 func TestSNRTrackOFDMBandlimitedFallback(t *testing.T) {
 	payload := snrTrackTestPayload()
-	for _, gear := range []int{1, 2, 3, 4} {
+	for _, gear := range []int{2, 3, 5, 6} {
 		clean := EncodeDataFrame(gear, snrTrackTestHeader(), payload)
 		nFrames := 8
 		if proto.Gears[gear].BWHz == 500 {
@@ -275,7 +275,7 @@ func TestSNRTrackOFDMBandlimitedFallback(t *testing.T) {
 }
 
 func TestSNRTrackOFDMEdgeCases(t *testing.T) {
-	gear := 3
+	gear := 5
 	clean := EncodeDataFrame(gear, snrTrackTestHeader(), snrTrackTestPayload())
 	orig := snrTrackClone(clean)
 

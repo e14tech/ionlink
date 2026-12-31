@@ -13,7 +13,7 @@ import (
 func TestAllGearsWAVLoopbackAndPAPR(t *testing.T) {
 	dir := t.TempDir()
 	payload := []byte("IonLink WAV loopback")
-	for gear := 0; gear <= 8; gear++ {
+	for _, gear := range []int{1, 2, 3, 5, 6, 7, 8, 9, 10} {
 		frame := EncodeDataFrame(gear, DataHeader{Type: proto.FrameDATA, Session: 3, Seq: 2}, payload)
 		path := filepath.Join(dir, "g.wav")
 		if err := dsp.WriteWAV(path, frame); err != nil {
@@ -45,7 +45,7 @@ func TestAllGearsWAVLoopbackAndPAPR(t *testing.T) {
 
 func TestOFDMSpectralMask(t *testing.T) {
 	payload := []byte("IonLink WAV loopback")
-	for gear := 1; gear <= 8; gear++ {
+	for _, gear := range []int{2, 3, 5, 6, 7, 8, 9, 10} {
 		frame := EncodeDataFrame(gear, DataHeader{Type: proto.FrameDATA, Session: 3, Seq: 2}, payload)
 		body := frame[proto.ChirpSamples:]
 		if papr := dsp.PAPR(body); papr > 7.5 {
@@ -116,7 +116,7 @@ func outOfBandDBc(x []float64, gear int) float64 {
 }
 
 func TestControlFrameRoundTrip(t *testing.T) {
-	in := ControlFrame{Type: proto.FrameNAK, Session: 11, Seq: 4, SNR: 3, Gear: 2}
+	in := ControlFrame{Type: proto.FrameNAK, Session: 11, Seq: 4, SNR: 3, Gear: 3}
 	wav := EncodeControl(in)
 	ms := float64(len(wav)) * 1000 / float64(proto.SampleRate)
 	if ms < 1300 || ms > 1400 {
@@ -133,7 +133,7 @@ func TestControlFrameRoundTrip(t *testing.T) {
 
 func TestGearCFORecovery(t *testing.T) {
 	payload := []byte("cfo")
-	for _, gear := range []int{0, 2, 4, 7, 8} {
+	for _, gear := range []int{1, 3, 6, 9, 10} {
 		frame := EncodeDataFrame(gear, DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}, payload)
 		shifted := sync.ApplyCFOCorrection(frame, -150)
 		r := sync.Detect(shifted, 0.12)

@@ -58,24 +58,15 @@ func (e *Engine) holdsTurn() bool {
 }
 
 func (e *Engine) overGearChoice() byte {
-	snrG := e.recommendGear()
-	if e.cfg.Bandwidth == 500 && snrG > 2 {
-		snrG = 2
-	}
-	capG := e.gear
+	snrG := proto.ClampGear(e.recommendGear(), e.cfg.Bandwidth)
+	capG := proto.ClampGear(e.gear, e.cfg.Bandwidth)
 	if e.decodedPeer && e.lastDecodedG >= 0 {
-		capG = e.lastDecodedG + 1
-		if capG > proto.MaxGear {
-			capG = proto.MaxGear
-		}
-	}
-	if e.cfg.Bandwidth == 500 && capG > 2 {
-		capG = 2
+		capG = proto.NextGear(e.lastDecodedG, e.cfg.Bandwidth)
 	}
 	if snrG < capG {
-		return byte(snrG)
+		return e.txWireGear(snrG)
 	}
-	return byte(capG)
+	return e.txWireGear(capG)
 }
 
 func (e *Engine) queueOVER() {
@@ -99,7 +90,7 @@ func (e *Engine) queueOVER() {
 func (e *Engine) queueACKOVER(turn byte) {
 	e.queueTurnaroundReply(ctrlFrame{
 		Type: proto.FrameACKOVER, Session: e.session, Seq: turn,
-		SNR: int(e.snr), Gear: byte(e.recommendGear()),
+		SNR: int(e.snr), Gear: e.txWireGear(e.recommendGear()),
 	})
 	e.clearAfterReply()
 }
@@ -108,12 +99,7 @@ func (e *Engine) queueSTATUS(limit int, idle bool) {
 	if e.discWanted {
 		return
 	}
-	if limit < 0 {
-		limit = 0
-	}
-	if limit > proto.MaxGear {
-		limit = proto.MaxGear
-	}
+	limit = int(e.txWireGear(limit))
 	e.queueControl(ctrlFrame{
 		Type: proto.FrameSTATUS, Session: e.session, Seq: e.turnN,
 		SNR: int(e.snr), Gear: byte(limit),
@@ -274,11 +260,8 @@ func (e *Engine) firstBurstSamples(gear int) int {
 func (e *Engine) takeOVERAsHolder(cf ctrlFrame) {
 	e.cancelQueuedReply()
 	e.becomeHolder(cf.Seq)
-	if cf.Gear <= proto.MaxGear {
-		g := int(cf.Gear)
-		if e.cfg.Bandwidth == 500 && g > 2 {
-			g = 2
-		}
+	if proto.GearActive(int(cf.Gear)) {
+		g := e.clampNamedGear(int(cf.Gear))
 		e.gear = g
 		e.txGear = g
 	}
@@ -378,15 +361,13 @@ func (e *Engine) answerSTATUS(cf ctrlFrame) {
 		return
 	}
 	limit := int(cf.Gear)
-	if limit > proto.MaxGear {
+	if !proto.GearActive(limit) {
 		limit = proto.MaxGear
 	}
-	rec := e.recommendGear()
+	limit = proto.ClampGear(limit, e.cfg.Bandwidth)
+	rec := proto.ClampGear(e.recommendGear(), e.cfg.Bandwidth)
 	if rec > limit {
 		rec = limit
-	}
-	if e.cfg.Bandwidth == 500 && rec > 2 {
-		rec = 2
 	}
 	base := e.rxSeq + 1
 	sack := e.sackBitmap(base)
@@ -399,7 +380,7 @@ func (e *Engine) answerSTATUS(cf ctrlFrame) {
 		e.rxGuessed = map[byte]bool{}
 		e.rxHARQLeft = map[byte]int{}
 	}
-	if rec <= 2 {
+	if proto.DefaultBurst(rec) == 1 {
 		e.rxHold = map[byte][]byte{}
 		e.rxHARQ = map[byte]*fec.HARQBuffer{}
 		e.rxGuessed = map[byte]bool{}
@@ -412,7 +393,7 @@ func (e *Engine) answerSTATUS(cf ctrlFrame) {
 	}
 	e.queueTurnaroundReply(ctrlFrame{
 		Type: byte(typ), Session: e.session, Seq: base, SACK: sack,
-		SNR: int(e.snr), Gear: byte(rec),
+		SNR: int(e.snr), Gear: e.txWireGear(rec),
 	})
 	e.clearAfterReply()
 }

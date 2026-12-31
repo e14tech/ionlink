@@ -68,7 +68,7 @@ func TestPreambleSyncAndCFOOnITUGoodModerate(t *testing.T) {
 
 func TestGearDecodeOnITUGood(t *testing.T) {
 	payload := []byte("itu-good")
-	frame := phy.EncodeDataFrame(4, phy.DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}, payload)
+	frame := phy.EncodeDataFrame(6, phy.DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}, payload)
 	// Multipath delay can shift the detected preamble by a few samples.
 	frame = append(frame, make([]float64, 64)...)
 	ok := 0
@@ -78,7 +78,7 @@ func TestGearDecodeOnITUGood(t *testing.T) {
 		if !r.Found {
 			continue
 		}
-		need := phy.FrameSamples(4)
+		need := phy.FrameSamples(6)
 		decoded := false
 		for d := -6; d <= 6; d++ {
 			off := r.Offset + d
@@ -89,7 +89,7 @@ func TestGearDecodeOnITUGood(t *testing.T) {
 			if math.Abs(r.CFOHz) > 0.5 {
 				aligned = sync.ApplyCFOCorrection(aligned, r.CFOHz)
 			}
-			dec := phy.DecodeDataFrame(aligned[:need], 4, nil)
+			dec := phy.DecodeDataFrame(aligned[:need], 6, nil)
 			if dec.OK && string(dec.Payload) == string(payload) {
 				decoded = true
 				break

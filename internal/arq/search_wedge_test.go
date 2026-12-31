@@ -43,7 +43,7 @@ func TestSearchDecodesAfterLongBuffer(t *testing.T) {
 		for k := range buf {
 			buf[k] = 0.01 * rng.NormFloat64()
 		}
-		frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, Gear: 1})
+		frame := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, Gear: 2})
 		copy(buf[len(buf)-4000-rng.Intn(3000):], frame)
 		a.rxPCM = buf
 		a.rxScanLen = 0
@@ -79,7 +79,7 @@ func TestLateNAKStillDecodes(t *testing.T) {
 		now = now.Add(2 * time.Second)
 		a.NoteTXDone()
 		a.rxScanLen = stale
-		nak := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 1})
+		nak := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 2})
 		pushAudio(a, &now, append(make([]float64, 1200), nak...))
 		for i := 0; i < 200 && a.gear != 1; i++ {
 			pushAudio(a, &now, make([]float64, 360))

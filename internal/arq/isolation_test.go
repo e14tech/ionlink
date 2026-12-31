@@ -33,7 +33,7 @@ func TestBytesStayWithIntendedStation(t *testing.T) {
 	})
 
 	t.Run("old burst next session", func(t *testing.T) {
-		a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 3, NoCompress: true, MaxRetry: 1, Session: 9})
+		a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, NoCompress: true, MaxRetry: 1, Session: 9})
 		a.Connect("KE0AAA", "KE0BBB")
 		a.PullTX()
 		injectCONACK(a, 9, "KE0BBB")
@@ -41,7 +41,7 @@ func TestBytesStayWithIntendedStation(t *testing.T) {
 		for i := 0; i < 20 && a.State() == StateConnected; i++ {
 			a.PullTX()
 			if a.awaitAck && len(a.burst) > 0 {
-				a.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 3})
+				a.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: a.burst[0].seq, Gear: 5})
 			}
 		}
 		if a.State() == StateConnected {
@@ -75,7 +75,7 @@ func TestBytesStayWithIntendedStation(t *testing.T) {
 			tx := a.PullTX()
 			now = now.Add(time.Duration(len(tx)) * time.Second / proto.SampleRate)
 			a.NoteTXDone()
-			f := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: sess, Gear: 3, To: "KE0AAA", From: "KE0CCC"})
+			f := encodeCtrlPCM(ctrlFrame{Type: proto.FrameCONNECT, Session: sess, Gear: 5, To: "KE0AAA", From: "KE0CCC"})
 			x := append(append(make([]float64, 6000), f...), make([]float64, 12000)...)
 			for p := 0; p+360 <= len(x); p += 360 {
 				a.PushRX(x[p : p+360])

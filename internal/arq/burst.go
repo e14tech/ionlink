@@ -188,7 +188,7 @@ func (e *Engine) encodeBurst() []float64 {
 		}
 		e.burst[i].sent = true
 		gear := e.txGear
-		if gear < 0 || gear > proto.MaxGear {
+		if !proto.GearActive(gear) {
 			gear = e.gear
 		}
 		if len(cw.air) > proto.MaxPayload(gear) {
@@ -201,7 +201,12 @@ func (e *Engine) encodeBurst() []float64 {
 			Type: proto.FrameDATA, Session: e.session, Seq: cw.seq,
 			Comp: cw.comp, RV: 0, FramesLeft: byte(n - 1 - idx), BurstIdx: byte(idx),
 		}
-		pcm = append(pcm, phy.EncodeDataFrame(gear, h, cw.air)...)
+		frame := phy.EncodeDataFrame(gear, h, cw.air)
+		if len(frame) == 0 {
+			e.emit("ERR burst encode failed gear " + proto.GearLabel(gear))
+			return nil
+		}
+		pcm = append(pcm, frame...)
 		idx++
 	}
 	e.LastBurst = n
@@ -314,13 +319,11 @@ func (e *Engine) closeRXBurst() {
 		// NAK names only the SNR choice. The sender does the stepping.
 	} else {
 		if rec > e.gear {
-			next := e.gear + 1
+			next := proto.NextGear(e.gear, e.cfg.Bandwidth)
 			if rec < next {
 				next = rec
 			}
-			if e.cfg.Bandwidth == 500 && next > 2 {
-				next = 2
-			}
+			next = proto.ClampGear(next, e.cfg.Bandwidth)
 			e.rxExpectGear = next
 		} else {
 			e.rxExpectGear = -1
@@ -342,7 +345,7 @@ func (e *Engine) closeRXBurst() {
 	}
 	e.queueReply(ctrlFrame{
 		Type: replyType, Session: e.session, Seq: base, SACK: sack,
-		SNR: int(e.snr), Gear: byte(rec),
+		SNR: int(e.snr), Gear: e.txWireGear(rec),
 	})
 	e.keepNAKSoftBits()
 	e.clearBurstRX()
@@ -382,7 +385,10 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	e.rxIdle = 0
 	left := int(dec.Header.FramesLeft)
 	g := int(dec.Header.Gear)
-	if g < 0 || g > proto.MaxGear {
+	if proto.IsGearL(dec.Gear) {
+		g = 0
+		left = 0
+	} else if !proto.GearActive(g) {
 		g = dec.Gear
 	}
 	at := e.rxDecodeAbs
@@ -408,12 +414,15 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	}
 	e.rxBurstKnown = true
 	e.rxBurstDecoded = true
-	if g >= 0 && g <= proto.MaxGear {
+	if proto.GearActive(g) {
 		e.incomingG = g
 		e.rxBurstGear = g
 		e.lastDecodedG = g
 		e.clearOtherGearHARQ(g)
 		e.dropOtherGearSoft(g)
+		if proto.IsGearL(g) {
+			e.clearHARQSeq(seq)
+		}
 	}
 	e.chooseBurstList(seq, left)
 	latest := e.rxLastDecodeAbs == 0 || at >= e.rxLastDecodeAbs
@@ -511,8 +520,12 @@ func (e *Engine) maybeCloseRXBurst(pushed int) {
 // keepBurst changes gear without re-cutting frames that have been on the air.
 func (e *Engine) keepBurst(next int) {
 	for _, cw := range e.burst {
-		for !cw.ack && next < proto.MaxGear && len(cw.air) > proto.MaxPayload(next) {
-			next++
+		for !cw.ack && len(cw.air) > proto.MaxPayload(next) {
+			n := proto.NextGear(next, e.cfg.Bandwidth)
+			if n == next {
+				break
+			}
+			next = n
 		}
 	}
 	e.gear = next
@@ -589,6 +602,9 @@ func (e *Engine) rxHARQFor(seq byte, gear int) *fec.HARQBuffer {
 	if h == nil {
 		h = &fec.HARQBuffer{}
 		e.rxHARQ[seq] = h
+	}
+	if proto.IsGearL(gear) || !proto.GearActive(gear) {
+		return h
 	}
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	if h.Passes > 0 && (h.Gear != gear || len(h.Mother) != code.N) {
@@ -887,7 +903,7 @@ func (e *Engine) placeByTime(at int64) (byte, bool) {
 }
 
 func (e *Engine) stashFailedFrame(dec phy.DecodeResult, at int64) {
-	if len(dec.LLR) == 0 {
+	if proto.IsGearL(dec.Gear) || len(dec.LLR) == 0 {
 		return
 	}
 	p := softPend{at: at, gear: dec.Gear, llr: append([]float64(nil), dec.LLR...), peak: e.rxLockPeak}
@@ -1048,7 +1064,7 @@ func (e *Engine) combineSoft(seq byte, p softPend, guessed bool) (recoveredFrame
 	if len(e.rxBurstList) > 0 && !e.inBurstList(seq) {
 		return recoveredFrame{}, false
 	}
-	if p.gear < 0 || p.gear > proto.MaxGear || len(p.llr) == 0 {
+	if !proto.GearActive(p.gear) || proto.IsGearL(p.gear) || len(p.llr) == 0 {
 		return recoveredFrame{}, false
 	}
 	if left := e.expectedFramesLeft(seq); left >= 0 {
@@ -1185,7 +1201,7 @@ func (e *Engine) noteBurstSpan(at int64, gear int) {
 	if e.rxBurstEarliest == 0 || at < e.rxBurstEarliest {
 		e.rxBurstEarliest = at
 	}
-	if gear < 0 || gear > proto.MaxGear {
+	if !proto.GearActive(gear) {
 		return
 	}
 	end := at + int64(phy.FrameSamples(gear))

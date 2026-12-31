@@ -85,8 +85,25 @@ Each symbol's 16 tone energies are divided by the hybrid noise estimate already 
 
 Each extra pass gives noise another chance to pass CRC-16 (short) or CRC-24 (long). Callers that accept frames from timed search, where CRC is the only gate, must require the expected session ID. The slow-control decoder does not apply that session filter.
 
+## Speed ladder wire codes
+Gear labels equal the wire code: label L is wire code 0, wire code 4 is reserved, label 5 is wire code 5, and so on. Control-frame gear fields carry the wire code.
+
+| Wire code | Label | Waveform |
+| --- | --- | --- |
+| 0 | L | gear L, 32-FSK R=1/4, 27 B, 221,952 samples, 18.496 s, no chirp |
+| 1 | 1 | 16-FSK R=1/2, 27 B |
+| 2 | 2 | 500 Hz BPSK R=1/2 |
+| 3 | 3 | 500 Hz QPSK R=1/2 |
+| 4 | reserved | inactive in v0.7.0 |
+| 5 | 5 | 2300 Hz BPSK R=1/2 |
+| 6 | 6 | 2300 Hz QPSK R=1/2 |
+| 7 | 7 | QPSK R=3/4 |
+| 8 | 8 | 8PSK R=3/4 |
+| 9 | 9 | 16QAM R=3/4 |
+| 10 | 10 | 64QAM R=3/4 |
+
 ## Gear L data frame (wire code 0)
-`internal/phy` implements this frame. There is no outer header; gear L is identified by its sync pattern. Always a single-frame burst.
+`internal/phy` implements this frame. There is no outer header; gear L is identified by its sync pattern. Always a single-frame burst. The engine maps the decoded inner header onto gear 0.
 
 ### Physical layer
 32-FSK, 32 tones, 768 samples/symbol (64 ms), 5 bits per symbol, continuous phase, constant envelope, no postamble.

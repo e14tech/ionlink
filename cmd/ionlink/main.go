@@ -28,7 +28,7 @@ func main() {
 	bw := flag.Int("bw", 2300, "bandwidth 500 or 2300")
 	encodeWAV := flag.String("encode-wav", "", "write a modulated WAV file")
 	decodeWAV := flag.String("decode-wav", "", "decode a WAV file")
-	gear := flag.Int("gear", 4, "gear for --encode-wav (L, 1..8; Gear L is integer 0)")
+	gear := flag.Int("gear", 6, "gear for --encode-wav (wire codes 0..10; 0 is gear L; 4 is reserved)")
 	payload := flag.String("payload", "IonLink", "payload text for --encode-wav")
 	sim := flag.Bool("sim", false, "run the built-in adaptive-gear benchmark")
 	simChannel := flag.String("sim-channel", "awgn", "simulator channel: awgn, good, moderate, poor, disturbed")
@@ -77,8 +77,8 @@ func main() {
 		return
 	}
 	if *encodeWAV != "" {
-		if *gear < 0 || *gear > proto.MaxGear {
-			fmt.Fprintf(os.Stderr, "gear must be L (integer 0) through %s\n", proto.GearLabel(proto.MaxGear))
+		if !proto.GearActive(*gear) {
+			fmt.Fprintf(os.Stderr, "gear must be an active wire code 0..%d (0 is L; 4 is reserved)\n", proto.MaxGear)
 			os.Exit(1)
 		}
 		h := phy.DataHeader{Type: proto.FrameDATA, Session: 1, Seq: 1}
@@ -285,6 +285,13 @@ func decodeFile(samples []float64) bool {
 			return true
 		}
 	}
+	for _, d := range phy.DetectGearL(samples) {
+		res, err := phy.DecodeAtGearL(samples, d)
+		if err == nil && !res.Reserved && res.Header.Type == proto.FrameDATA {
+			fmt.Printf("DATA gear=%s session=%d seq=%d payload=%q\n", proto.GearLabel(0), res.Header.Session, res.Header.Seq, res.Payload)
+			return true
+		}
+	}
 	r := sync.Detect(samples, 0.15)
 	if !r.Found {
 		fmt.Println("no preamble")
@@ -294,7 +301,10 @@ func decodeFile(samples []float64) bool {
 	if r.CFOHz > 0.5 || r.CFOHz < -0.5 {
 		aligned = sync.ApplyCFOCorrection(aligned, r.CFOHz)
 	}
-	for g := 0; g <= proto.MaxGear; g++ {
+	for _, g := range proto.ActiveGears(2300) {
+		if proto.IsGearL(g) {
+			continue
+		}
 		need := phy.FrameSamples(g)
 		if len(aligned) < need {
 			continue
@@ -314,8 +324,8 @@ func runSim(chName string) {
 	fmt.Printf("channel: %s\n", chName)
 
 	payload := bytesRepeat([]byte("IonLink benchmark "), 16)
-	a := arq.New(arq.Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 24, Session: 9})
-	b := arq.New(arq.Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 24, Session: 9})
+	a := arq.New(arq.Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 24, Session: 9})
+	b := arq.New(arq.Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 24, Session: 9})
 
 	a.Connect("KE0AAA", "KE0BBB")
 	seed := int64(1)

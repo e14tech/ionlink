@@ -8,8 +8,8 @@ import (
 
 func connectPair(t *testing.T, maxRetry int) (*Engine, *Engine) {
 	t.Helper()
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: maxRetry, Session: 21, NoCompress: true})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: maxRetry, Session: 21, NoCompress: true})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: maxRetry, Session: 21, NoCompress: true})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: maxRetry, Session: 21, NoCompress: true})
 	a.Connect("KE0AAA", "KE0BBB")
 	for i := 0; i < 16; i++ {
 		exchangeOnce(a, b)

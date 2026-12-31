@@ -149,7 +149,7 @@ func replyFrame(t *testing.T, e *Engine) ctrlFrame {
 }
 
 func TestRefillFastGearsDroppedBlocks(t *testing.T) {
-	for _, gear := range []int{7, 8} {
+	for _, gear := range []int{9, 10} {
 		t.Run("gear"+itoa(gear), func(t *testing.T) {
 			tx, rx, now := pairEngines(gear)
 			file := payloadN(proto.MaxPayload(gear)*12, byte(gear))
@@ -224,14 +224,14 @@ func TestRefillRandomLossExactBytes(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					rng := rand.New(rand.NewSource(seed + int64(b2i(compress))*100 + int64(b2i(chunked))*200))
-					tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 7, Session: 9, NoCompress: !compress, Compress: compress, IdleLimit: -1, RandSeed: seed})
-					rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: 7, Session: 9, NoCompress: !compress, Compress: compress, IdleLimit: -1, RandSeed: seed + 1})
+					tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 9, Session: 9, NoCompress: !compress, Compress: compress, IdleLimit: -1, RandSeed: seed})
+					rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: 9, Session: 9, NoCompress: !compress, Compress: compress, IdleLimit: -1, RandSeed: seed + 1})
 					tx.state, rx.state = StateConnected, StateConnected
 					tx.setTurn(turnHolder)
 					rx.setTurn(turnListener)
 					tx.session, rx.session = 9, 9
-					tx.ForceGear(7)
-					rx.ForceGear(7)
+					tx.ForceGear(9)
+					rx.ForceGear(9)
 					payload := payloadN(400, byte(seed))
 					if chunked {
 						tx.Write(payload[:120])
@@ -380,10 +380,10 @@ func assertMissingThenNew(t *testing.T, sent []txCodeword, prevMissing []byte, h
 
 func TestRefillWindowAndWrap(t *testing.T) {
 	t.Run("wrap", func(t *testing.T) {
-		tx, rx, _ := pairEngines(7)
+		tx, rx, _ := pairEngines(9)
 		tx.seq = 252
 		rx.rxSeq = 252
-		tx.Write(payloadN(proto.MaxPayload(7)*10, 1))
+		tx.Write(payloadN(proto.MaxPayload(9)*10, 1))
 		tx.maybeSendData()
 		if tx.burst[0].seq != 253 {
 			t.Fatalf("first seq %d", tx.burst[0].seq)
@@ -399,8 +399,8 @@ func TestRefillWindowAndWrap(t *testing.T) {
 		}
 	})
 	t.Run("full-window", func(t *testing.T) {
-		tx, rx, _ := pairEngines(7)
-		tx.Write(payloadN(proto.MaxPayload(7)*16, 2))
+		tx, rx, _ := pairEngines(9)
+		tx.Write(payloadN(proto.MaxPayload(9)*16, 2))
 		tx.maybeSendData()
 		drop := map[byte]bool{1: true}
 		acceptTX(rx, tx, drop)
@@ -415,8 +415,8 @@ func TestRefillWindowAndWrap(t *testing.T) {
 		}
 	})
 	t.Run("partial-advance", func(t *testing.T) {
-		tx, rx, _ := pairEngines(7)
-		tx.Write(payloadN(proto.MaxPayload(7)*16, 3))
+		tx, rx, _ := pairEngines(9)
+		tx.Write(payloadN(proto.MaxPayload(9)*16, 3))
 		tx.maybeSendData()
 		acceptTX(rx, tx, map[byte]bool{1: true, 2: true})
 		tx.handleControl(replyFrame(t, rx))
@@ -427,9 +427,9 @@ func TestRefillWindowAndWrap(t *testing.T) {
 		}
 	})
 	t.Run("maxburst", func(t *testing.T) {
-		tx, rx, _ := pairEngines(7)
+		tx, rx, _ := pairEngines(9)
 		tx.cfg.MaxBurst = 3
-		tx.Write(payloadN(proto.MaxPayload(7)*10, 4))
+		tx.Write(payloadN(proto.MaxPayload(9)*10, 4))
 		tx.maybeSendData()
 		if tx.LastBurst > 3 {
 			t.Fatalf("MaxBurst ignored: %d", tx.LastBurst)
@@ -443,8 +443,8 @@ func TestRefillWindowAndWrap(t *testing.T) {
 		checkWindow(t, tx)
 	})
 	t.Run("500hz", func(t *testing.T) {
-		tx, rx, _ := pairEngines(2)
-		tx.Write(payloadN(proto.MaxPayload(2)*8, 5))
+		tx, rx, _ := pairEngines(3)
+		tx.Write(payloadN(proto.MaxPayload(3)*8, 5))
 		tx.maybeSendData()
 		if tx.LastBurst > 2 {
 			t.Fatalf("500 Hz burst %d", tx.LastBurst)
@@ -461,8 +461,8 @@ func TestRefillWindowAndWrap(t *testing.T) {
 
 func TestRefillTimeoutAndDuplicateReply(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
-		tx, _, _ := pairEngines(7)
-		tx.Write(payloadN(proto.MaxPayload(7)*12, 6))
+		tx, _, _ := pairEngines(9)
+		tx.Write(payloadN(proto.MaxPayload(9)*12, 6))
 		tx.maybeSendData()
 		first := unackedSeqs(tx)
 		n := len(tx.burst)
@@ -478,8 +478,8 @@ func TestRefillTimeoutAndDuplicateReply(t *testing.T) {
 		}
 	})
 	t.Run("duplicate", func(t *testing.T) {
-		tx, rx, _ := pairEngines(7)
-		tx.Write(payloadN(proto.MaxPayload(7)*12, 7))
+		tx, rx, _ := pairEngines(9)
+		tx.Write(payloadN(proto.MaxPayload(9)*12, 7))
 		tx.maybeSendData()
 		acceptTX(rx, tx, map[byte]bool{1: true})
 		cf := replyFrame(t, rx)
@@ -492,8 +492,8 @@ func TestRefillTimeoutAndDuplicateReply(t *testing.T) {
 		}
 	})
 	t.Run("status-after-lost-reply", func(t *testing.T) {
-		tx, rx, _ := pairEngines(7)
-		tx.Write(payloadN(proto.MaxPayload(7)*12, 8))
+		tx, rx, _ := pairEngines(9)
+		tx.Write(payloadN(proto.MaxPayload(9)*12, 8))
 		tx.maybeSendData()
 		acceptTX(rx, tx, map[byte]bool{1: true, 3: true})
 		_ = replyFrame(t, rx)
@@ -518,8 +518,8 @@ func TestRefillTimeoutAndDuplicateReply(t *testing.T) {
 		}
 	})
 	t.Run("no-progress-retries", func(t *testing.T) {
-		tx, rx, _ := pairEngines(5)
-		tx.Write(payloadN(proto.MaxPayload(5)*6, 9))
+		tx, rx, _ := pairEngines(7)
+		tx.Write(payloadN(proto.MaxPayload(7)*6, 9))
 		tx.maybeSendData()
 		acceptTX(rx, tx, map[byte]bool{tx.burst[0].seq: true})
 		cf := replyFrame(t, rx)
@@ -541,7 +541,7 @@ func TestRefillTimeoutAndDuplicateReply(t *testing.T) {
 
 func TestRefillHARQMapping(t *testing.T) {
 	t.Run("refilled-slots", func(t *testing.T) {
-		tx, rx, _ := pairEngines(5)
+		tx, rx, _ := pairEngines(7)
 		rx.rxSeq = 2
 		rx.rxHold[4] = payloadN(8, 4)
 		rx.rxHold[6] = payloadN(8, 6)
@@ -557,7 +557,7 @@ func TestRefillHARQMapping(t *testing.T) {
 			{seq: 7, user: payloadN(8, 7), air: payloadN(8, 7), sent: true, ack: true},
 			{seq: 8, user: payloadN(8, 8), air: payloadN(8, 8), sent: true, ack: true},
 		}
-		tx.txData = payloadN(proto.MaxPayload(5)*4, 9)
+		tx.txData = payloadN(proto.MaxPayload(7)*4, 9)
 		tx.refillOK = true
 		tx.maybeSendData()
 		pcm := tx.txPCM
@@ -568,7 +568,7 @@ func TestRefillHARQMapping(t *testing.T) {
 		if len(seqs) < 4 || seqs[0] != 3 || seqs[1] != 5 || seqs[2] != 9 || seqs[3] != 10 {
 			t.Fatalf("refilled seqs %v window %v", seqs, windowSeqs(tx))
 		}
-		one := phy.FrameSamples(5)
+		one := phy.FrameSamples(7)
 		rx.rxLockAbs = 1000
 		for i, seq := range []byte{3, 5, 9, 10} {
 			frame := pcm[i*one : (i+1)*one]
@@ -577,14 +577,14 @@ func TestRefillHARQMapping(t *testing.T) {
 			rx.rxLockAbs = at
 			if seq == 3 || seq == 9 {
 				bad := spoilBody(frame, proto.ChirpSamples, len(frame))
-				dec := phy.DecodeDataFrame(bad, 5, nil)
+				dec := phy.DecodeDataFrame(bad, 7, nil)
 				if len(dec.LLR) == 0 {
 					t.Fatalf("seq %d failed frame had no LLR ok=%v", seq, dec.OK)
 				}
-				rx.noteRXBurst(phy.DecodeResult{Gear: 5, LLR: dec.LLR})
+				rx.noteRXBurst(phy.DecodeResult{Gear: 7, LLR: dec.LLR})
 				continue
 			}
-			dec := phy.DecodeDataFrame(frame, 5, nil)
+			dec := phy.DecodeDataFrame(frame, 7, nil)
 			if !dec.OK {
 				t.Fatalf("seq %d did not decode", seq)
 			}
@@ -601,13 +601,13 @@ func TestRefillHARQMapping(t *testing.T) {
 		}
 	})
 	t.Run("contradiction-discards", func(t *testing.T) {
-		_, rx, _ := pairEngines(5)
+		_, rx, _ := pairEngines(7)
 		rx.rxSeq = 2
 		rx.startBurstRX()
 		rx.rxBurstGear = 5
 		rx.rxBurstDecoded = true
 		rx.rxGuessed[3] = true
-		rx.rxHARQ[3] = &fec.HARQBuffer{Passes: 1, Gear: 5}
+		rx.rxHARQ[3] = &fec.HARQBuffer{Passes: 1, Gear: 7}
 		rx.rxSeen = []rxBurstSeen{{seq: 3, slot: 0, left: 3}, {seq: 9, slot: 1, left: 0}}
 		rx.reconcileBurstList()
 		if rx.rxHARQ[3] != nil || rx.rxGuessed[3] {
@@ -626,10 +626,10 @@ func TestRefillHARQMapping(t *testing.T) {
 		}
 	})
 	t.Run("framesleft-change", func(t *testing.T) {
-		_, rx, _ := pairEngines(5)
-		frame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 7, Seq: 1, FramesLeft: 1}, payloadN(8, 1))
+		_, rx, _ := pairEngines(7)
+		frame := phy.EncodeDataFrame(7, phy.DataHeader{Type: proto.FrameDATA, Session: 7, Seq: 1, FramesLeft: 1}, payloadN(8, 1))
 		bad := spoilBody(frame, proto.ChirpSamples, len(frame))
-		dec := phy.DecodeDataFrame(bad, 5, nil)
+		dec := phy.DecodeDataFrame(bad, 7, nil)
 		if len(dec.LLR) == 0 {
 			t.Fatal("no LLR from the failed frame")
 		}
@@ -677,11 +677,11 @@ func TestRefillHARQMapping(t *testing.T) {
 			t.Fatalf("stored FramesLeft %d, want 0", rx.rxHARQLeft[1])
 		}
 
-		tx, rx2, now := pairEngines(5)
-		pay := payloadN(proto.MaxPayload(5)*2, 4)
+		tx, rx2, now := pairEngines(7)
+		pay := payloadN(proto.MaxPayload(7)*2, 4)
 		tx.Write(pay)
 		burst := pullData(t, tx, now)
-		one := phy.FrameSamples(5)
+		one := phy.FrameSamples(7)
 		bad = spoilBody(burst, one+proto.ChirpSamples, len(burst))
 		feedLive(rx2, now, append(bad, make([]float64, proto.SampleRate)...))
 		nak := rx2.PullTX()
@@ -698,8 +698,8 @@ func TestRefillHARQMapping(t *testing.T) {
 		}
 	})
 	t.Run("cleared-after-delivery", func(t *testing.T) {
-		tx, rx, now := pairEngines(5)
-		tx.Write(payloadN(proto.MaxPayload(5), 1))
+		tx, rx, now := pairEngines(7)
+		tx.Write(payloadN(proto.MaxPayload(7), 1))
 		burst := pullData(t, tx, now)
 		feedLive(rx, now, append(burst, make([]float64, proto.SampleRate)...))
 		if _, ok := rx.rxHARQ[1]; ok {
@@ -714,13 +714,13 @@ func TestRefillHARQMapping(t *testing.T) {
 
 func TestRefillGearChange(t *testing.T) {
 	t.Run("no-refill-while-dropping", func(t *testing.T) {
-		tx, rx, _ := pairEngines(5)
-		tx.Write(payloadN(proto.MaxPayload(5)*8, 1))
+		tx, rx, _ := pairEngines(7)
+		tx.Write(payloadN(proto.MaxPayload(7)*8, 1))
 		tx.maybeSendData()
 		orig := windowSeqs(tx)
 		acceptTX(rx, tx, map[byte]bool{1: true})
 		cf := replyFrame(t, rx)
-		cf.Gear = 2
+		cf.Gear = 6
 		tx.handleControl(cf)
 		if tx.awaitStatus {
 			st, ok := decodeCtrlPCM(tx.txPCM)
@@ -730,14 +730,14 @@ func TestRefillGearChange(t *testing.T) {
 			tx.txPCM = nil
 			rx.handleControl(st)
 			ans := replyFrame(t, rx)
-			ans.Gear = 2
+			ans.Gear = 6
 			tx.handleControl(ans)
 		}
 		if len(tx.txPCM) == 0 {
 			tx.maybeSendData()
 		}
-		if tx.gear >= 5 {
-			t.Fatalf("gear did not drop, gear=%d", tx.gear)
+		if tx.gear != 6 {
+			t.Fatalf("drop landed on gear %d, want multi-frame wire 6", tx.gear)
 		}
 		for _, cw := range tx.burst {
 			if !seqIn(orig, cw.seq) {
@@ -753,7 +753,7 @@ func TestRefillGearChange(t *testing.T) {
 		}
 	})
 	t.Run("resegment-order", func(t *testing.T) {
-		tx, rx, _ := pairEngines(4)
+		tx, rx, _ := pairEngines(6)
 		want := payloadN(80, 2)
 		tx.Write(want)
 		tx.maybeSendData()
@@ -761,30 +761,37 @@ func TestRefillGearChange(t *testing.T) {
 		_ = replyFrame(t, rx)
 		rx.rxHold = map[byte][]byte{}
 		rx.rxSeq = 0
-		tx.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 7, Seq: 1, SACK: 0, Gear: 1})
+		tx.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 7, Seq: 1, SACK: 0, Gear: 2})
 		if tx.awaitStatus {
 			tx.txPCM = nil
-			tx.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 7, Seq: 1, SACK: 0, Gear: 1})
+			tx.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 7, Seq: 1, SACK: 0, Gear: 2})
 		}
 		var got []byte
+		rebuilt := false
 		for _, cw := range tx.burst {
 			got = append(got, cw.user...)
+			if len(cw.air) <= proto.MaxPayload(2) {
+				rebuilt = true
+			}
 		}
 		got = append(got, tx.txData...)
 		if !bytes.Equal(got, want) {
 			t.Fatalf("resegment byte stream mismatch got %d want %d", len(got), len(want))
 		}
+		if !rebuilt {
+			t.Fatal("resegmentation did not rebuild codewords to the lower gear payload size")
+		}
 	})
 	t.Run("drop-that-fits", func(t *testing.T) {
-		tx, rx, _ := pairEngines(6)
-		tx.Write(payloadN(proto.MaxPayload(6)*4, 3))
+		tx, rx, _ := pairEngines(8)
+		tx.Write(payloadN(proto.MaxPayload(8)*4, 3))
 		tx.maybeSendData()
 		first := append([]txCodeword(nil), tx.burst...)
 		acceptTX(rx, tx, map[byte]bool{1: true})
 		cf := replyFrame(t, rx)
-		cf.Gear = 5
+		cf.Gear = 7
 		tx.handleControl(cf)
-		if tx.gear != 5 {
+		if tx.gear != 7 {
 			t.Fatalf("gear %d", tx.gear)
 		}
 		if tx.burst[0].seq != first[0].seq || !bytes.Equal(tx.burst[0].user, first[0].user) {
@@ -792,40 +799,40 @@ func TestRefillGearChange(t *testing.T) {
 		}
 	})
 	t.Run("upward-during-partial", func(t *testing.T) {
-		tx, rx, _ := pairEngines(5)
-		tx.Write(payloadN(proto.MaxPayload(5)*6, 4))
+		tx, rx, _ := pairEngines(7)
+		tx.Write(payloadN(proto.MaxPayload(7)*6, 4))
 		tx.maybeSendData()
 		acceptTX(rx, tx, map[byte]bool{1: true})
 		cf := replyFrame(t, rx)
-		cf.Gear = 7
+		cf.Gear = 9
 		tx.handleControl(cf)
-		if tx.gear != 5 {
+		if tx.gear != 7 {
 			t.Fatalf("climbed during partial loss to %d", tx.gear)
 		}
-		tx.queueSTATUS(5, false)
+		tx.queueSTATUS(7, false)
 		tx.txPCM = nil
 		tx.awaitStatus = true
 		tx.awaitAck = true
 		tx.lastSACK = 0
-		tx.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 7, Seq: cf.Seq, SACK: cf.SACK, Gear: 7})
-		if tx.gear != 5 {
+		tx.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 7, Seq: cf.Seq, SACK: cf.SACK, Gear: 9})
+		if tx.gear != 7 {
 			t.Fatalf("STATUS answer raised gear to %d", tx.gear)
 		}
 	})
 	t.Run("repeated-partial-still-drops", func(t *testing.T) {
-		tx, rx, _ := pairEngines(5)
-		tx.Write(payloadN(proto.MaxPayload(5)*2, 5))
+		tx, rx, _ := pairEngines(7)
+		tx.Write(payloadN(proto.MaxPayload(7)*2, 5))
 		tx.maybeSendData()
 		for i := 0; i < 4; i++ {
 			acceptTX(rx, tx, map[byte]bool{1: true})
 			cf := replyFrame(t, rx)
 			tx.handleControl(cf)
-			if tx.awaitStatus || tx.gear < 5 {
+			if tx.awaitStatus || tx.gear < 7 {
 				break
 			}
 			tx.maybeSendData()
 		}
-		if tx.gear >= 5 && !tx.awaitStatus {
+		if tx.gear >= 7 && !tx.awaitStatus {
 			t.Fatal("repeated partial loss did not drop gear")
 		}
 	})
@@ -833,8 +840,8 @@ func TestRefillGearChange(t *testing.T) {
 
 func TestRefillBreakDrainsAndHandover(t *testing.T) {
 	t.Run("drain-then-over", func(t *testing.T) {
-		tx, rx, _ := pairEngines(7)
-		tx.Write(payloadN(proto.MaxPayload(7)*12, 1))
+		tx, rx, _ := pairEngines(9)
+		tx.Write(payloadN(proto.MaxPayload(9)*12, 1))
 		tx.maybeSendData()
 		acceptTX(rx, tx, map[byte]bool{1: true, 2: true})
 		cf := replyFrame(t, rx)
@@ -869,8 +876,8 @@ func TestRefillBreakDrainsAndHandover(t *testing.T) {
 		}
 	})
 	t.Run("complete-on-ack", func(t *testing.T) {
-		tx, rx, _ := pairEngines(5)
-		tx.Write(payloadN(proto.MaxPayload(5)*2, 2))
+		tx, rx, _ := pairEngines(7)
+		tx.Write(payloadN(proto.MaxPayload(7)*2, 2))
 		tx.maybeSendData()
 		acceptTX(rx, tx, map[byte]bool{1: true})
 		cf := replyFrame(t, rx)
@@ -886,22 +893,22 @@ func TestRefillBreakDrainsAndHandover(t *testing.T) {
 		}
 	})
 	t.Run("complete-on-idle-status", func(t *testing.T) {
-		tx, _, _ := pairEngines(5)
+		tx, _, _ := pairEngines(7)
 		tx.breakWanted = true
 		tx.statusIdle = true
 		tx.awaitStatus = true
 		tx.awaitAck = true
-		tx.handleControl(ctrlFrame{Type: proto.FrameACK, Session: 7, Seq: 1, Gear: 5})
+		tx.handleControl(ctrlFrame{Type: proto.FrameACK, Session: 7, Seq: 1, Gear: 7})
 		if !tx.overSent && tx.turn != turnHanding {
 			t.Fatal("idle STATUS completion did not honour remembered BREAK")
 		}
 	})
 	t.Run("complete-on-status", func(t *testing.T) {
-		tx, _, _ := pairEngines(5)
+		tx, _, _ := pairEngines(7)
 		tx.breakWanted = true
 		tx.awaitStatus = true
 		tx.awaitAck = true
-		tx.handleControl(ctrlFrame{Type: proto.FrameACK, Session: 7, Seq: 1, Gear: 5})
+		tx.handleControl(ctrlFrame{Type: proto.FrameACK, Session: 7, Seq: 1, Gear: 7})
 		if !tx.overSent && tx.turn != turnHanding {
 			t.Fatal("STATUS completion did not honour remembered BREAK")
 		}
@@ -915,9 +922,9 @@ func TestRefillBreakDrainsAndHandover(t *testing.T) {
 		tx.setTurn(turnHolder)
 		rx.setTurn(turnListener)
 		tx.session, rx.session = 7, 7
-		tx.ForceGear(5)
-		rx.ForceGear(5)
-		pay := payloadN(proto.MaxPayload(5)*4, 3)
+		tx.ForceGear(7)
+		rx.ForceGear(7)
+		pay := payloadN(proto.MaxPayload(7)*4, 3)
 		tx.Write(pay)
 		tx.maybeSendData()
 		acceptTX(rx, tx, map[byte]bool{1: true})
@@ -950,11 +957,11 @@ func TestRefillBreakDrainsAndHandover(t *testing.T) {
 }
 
 func TestRefillStationIDPriority(t *testing.T) {
-	tx, rx, now := pairEngines(7)
+	tx, rx, now := pairEngines(9)
 	tx.peer, rx.peer = "B", "A"
 	tx.lastOwnID = tx.samplesNow() - secSamples(proto.IDDueSec+1)
 	tx.lastOwnIDSet = true
-	tx.Write(payloadN(proto.MaxPayload(7)*12, 4))
+	tx.Write(payloadN(proto.MaxPayload(9)*12, 4))
 	tx.maybeSendData()
 	acceptTX(rx, tx, map[byte]bool{2: true, 4: true})
 	tx.handleControl(replyFrame(t, rx))

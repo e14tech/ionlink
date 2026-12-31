@@ -32,6 +32,9 @@ type DataHeader struct {
 // PackInfo builds a K-bit information block: header + payload + CRC-32C, zero padded.
 // payload is the on-air bytes (already compressed when h.Comp is set).
 func PackInfo(gear int, h DataHeader, payload []byte) []byte {
+	if !proto.GearActive(gear) || proto.IsGearL(gear) {
+		return nil
+	}
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	max := proto.MaxPayload(gear)
 	if len(payload) > max {
@@ -105,8 +108,11 @@ func ExpandPayload(h DataHeader, payload []byte) ([]byte, bool) {
 }
 
 func interleaveCols(gear int) int {
-	if gear == 0 {
+	if proto.IsFSK16(gear) {
 		return 16
+	}
+	if !proto.IsOFDMGear(gear) {
+		return 1
 	}
 	g := proto.Gears[gear]
 	return g.DataCar * g.BitsPerCar
@@ -116,21 +122,45 @@ func rate34(gear int) bool {
 	return proto.Rate34(gear)
 }
 
-// EncodeDataFrame builds a complete on-air data frame (chirp + PHY) for gears 0–8.
-// payload is the on-air bytes. Set h.Comp / h.RV as needed.
+// EncodeDataFrame builds a complete on-air data frame for an active wire code.
+// Gear L (wire 0) is a 32-FSK frame with no chirp. Chirp gears prepend the
+// 160 ms preamble. Reserved or invalid codes return nil.
 func EncodeDataFrame(gear int, h DataHeader, payload []byte) []float64 {
+	if !proto.GearActive(gear) {
+		return nil
+	}
+	if proto.IsGearL(gear) {
+		max := proto.MaxPayload(gear)
+		if len(payload) > max {
+			payload = payload[:max]
+		}
+		pcm, err := ModulateGearL(GearLHeader{
+			Comp:    h.Comp,
+			Type:    proto.FrameDATA,
+			Session: h.Session,
+			Seq:     h.Seq,
+			Length:  len(payload),
+		}, payload)
+		if err != nil {
+			return nil
+		}
+		return pcm
+	}
 	info := PackInfo(gear, h, payload)
+	if len(info) == 0 {
+		return nil
+	}
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	cw := code.Encode(info)
 	tx := code.PunctureRV(cw, rate34(gear), int(h.RV))
 	ilv := fec.Interleave(tx, interleaveCols(gear))
-	bw := 2300
-	if gear <= 2 {
-		bw = 500
+	bw := proto.Gears[gear].BWHz
+	if bw != 500 {
+		bw = 2300
 	}
 	pre := sync.PreambleBW(txRMS, bw)
 	var body []float64
-	if gear == 0 {
+	if proto.IsFSK16(gear) {
 		body = ModulateFSK(ilv, proto.Gear0FSKTones, proto.Gear0SymSamp, txRMS)
 	} else {
 		body = ModulateOFDM(ilv, gear, txRMS)
@@ -160,13 +190,16 @@ type DecodeResult struct {
 // Otherwise the frame is decoded as version 0 and the mother LLRs of that
 // observation are returned for later combining.
 func DecodeDataFrame(samples []float64, gear int, combinedMother []float64) DecodeResult {
+	if !proto.GearActive(gear) || proto.IsGearL(gear) {
+		return DecodeResult{Gear: gear}
+	}
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	body := samples
 	if len(samples) > proto.ChirpSamples {
 		body = samples[proto.ChirpSamples:]
 	}
 	var llr []float64
-	if gear == 0 {
+	if proto.IsFSK16(gear) {
 		need := proto.Gear0FSKSymbols * proto.Gear0SymSamp
 		if len(body) < need {
 			return DecodeResult{Gear: gear}
@@ -202,9 +235,12 @@ func DecodeDataFrame(samples []float64, gear int, combinedMother []float64) Deco
 }
 
 func finishMother(gear int, txLLR, mother []float64) DecodeResult {
+	if !proto.GearActive(gear) || proto.IsGearL(gear) {
+		return DecodeResult{Gear: gear}
+	}
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	iters := 40
-	if gear >= 7 {
+	if proto.Gears[gear].BitsPerCar >= 4 {
 		iters = 100
 	}
 	info, _ := code.Decode(mother, iters)
@@ -513,10 +549,16 @@ func minInt(a, b int) int {
 
 // FrameSamples returns the on-air sample count for a data frame of the given gear.
 func FrameSamples(gear int) int {
-	if gear == 0 {
+	if proto.IsGearL(gear) {
+		return GearLSamples
+	}
+	if proto.IsFSK16(gear) {
 		return proto.ChirpSamples + proto.Gear0FSKSymbols*proto.Gear0SymSamp
 	}
-	return proto.ChirpSamples + OFDMSampleCount(gear)
+	if proto.IsOFDMGear(gear) {
+		return proto.ChirpSamples + OFDMSampleCount(gear)
+	}
+	return 0
 }
 
 // ControlSamples is the on-air length of a 2300 Hz v0.6.0 control frame.
@@ -538,6 +580,9 @@ func ControlBodyOffset(copy int) int {
 
 // PAPROf returns the PAPR of an encoded frame body (excluding chirp).
 func PAPROf(frame []float64) float64 {
+	if len(frame) == GearLSamples {
+		return dsp.PAPR(frame)
+	}
 	if len(frame) <= proto.ChirpSamples {
 		return dsp.PAPR(frame)
 	}

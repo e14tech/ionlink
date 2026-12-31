@@ -61,7 +61,7 @@ func TestSNRTrackSweep(t *testing.T) {
 	var rows []row
 	for _, snr := range levels {
 		for _, cfo := range cfos {
-			for gear := 1; gear <= 8; gear++ {
+			for _, gear := range []int{2, 3, 5, 6, 7, 8, 9, 10} {
 				clean := EncodeDataFrame(gear, snrTrackTestHeader(), payload)
 				var ePilot, eDD, eInt, eExist []float64
 				invP, invD, invI, tot := 0, 0, 0, 0
@@ -111,7 +111,7 @@ func TestSNRTrackSweep(t *testing.T) {
 				)
 			}
 
-			cleanFSK := EncodeDataFrame(0, snrTrackTestHeader(), payload)
+			cleanFSK := EncodeDataFrame(1, snrTrackTestHeader(), payload)
 			var eP, eD, eI, eE []float64
 			invP, invD, invI, tot := 0, 0, 0, 0
 			for trial := 0; trial < 8; trial++ {
@@ -136,7 +136,7 @@ func TestSNRTrackSweep(t *testing.T) {
 				} else {
 					eP = append(eP, mean-snr)
 				}
-				dd := MeasureBlockSNRFSK(noisy, 0, cfo, noise, snrTrackDecodedFromEncode(0, payload))
+				dd := MeasureBlockSNRFSK(noisy, 0, cfo, noise, snrTrackDecodedFromEncode(1, payload))
 				if mean, n := snrTrackFrameMeanSNR(dd); n == 0 {
 					invD++
 				} else {

@@ -10,8 +10,8 @@ import (
 func TestDetectMultiCodewordBurstIsNotDouble(t *testing.T) {
 	h1 := DataHeader{Type: proto.FrameDATA, Session: 4, Seq: 1}
 	h2 := DataHeader{Type: proto.FrameDATA, Session: 4, Seq: 2}
-	burst := EncodeDataFrame(7, h1, []byte("burst-one-payload"))
-	burst = append(burst, EncodeDataFrame(7, h2, []byte("burst-two-payload"))...)
+	burst := EncodeDataFrame(9, h1, []byte("burst-one-payload"))
+	burst = append(burst, EncodeDataFrame(9, h2, []byte("burst-two-payload"))...)
 	burst = append(burst, make([]float64, 400)...)
 	r := sync.Detect(burst, 0.15)
 	if !r.Found {
@@ -20,7 +20,7 @@ func TestDetectMultiCodewordBurstIsNotDouble(t *testing.T) {
 	if r.Double {
 		t.Fatalf("multi-codeword data burst reported Double=true copy=%d peak=%.2f off=%d", r.Copy, r.Peak, r.Offset)
 	}
-	start2 := FrameSamples(7)
+	start2 := FrameSamples(9)
 	near1 := r.Offset <= 24
 	near2 := r.Offset >= start2-24 && r.Offset <= start2+24
 	if !near1 && !near2 {

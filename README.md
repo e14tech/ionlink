@@ -12,8 +12,9 @@ double-chirp guard on idle/calling control search. Control frames use a
 48-bit control block, aimed at weak-signal HF paths. Turn-taking uses
 HOLDER, HANDING_OVER, and LISTENER, with OVER, ACK_OVER, STATUS, and BREAK.
 An idle link ends after 10 minutes unless the idle limit is set negative.
-Gear 8 remains 64-QAM R=3/4 with multi-codeword ARQ bursts. Gear L is the
-human-facing name of integer gear 0.
+Wire code 10 remains 64-QAM R=3/4 with multi-codeword ARQ bursts. Gear
+labels equal the wire code, except label L is wire code 0 and wire code 4
+is reserved.
 
 The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 [CHANGELOG.md](CHANGELOG.md).
@@ -25,7 +26,7 @@ The on-air format is specified in [SPEC.md](SPEC.md). Release notes are in
 - Pilot-aided OFDM-BPSK control frames with a 320 ms double chirp
 - Half-duplex turn-taking with OVER, ACK_OVER, STATUS, and BREAK
 - FFT spectral busy detector for listen-before-talk
-- Adaptive gears L, 1–8 with 1-RTT SNR/gear feedback
+- Adaptive gears L, 1–3 and 5–10 with 1-RTT SNR/gear feedback
 - Multi-codeword ARQ bursts with selective ACK/NAK and QRN fallback
 - QC-LDPC, CRC-32C, block interleaving, Chase combining, and IR-HARQ
 - 160 ms up/down chirp preamble with local-energy CFAR, ~300–2800 Hz RX bandpass, and CFO recovery
@@ -61,7 +62,7 @@ go run ./cmd/ionlink --audio=false --call KE0CPH
 Encode and decode a WAV file:
 
 ```bash
-go run ./cmd/ionlink --encode-wav frame.wav --gear 8 --payload "hello"
+go run ./cmd/ionlink --encode-wav frame.wav --gear 10 --payload "hello"
 go run ./cmd/ionlink --decode-wav frame.wav
 ```
 
@@ -92,26 +93,30 @@ CGO_ENABLED=0 go build -o ionlink ./cmd/ionlink
 
 ## Gear table
 
-| Gear | Mode | Net rate (design) | SNR (2.5 kHz) |
-| --- | --- | --- | --- |
-| L | 500 Hz 16-FSK R=1/2 | ~50–70 bps | ~ −14 dB |
-| 1 | 500 Hz BPSK R=1/2 | ~110 bps | ~ −9 dB |
-| 2 | 500 Hz QPSK R=1/2 | ~220 bps | ~ −6 dB |
-| 3 | 2300 Hz BPSK R=1/2 | ~570 bps | ~ −3 dB |
-| 4 | 2300 Hz QPSK R=1/2 | ~1.15 kbps | ~ +1 dB |
-| 5 | 2300 Hz QPSK R=3/4 | ~1.7 kbps | ~ +5 dB |
-| 6 | 2300 Hz 8PSK R=3/4 | ~2.6 kbps | ~ +10 dB |
-| 7 | 2300 Hz 16QAM R=3/4 | ~3.4 kbps | ~ +14 dB |
-| 8 | 2300 Hz 64QAM R=3/4 | ~4.5 kbps | ~ +24 dB |
+Gear labels equal the wire code: label L is wire code 0, wire code 4 is
+reserved, label 5 is wire code 5, and so on.
 
-Gear L is the 500 Hz 16-FSK survival gear, analogous to a vehicle's low
-gear. CLI, simulator, and documentation show `L`; `--gear 0`, protocol
-frames, and the TNC `GEAR` command still use integer `0`.
+| Wire code | Label | Mode | Net rate (design) | SNR (2.5 kHz) |
+| --- | --- | --- | --- | --- |
+| 0 | L | 32-FSK R=1/4, 27 B, no chirp | ~12 bps | below −7 dB |
+| 1 | 1 | 500 Hz 16-FSK R=1/2 | ~50–70 bps | ~ −14 dB |
+| 2 | 2 | 500 Hz BPSK R=1/2 | ~110 bps | ~ −9 dB |
+| 3 | 3 | 500 Hz QPSK R=1/2 | ~220 bps | ~ −6 dB |
+| 4 | reserved | inactive in v0.7.0 | — | — |
+| 5 | 5 | 2300 Hz BPSK R=1/2 | ~570 bps | ~ −3 dB |
+| 6 | 6 | 2300 Hz QPSK R=1/2 | ~1.15 kbps | ~ +1 dB |
+| 7 | 7 | 2300 Hz QPSK R=3/4 | ~1.7 kbps | ~ +5 dB |
+| 8 | 8 | 2300 Hz 8PSK R=3/4 | ~2.6 kbps | ~ +10 dB |
+| 9 | 9 | 2300 Hz 16QAM R=3/4 | ~3.4 kbps | ~ +14 dB |
+| 10 | 10 | 2300 Hz 64QAM R=3/4 | ~4.5 kbps | ~ +24 dB |
 
-Gear 8 is true 64-QAM R=3/4. Ten reserved tones per data symbol keep PAPR
+Gear L is the 32-FSK survival gear. CLI, simulator, documentation, and the
+TNC `GEAR` command show `L` for wire code 0. `--gear` takes the wire code.
+
+Wire code 10 is true 64-QAM R=3/4. Ten reserved tones per data symbol keep PAPR
 ≤ 7.5 dB and OOB ≤ −50 dBc. On a clean channel, a 1,840-byte transfer
 measured about 850 bps with single-frame ARQ and about 1,170–1,200 bps
-with adaptive multi-codeword bursts at gears 7–8. Bursts fall back to one
+with adaptive multi-codeword bursts at gears 9–10. Bursts fall back to one
 codeword under QRN, QSB, or repeated NAKs.
 
 ## Host commands
