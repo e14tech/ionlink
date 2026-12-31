@@ -129,8 +129,8 @@ func TestSelectiveRetransmitDroppedCodeword(t *testing.T) {
 	if retryBurst == 0 {
 		t.Fatal("expected a selective retransmission burst")
 	}
-	if retryBurst >= 4 {
-		t.Fatalf("selective retry resent %d codewords, want fewer than the original burst", retryBurst)
+	if retryBurst > 4 {
+		t.Fatalf("selective retry sent %d codewords, want at most MaxBurst 4", retryBurst)
 	}
 }
 

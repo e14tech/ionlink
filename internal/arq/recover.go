@@ -41,6 +41,9 @@ func (e *Engine) handleAnswer(cf ctrlFrame) bool {
 	e.lastSACK = cf.SACK
 	e.lastAnswered = true
 	e.unansTries = 0
+	if cf.Type == proto.FrameBREAK {
+		e.breakWanted = true
+	}
 
 	named := int(cf.Gear)
 	if named > proto.MaxGear {
@@ -56,6 +59,7 @@ func (e *Engine) handleAnswer(cf ctrlFrame) bool {
 	}
 
 	e.awaitAck = false
+	gearBefore := e.gear
 	if e.unacked() == 0 {
 		e.tries = 0
 		e.gear0Tries = 0
@@ -72,9 +76,10 @@ func (e *Engine) handleAnswer(cf ctrlFrame) bool {
 			e.pollGear = named
 			e.statusIdle = false
 		}
-		if cf.Type == proto.FrameBREAK {
+		if cf.Type == proto.FrameBREAK || e.breakWanted {
 			e.afterConfirmedBREAK()
 		}
+		e.refillOK = false
 		e.emit("GEAR " + itoa(e.gear))
 		return true
 	}
@@ -96,6 +101,8 @@ func (e *Engine) handleAnswer(cf ctrlFrame) bool {
 			e.tries = 0
 		}
 	}
+	e.noteGearDrop(gearBefore)
+	e.markRefill(progress, false)
 	if e.gear == 0 && wasZero && !progress {
 		e.gear0Tries++
 		if e.gear0Tries >= 8 {
@@ -121,7 +128,7 @@ func (e *Engine) handleStatusAnswer(cf ctrlFrame, named int, progress bool) {
 		e.pollGear = named
 		e.statusHost = false
 		e.tries = 0
-		if e.unacked() == 0 && cf.Type == proto.FrameBREAK {
+		if e.unacked() == 0 && (cf.Type == proto.FrameBREAK || e.breakWanted) {
 			e.afterConfirmedBREAK()
 		}
 		return
@@ -142,13 +149,17 @@ func (e *Engine) handleStatusAnswer(cf ctrlFrame, named int, progress bool) {
 	if e.unacked() == 0 {
 		e.gear = use
 		e.txGear = use
-		if cf.Type == proto.FrameBREAK {
+		if cf.Type == proto.FrameBREAK || e.breakWanted {
 			e.afterConfirmedBREAK()
 		}
+		e.refillOK = false
 		return
 	}
+	if use > gearBefore {
+		use = gearBefore
+	}
 	fits := e.waitingFit(use)
-	if !fits && cf.SACK == 0 && !e.staleCtrl {
+	if !fits && cf.SACK == 0 && !e.staleCtrl && !e.burstHasHeld() {
 		e.resegmentBurst(use)
 	} else if !fits {
 		e.keepBurst(use)
@@ -161,6 +172,8 @@ func (e *Engine) handleStatusAnswer(cf ctrlFrame, named int, progress bool) {
 			e.followLowerGear(use-1, cf)
 		}
 	}
+	e.noteGearDrop(gearBefore)
+	e.markRefill(progress, true)
 	e.tries = 0
 	e.maybeSendData()
 }
@@ -184,7 +197,7 @@ func (e *Engine) followLowerGear(next int, cf ctrlFrame) {
 		e.tries = 0
 		return
 	}
-	if !e.staleCtrl && cf.SACK == 0 {
+	if !e.staleCtrl && cf.SACK == 0 && !e.burstHasHeld() {
 		e.resegmentBurst(next)
 		e.tries = 0
 		return
@@ -243,6 +256,30 @@ func (e *Engine) afterConfirmedBREAK() {
 		return
 	}
 	e.queueOVER()
+	e.breakWanted = false
+	e.refillOK = false
+}
+
+func (e *Engine) markRefill(progress bool, fromStatus bool) {
+	if e.breakWanted || e.noRefillDrop {
+		e.refillOK = false
+		return
+	}
+	if progress {
+		e.refillOK = true
+		return
+	}
+	if fromStatus && e.refillOK {
+		return
+	}
+	e.refillOK = false
+}
+
+func (e *Engine) noteGearDrop(before int) {
+	if e.gear < before {
+		e.noRefillDrop = true
+		e.refillOK = false
+	}
 }
 
 func (e *Engine) stepDownValue() int {
@@ -262,6 +299,7 @@ func (e *Engine) handleNoAnswer() {
 	if e.awaitStatus {
 		return
 	}
+	e.refillOK = false
 	e.unansTries++
 	e.tries++
 	wasZero := e.gear == 0
@@ -289,9 +327,7 @@ func (e *Engine) handleNoAnswer() {
 func (e *Engine) clearOtherGearHARQ(gear int) {
 	for seq, hb := range e.rxHARQ {
 		if hb != nil && hb.Gear != gear {
-			hb.Reset()
-			delete(e.rxHARQ, seq)
-			delete(e.rxGuessed, seq)
+			e.clearHARQSeq(seq)
 		}
 	}
 }
