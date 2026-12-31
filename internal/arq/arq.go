@@ -100,10 +100,11 @@ type Engine struct {
 	burst       []txCodeword
 	LastBurst   int
 
-	rxHold    map[byte][]byte
-	rxHARQ    map[byte]*fec.HARQBuffer
-	rxGuessed map[byte]bool // HARQ bits placed by A1 before any frame decoded
-	rxGood    int
+	rxHold     map[byte][]byte
+	rxHARQ     map[byte]*fec.HARQBuffer
+	rxGuessed  map[byte]bool // HARQ bits placed by A1 before any frame decoded
+	rxHARQLeft map[byte]int  // FramesLeft stored with HARQ bits for that seq
+	rxGood     int
 	// gotData is set once this session has accepted a data frame.
 	gotData bool
 	// lastHeard is when a valid frame of this session last arrived.
@@ -251,6 +252,9 @@ type Engine struct {
 	rxBurstLastEnd  int64
 	rxGuessGear     int
 	rxWholeList     bool
+	rxListAmbiguous bool
+	rxSeen          []rxBurstSeen
+	rxPrevList      []byte
 	rxRecovering    bool
 	rxFailDec       phy.DecodeResult
 	rxFailNeed      int
@@ -273,6 +277,9 @@ type Engine struct {
 	heardClock      time.Time
 	connWaitSamp    int64
 	discWanted      bool
+	refillOK        bool // accepted answer allows appending new codewords
+	breakWanted     bool // peer asked for the turn while codewords remain
+	noRefillDrop    bool // skip refill on the burst after a gear drop
 	discEchoSeq     byte
 	pollGear        int
 	rng             *rand.Rand
@@ -355,6 +362,7 @@ func New(cfg Config) *Engine {
 		rxHold:       map[byte][]byte{},
 		rxHARQ:       map[byte]*fec.HARQBuffer{},
 		rxGuessed:    map[byte]bool{},
+		rxHARQLeft:   map[byte]int{},
 		busy:         dsp.NewBusyDetector(),
 		rxFilt:       dsp.NewRXFilter(),
 		fskRx:        phy.NewFSKCtrlReceiver(),
@@ -578,6 +586,9 @@ func (e *Engine) resetSessionFields() {
 	e.pollGear = -1
 	e.statusHost = false
 	e.discWanted = false
+	e.refillOK = false
+	e.breakWanted = false
+	e.noRefillDrop = false
 	e.discQuietSamp = 0
 	e.discJitter = 0
 	e.discJitterOn = false
@@ -640,6 +651,9 @@ func (e *Engine) resetSessionFields() {
 	e.rxBurstLastEnd = 0
 	e.rxGuessGear = -1
 	e.rxWholeList = false
+	e.rxListAmbiguous = false
+	e.rxSeen = nil
+	e.rxPrevList = nil
 	e.rxCtrlTried = false
 	e.rxTriedGears = 0
 	e.rxLockChirp = false
@@ -1605,6 +1619,8 @@ func (e *Engine) maybeSendData() {
 	}
 	if !e.burstOpen() {
 		e.fillBurst()
+	} else {
+		e.refillBurst()
 	}
 	if e.outstanding() == 0 {
 		return
@@ -1620,6 +1636,8 @@ func (e *Engine) maybeSendData() {
 	if len(pcm) == 0 {
 		return
 	}
+	e.refillOK = false
+	e.noRefillDrop = false
 	e.txPCM = append(e.txPCM, pcm...)
 	e.txKind = txData
 	e.txCtrl = ctrlFrame{}

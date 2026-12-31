@@ -390,10 +390,20 @@ func (e *Engine) answerSTATUS(cf ctrlFrame) {
 	}
 	base := e.rxSeq + 1
 	sack := e.sackBitmap(base)
+	lastG := e.lastDecodedG
+	if lastG < 0 {
+		lastG = e.incomingG
+	}
+	if lastG >= 0 && rec < lastG {
+		e.rxHARQ = map[byte]*fec.HARQBuffer{}
+		e.rxGuessed = map[byte]bool{}
+		e.rxHARQLeft = map[byte]int{}
+	}
 	if rec <= 2 {
 		e.rxHold = map[byte][]byte{}
 		e.rxHARQ = map[byte]*fec.HARQBuffer{}
 		e.rxGuessed = map[byte]bool{}
+		e.rxHARQLeft = map[byte]int{}
 		sack = 0
 	}
 	typ := proto.FrameACK

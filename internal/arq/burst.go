@@ -64,9 +64,37 @@ func (e *Engine) syncPending() {
 	}
 }
 
-func (e *Engine) fillBurst() {
-	limit := e.burstLimit()
-	for len(e.burst) < limit && len(e.txData) > 0 {
+func (e *Engine) windowSpan() int {
+	if len(e.burst) == 0 {
+		return 0
+	}
+	return seqDelta(e.burst[len(e.burst)-1].seq, e.burst[0].seq) + 1
+}
+
+func (e *Engine) windowRoom() int {
+	span := e.windowSpan()
+	if span >= proto.MaxBurst {
+		return 0
+	}
+	room := proto.MaxBurst - span
+	if len(e.burst) == 0 {
+		return proto.MaxBurst
+	}
+	return room
+}
+
+func (e *Engine) canRefill() bool {
+	return e.refillOK && !e.breakWanted && !e.noRefillDrop && !e.discWanted
+}
+
+// appendCodewords cuts up to maxNew new codewords from e.txData. Existing
+// window entries stay unchanged. The window span never exceeds proto.MaxBurst.
+func (e *Engine) appendCodewords(maxNew int) {
+	added := 0
+	for added < maxNew && len(e.txData) > 0 {
+		if len(e.burst) >= proto.MaxBurst || e.windowRoom() <= 0 {
+			break
+		}
 		max := proto.MaxPayload(e.gear)
 		var air []byte
 		var n int
@@ -92,14 +120,39 @@ func (e *Engine) fillBurst() {
 		}
 		e.burst = append(e.burst, cw)
 		e.txData = e.txData[n:]
+		added++
 		if comp {
 			e.emit("COMP 1")
 		} else {
 			e.emit("COMP 0")
 		}
 	}
+}
+
+func (e *Engine) fillBurst() {
+	e.appendCodewords(e.burstLimit())
 	e.txGear = e.gear
 	e.retries = 0
+	e.syncPending()
+}
+
+func (e *Engine) refillBurst() {
+	if !e.canRefill() || !e.burstOpen() {
+		return
+	}
+	limit := e.burstLimit()
+	unacked := e.outstanding()
+	if unacked >= limit {
+		return
+	}
+	n := limit - unacked
+	if room := e.windowRoom(); room < n {
+		n = room
+	}
+	if n <= 0 {
+		return
+	}
+	e.appendCodewords(n)
 	e.syncPending()
 }
 
@@ -108,13 +161,7 @@ func (e *Engine) encodeBurst() []float64 {
 		e.keepBurst(e.gear)
 	}
 	var pcm []float64
-	limit := proto.DefaultBurst(e.txGear)
-	if e.cfg.MaxBurst > 0 && e.cfg.MaxBurst < limit {
-		limit = e.cfg.MaxBurst
-	}
-	if e.cfg.Bandwidth == 500 && limit > 2 {
-		limit = 2
-	}
+	limit := e.burstLimitFor(e.txGear)
 	n := 0
 	for _, cw := range e.burst {
 		if !cw.ack {
@@ -129,7 +176,6 @@ func (e *Engine) encodeBurst() []float64 {
 	}
 	idx := 0
 	first := true
-	users := 0
 	for i, cw := range e.burst {
 		if cw.ack {
 			continue
@@ -141,7 +187,6 @@ func (e *Engine) encodeBurst() []float64 {
 			first = false
 		}
 		e.burst[i].sent = true
-		users += len(cw.user)
 		gear := e.txGear
 		if gear < 0 || gear > proto.MaxGear {
 			gear = e.gear
@@ -161,7 +206,14 @@ func (e *Engine) encodeBurst() []float64 {
 	}
 	e.LastBurst = n
 	e.lastTXFirst = first
-	e.txBurstUsers = e.confirmedBytes + users
+	sum := e.confirmedBytes
+	for _, cw := range e.burst {
+		if !cw.sent {
+			break
+		}
+		sum += len(cw.user)
+	}
+	e.txBurstUsers = sum
 	if e.txBurstUsers < e.furthestSent {
 		e.txBurstUsers = e.furthestSent
 	}
@@ -219,6 +271,7 @@ func (e *Engine) deliverInOrder() {
 		}
 		e.rxData = append(e.rxData, payload...)
 		delete(e.rxHold, next)
+		e.clearHARQSeq(next)
 		e.rxSeq = next
 	}
 }
@@ -372,11 +425,7 @@ func (e *Engine) acceptData(dec phy.DecodeResult) {
 	}
 	e.noteBurstSpan(at, g)
 	e.rxGood++
-	if h := e.rxHARQ[seq]; h != nil {
-		h.Reset()
-		delete(e.rxHARQ, seq)
-		delete(e.rxGuessed, seq)
-	}
+	e.clearHARQSeq(seq)
 	e.rxExpectGear = -1
 	if !alreadyDelivered(e.rxSeq, seq) && e.inRXWindow(seq) {
 		if _, held := e.rxHold[seq]; !held {
@@ -473,14 +522,23 @@ func (e *Engine) keepBurst(next int) {
 	}
 }
 
+func (e *Engine) burstHasHeld() bool {
+	for _, cw := range e.burst {
+		if cw.ack {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) resegmentBurst(next int) {
+	if e.burstHasHeld() {
+		return
+	}
 	var user []byte
 	var first byte
 	have := false
 	for _, cw := range e.burst {
-		if cw.ack {
-			continue
-		}
 		if !have {
 			first = cw.seq
 			have = true
@@ -496,12 +554,27 @@ func (e *Engine) resegmentBurst(next int) {
 	e.seq = first - 1
 	e.txData = append(user, e.txData...)
 	e.fillBurst()
+	e.refillOK = false
+	e.noRefillDrop = true
+}
+
+func (e *Engine) clearHARQSeq(seq byte) {
+	if hb := e.rxHARQ[seq]; hb != nil {
+		hb.Reset()
+		delete(e.rxHARQ, seq)
+	}
+	delete(e.rxGuessed, seq)
+	delete(e.rxHARQLeft, seq)
 }
 
 func (e *Engine) resetRXSession() {
 	e.rxHARQ = map[byte]*fec.HARQBuffer{}
 	e.rxGuessed = map[byte]bool{}
+	e.rxHARQLeft = map[byte]int{}
 	e.rxHold = map[byte][]byte{}
+	e.rxPrevList = nil
+	e.rxSeen = nil
+	e.rxListAmbiguous = false
 	e.rxBurstKnown = false
 	e.rxGood = 0
 	e.gotData = false
@@ -574,13 +647,15 @@ func (e *Engine) startBurstRX() {
 		e.rxBurstHeld[seq] = true
 	}
 	e.rxBurstList = e.missingList()
+	e.rxSeen = nil
+	e.rxListAmbiguous = false
+	e.rxWholeList = false
 	e.rxFirstLock = e.lockChirpAbs()
 	e.rxFirstLockOK = true
 	e.rxBurstEarliest = e.rxFirstLock
 	e.rxBurstDecoded = false
 	e.rxLastLeft = -1
 	e.rxBurstGear = -1
-	e.rxWholeList = false
 	e.rxLastDecodeAbs = 0
 	e.rxGuessGear = -1
 }
@@ -614,56 +689,138 @@ func (e *Engine) burstLimitFor(gear int) int {
 	return n
 }
 
-func (e *Engine) chooseBurstList(seq byte, left int) {
-	if e.rxWholeList {
-		return
+type rxBurstSeen struct {
+	seq  byte
+	slot int
+	left int
+}
+
+func listsEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
 	}
-	_, held := e.rxBurstHeld[seq]
-	whole := alreadyDelivered(e.rxSeq, seq) || held || seqDelta(seq, e.rxFirstExpect) >= proto.MaxBurst
-	if !whole && e.rxFirstLockOK && e.rxBurstGear >= 0 {
-		frame := phy.FrameSamples(e.rxBurstGear)
-		if slot, ok := placeFailedSlot(e.rxDecodeAbs, e.rxFirstLock, frame); ok && slot >= 0 {
-			first := seq - byte(slot)
-			missing := e.missingList()
-			// A missing-only resend starts at the first missing frame and
-			// carries one fewer frames-left than that list is long.
-			if len(missing) == 0 || first != missing[0] || slot+1+left != len(missing) {
-				whole = true
-			}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
 		}
 	}
-	if !whole {
-		e.rxBurstList = e.missingList()
-		return
-	}
-	// Whole repeated burst: consecutive numbers ending at seq+left.
+	return true
+}
+
+func (e *Engine) decodedBurstSlot() int {
 	g := e.rxBurstGear
 	if g < 0 {
 		g = e.incomingG
 	}
 	frame := phy.FrameSamples(g)
-	before := 0
-	if frame > 0 && e.rxFirstLockOK {
-		if slot, ok := placeFailedSlot(e.rxDecodeAbs, e.rxFirstLock, frame); ok && slot > 0 {
-			before = slot
+	origin := e.rxFirstLock
+	if !e.rxFirstLockOK {
+		origin = e.rxBurstEarliest
+	}
+	if frame > 0 && (e.rxFirstLockOK || origin != 0) {
+		if slot, ok := placeFailedSlot(e.rxDecodeAbs, origin, frame); ok && slot >= 0 {
+			return slot
 		}
 	}
-	n := before + 1 + left
-	lim := e.burstLimitFor(g)
-	if n > lim {
-		n = lim
+	return 0
+}
+
+func (e *Engine) listFitsSeen(list []byte) bool {
+	if len(list) == 0 {
+		return false
 	}
-	if n < 1 {
-		n = 1
+	for _, s := range e.rxSeen {
+		if s.slot < 0 || s.slot >= len(list) || list[s.slot] != s.seq {
+			return false
+		}
+		if s.slot+1+s.left != len(list) {
+			return false
+		}
 	}
-	end := seq + byte(left)
-	start := end - byte(n-1)
-	var list []byte
-	for i := 0; i < n; i++ {
-		list = append(list, start+byte(i))
+	return true
+}
+
+func (e *Engine) addCandidate(dst [][]byte, list []byte, n int) [][]byte {
+	if n < 1 || len(list) < n {
+		return dst
 	}
-	e.rxBurstList = list
-	e.rxWholeList = true
+	list = append([]byte(nil), list[:n]...)
+	for _, old := range dst {
+		if listsEqual(old, list) {
+			return dst
+		}
+	}
+	return append(dst, list)
+}
+
+func (e *Engine) candidateBurstLists(n int) [][]byte {
+	var out [][]byte
+	out = e.addCandidate(out, e.missingList(), n)
+	for _, s := range e.rxSeen {
+		end := s.seq + byte(s.left)
+		start := end - byte(n-1)
+		list := make([]byte, n)
+		for i := 0; i < n; i++ {
+			list[i] = start + byte(i)
+		}
+		out = e.addCandidate(out, list, n)
+	}
+	out = e.addCandidate(out, e.rxPrevList, n)
+	return out
+}
+
+func (e *Engine) reconcileBurstList() {
+	n := 1
+	for _, s := range e.rxSeen {
+		m := s.slot + 1 + s.left
+		if m > n {
+			n = m
+		}
+	}
+	if n > proto.MaxBurst {
+		n = proto.MaxBurst
+	}
+	var matches [][]byte
+	for _, cand := range e.candidateBurstLists(n) {
+		if e.listFitsSeen(cand) {
+			matches = append(matches, cand)
+		}
+	}
+	prev := append([]byte(nil), e.rxBurstList...)
+	switch {
+	case len(matches) == 1:
+		e.rxBurstList = matches[0]
+		e.rxListAmbiguous = false
+		e.rxWholeList = true
+	case len(matches) > 1:
+		agree := true
+		for i := 1; i < len(matches); i++ {
+			if !listsEqual(matches[0], matches[i]) {
+				agree = false
+				break
+			}
+		}
+		if agree {
+			e.rxBurstList = matches[0]
+			e.rxListAmbiguous = false
+			e.rxWholeList = true
+		} else {
+			e.rxBurstList = nil
+			e.rxListAmbiguous = true
+		}
+	default:
+		e.rxBurstList = nil
+		e.rxListAmbiguous = true
+	}
+	if !listsEqual(prev, e.rxBurstList) {
+		e.dropRemappedGuessedHARQ(prev)
+	}
+}
+
+func (e *Engine) chooseBurstList(seq byte, left int) {
+	slot := e.decodedBurstSlot()
+	e.rxSeen = append(e.rxSeen, rxBurstSeen{seq: seq, slot: slot, left: left})
+	e.reconcileBurstList()
 }
 
 func (e *Engine) inBurstList(seq byte) bool {
@@ -738,7 +895,9 @@ func (e *Engine) stashFailedFrame(dec phy.DecodeResult, at int64) {
 		if e.rxBurstGear >= 0 && p.gear != e.rxBurstGear {
 			return
 		}
-		if _, ok := e.placeByTime(at); !ok {
+		if e.rxListAmbiguous || len(e.rxBurstList) == 0 {
+			// Keep the bits until a later decode makes the mapping unique.
+		} else if _, ok := e.placeByTime(at); !ok {
 			// Off the slots but inside the burst: drop the bits.
 			return
 		}
@@ -800,6 +959,10 @@ func (e *Engine) placePendingSoft() []recoveredFrame {
 		e.placeGuessed(pend, &recs)
 		return recs
 	}
+	if e.rxListAmbiguous || len(e.rxBurstList) == 0 {
+		e.rxPendSoft = pend
+		return nil
+	}
 	for _, p := range pend {
 		if p.gear < 0 || p.gear > proto.MaxGear {
 			continue
@@ -836,6 +999,9 @@ func (e *Engine) placeGuessed(pend []softPend, recs *[]recoveredFrame) {
 			origin = p.at
 		}
 	}
+	if e.rxListAmbiguous {
+		return
+	}
 	list := e.rxBurstList
 	if len(list) == 0 {
 		list = e.missingList()
@@ -854,6 +1020,18 @@ func (e *Engine) placeGuessed(pend []softPend, recs *[]recoveredFrame) {
 	}
 }
 
+func (e *Engine) expectedFramesLeft(seq byte) int {
+	if !e.rxWholeList {
+		return -1
+	}
+	for i, s := range e.rxBurstList {
+		if s == seq {
+			return len(e.rxBurstList) - 1 - i
+		}
+	}
+	return -1
+}
+
 func (e *Engine) combineSoft(seq byte, p softPend, guessed bool) (recoveredFrame, bool) {
 	if alreadyDelivered(e.rxSeq, seq) {
 		return recoveredFrame{}, false
@@ -861,8 +1039,27 @@ func (e *Engine) combineSoft(seq byte, p softPend, guessed bool) (recoveredFrame
 	if _, held := e.rxHold[seq]; held {
 		return recoveredFrame{}, false
 	}
+	if !e.inRXWindow(seq) {
+		return recoveredFrame{}, false
+	}
+	if e.rxListAmbiguous {
+		return recoveredFrame{}, false
+	}
+	if len(e.rxBurstList) > 0 && !e.inBurstList(seq) {
+		return recoveredFrame{}, false
+	}
 	if p.gear < 0 || p.gear > proto.MaxGear || len(p.llr) == 0 {
 		return recoveredFrame{}, false
+	}
+	if left := e.expectedFramesLeft(seq); left >= 0 {
+		if prev, ok := e.rxHARQLeft[seq]; ok {
+			if prev != left {
+				e.clearHARQSeq(seq)
+			}
+			e.rxHARQLeft[seq] = left
+		} else {
+			e.rxHARQLeft[seq] = left
+		}
 	}
 	code := fec.CodeForN(proto.Gears[p.gear].LDPCN)
 	mother := code.MapRVLLR(p.llr, proto.Rate34(p.gear), 0)
@@ -943,24 +1140,19 @@ func (e *Engine) keepNAKSoftBits() {
 		got := held || alreadyDelivered(e.rxSeq, seq)
 		if got {
 			missingTail = false
-			if hb := e.rxHARQ[seq]; hb != nil {
-				hb.Reset()
-				delete(e.rxHARQ, seq)
-			}
-			delete(e.rxGuessed, seq)
+			e.clearHARQSeq(seq)
 			continue
 		}
 		if !missingTail {
-			if hb := e.rxHARQ[seq]; hb != nil {
-				hb.Reset()
-				delete(e.rxHARQ, seq)
-			}
-			delete(e.rxGuessed, seq)
+			e.clearHARQSeq(seq)
 		}
 	}
 }
 
 func (e *Engine) clearBurstRX() {
+	if len(e.rxBurstList) > 0 {
+		e.rxPrevList = append([]byte(nil), e.rxBurstList...)
+	}
 	e.rxOpen = false
 	e.rxBurstKnown = false
 	e.rxBurstDecoded = false
@@ -984,6 +1176,8 @@ func (e *Engine) clearBurstRX() {
 	e.rxDecodeAbs = 0
 	e.rxGuessGear = -1
 	e.rxWholeList = false
+	e.rxListAmbiguous = false
+	e.rxSeen = nil
 	e.clearPreBurst()
 }
 
@@ -1133,11 +1327,28 @@ func (e *Engine) finishSilentBurst() {
 
 func (e *Engine) dropGuessedHARQ() {
 	for seq := range e.rxGuessed {
-		if hb := e.rxHARQ[seq]; hb != nil {
-			hb.Reset()
-			delete(e.rxHARQ, seq)
+		e.clearHARQSeq(seq)
+	}
+}
+
+func listIndex(list []byte, seq byte) int {
+	for i, s := range list {
+		if s == seq {
+			return i
 		}
-		delete(e.rxGuessed, seq)
+	}
+	return -1
+}
+
+func (e *Engine) dropRemappedGuessedHARQ(prev []byte) {
+	if len(e.rxBurstList) == 0 {
+		e.dropGuessedHARQ()
+		return
+	}
+	for seq := range e.rxGuessed {
+		if listIndex(prev, seq) != listIndex(e.rxBurstList, seq) {
+			e.clearHARQSeq(seq)
+		}
 	}
 }
 
