@@ -13,7 +13,7 @@ import (
 // to 27-byte frames. Every byte must still arrive, once and in order.
 func TestStepDownResendsHeldBytes(t *testing.T) {
 	mk := func(call string) *Engine {
-		return New(Config{MyCall: call, Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: 16, Session: 9, NoCompress: true})
+		return New(Config{MyCall: call, Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 16, Session: 9, NoCompress: true})
 	}
 	a, b := mk("KE0AAA"), mk("KE0BBB")
 	// reply takes the control frame waiting on e through the real encoder.

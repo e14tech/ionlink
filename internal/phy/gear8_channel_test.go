@@ -15,12 +15,12 @@ func TestGear8IRHARQRedundancyVersions(t *testing.T) {
 	// version 0 only, so a lone version 1-3 frame is no longer expected to decode.
 	for rv := 0; rv <= 0; rv++ {
 		h := DataHeader{Type: proto.FrameDATA, Session: 4, Seq: byte(rv + 1), RV: byte(rv), BurstLen: 1}
-		frame := EncodeDataFrame(8, h, payload)
+		frame := EncodeDataFrame(10, h, payload)
 		r := sync.Detect(frame, 0.15)
 		if !r.Found {
 			t.Fatalf("rv %d preamble", rv)
 		}
-		dec := DecodeDataFrame(frame[r.Offset:], 8, nil)
+		dec := DecodeDataFrame(frame[r.Offset:], 10, nil)
 		if !dec.OK || string(dec.Payload) != string(payload) {
 			t.Fatalf("rv %d decode ok=%v payload=%q", rv, dec.OK, dec.Payload)
 		}
@@ -37,8 +37,8 @@ func TestGear8IRHARQCombine(t *testing.T) {
 	payload := []byte("combine-rv0-rv1")
 	h0 := DataHeader{Type: proto.FrameDATA, Session: 5, Seq: 2, RV: 0}
 	h1 := DataHeader{Type: proto.FrameDATA, Session: 5, Seq: 2, RV: 1}
-	f0 := EncodeDataFrame(8, h0, payload)
-	f1 := EncodeDataFrame(8, h1, payload)
+	f0 := EncodeDataFrame(10, h0, payload)
+	f1 := EncodeDataFrame(10, h1, payload)
 	n0 := channel.Apply(f0, channel.Config{SNRDb: 20, Seed: 11})
 	n1 := channel.Apply(f1, channel.Config{SNRDb: 20, Seed: 12})
 	r0 := sync.Detect(n0, 0.12)
@@ -46,8 +46,8 @@ func TestGear8IRHARQCombine(t *testing.T) {
 	if !r0.Found || !r1.Found {
 		t.Fatal("preamble")
 	}
-	d0 := DecodeDataFrame(n0[r0.Offset:], 8, nil)
-	d1 := DecodeDataFrame(n1[r1.Offset:], 8, nil)
+	d0 := DecodeDataFrame(n0[r0.Offset:], 10, nil)
+	d1 := DecodeDataFrame(n1[r1.Offset:], 10, nil)
 	code := fec.CodeForN(1152)
 	var harq fec.HARQBuffer
 	harq.CombineMother(code.MapRVLLR(d0.LLR, true, 0))
@@ -69,13 +69,13 @@ func TestGear8AWGNDecode(t *testing.T) {
 	ok := 0
 	const trials = 8
 	for seed := int64(1); seed <= trials; seed++ {
-		frame := EncodeDataFrame(8, DataHeader{Type: proto.FrameDATA, Session: 6, Seq: byte(seed)}, payload)
+		frame := EncodeDataFrame(10, DataHeader{Type: proto.FrameDATA, Session: 6, Seq: byte(seed)}, payload)
 		rx := channel.Apply(frame, channel.Config{SNRDb: 26, Seed: seed})
 		r := sync.Detect(rx, 0.12)
 		if !r.Found {
 			continue
 		}
-		dec := DecodeDataFrame(rx[r.Offset:], 8, nil)
+		dec := DecodeDataFrame(rx[r.Offset:], 10, nil)
 		if dec.OK && string(dec.Payload) == string(payload) {
 			ok++
 		}
@@ -94,7 +94,7 @@ func TestGear8ITUGoodDecode(t *testing.T) {
 		var harq fec.HARQBuffer
 		hit := false
 		for rv := 0; rv <= proto.MaxRV; rv++ {
-			frame := EncodeDataFrame(8, DataHeader{Type: proto.FrameDATA, Session: 7, Seq: byte(seed), RV: byte(rv)}, payload)
+			frame := EncodeDataFrame(10, DataHeader{Type: proto.FrameDATA, Session: 7, Seq: byte(seed), RV: byte(rv)}, payload)
 			rx := channel.Apply(frame, channel.Config{ITU: "good", SNRDb: 32, Seed: seed + int64(rv)*13})
 			dec := decodeGear8Search(rx)
 			if dec.OK && string(dec.Payload) == string(payload) {
@@ -128,10 +128,10 @@ func decodeGear8Search(rx []float64) DecodeResult {
 	}
 	for d := -16; d <= 16; d++ {
 		off := r.Offset + d
-		if off < 0 || off+FrameSamples(8) > len(rx) {
+		if off < 0 || off+FrameSamples(10) > len(rx) {
 			continue
 		}
-		dec := DecodeDataFrame(rx[off:], 8, nil)
+		dec := DecodeDataFrame(rx[off:], 10, nil)
 		if dec.OK {
 			return dec
 		}
@@ -143,7 +143,7 @@ func decodeGear8Search(rx []float64) DecodeResult {
 }
 
 func TestControlSACKBitmap(t *testing.T) {
-	in := ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: 4, SACK: 0b00001101, SNR: 18, Gear: 8, BurstLen: 4}
+	in := ControlFrame{Type: proto.FrameNAK, Session: 9, Seq: 4, SACK: 0b00001101, SNR: 18, Gear: 10, BurstLen: 4}
 	got, ok := DecodeControl(EncodeControl(in))
 	if !ok {
 		t.Fatal("decode")

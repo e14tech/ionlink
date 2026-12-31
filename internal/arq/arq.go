@@ -151,6 +151,8 @@ type Engine struct {
 	waitSince    time.Time
 	rxLock       bool
 	rxLockChirp  bool
+	rxLockGearL  bool
+	rxGearLHold  []float64
 	rxLockSince  time.Time
 	rxLockOff    int
 	rxLockCFO    float64
@@ -338,12 +340,15 @@ func New(cfg Config) *Engine {
 	if cfg.MaxRetry == 0 {
 		cfg.MaxRetry = 8
 	}
+	// StartGear 0 means unset, so a session does not start on gear L.
+	// ForceGear(0) is what selects gear L.
 	if cfg.StartGear == 0 && cfg.Bandwidth == 500 {
-		cfg.StartGear = 1
+		cfg.StartGear = 2
 	}
 	if cfg.StartGear == 0 {
-		cfg.StartGear = 3
+		cfg.StartGear = 5
 	}
+	cfg.StartGear = proto.ClampGear(cfg.StartGear, cfg.Bandwidth)
 	if !cfg.NoCompress {
 		cfg.Compress = true
 	}
@@ -460,9 +465,8 @@ func (e *Engine) SetBandwidth(bw int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.cfg.Bandwidth = bw
-	if bw == 500 && e.gear > 2 {
-		e.gear = 2
-	}
+	e.gear = proto.ClampGear(e.gear, bw)
+	e.txGear = proto.ClampGear(e.txGear, bw)
 }
 
 // ErrNotIdle is returned by Connect while another session is open or closing.
@@ -592,16 +596,8 @@ func (e *Engine) resetSessionFields() {
 	e.discQuietSamp = 0
 	e.discJitter = 0
 	e.discJitterOn = false
-	e.gear = e.cfg.StartGear
-	e.txGear = e.cfg.StartGear
-	if e.cfg.Bandwidth == 500 {
-		if e.gear > 2 {
-			e.gear = 2
-		}
-		if e.txGear > 2 {
-			e.txGear = 2
-		}
-	}
+	e.gear = proto.ClampGear(e.cfg.StartGear, e.cfg.Bandwidth)
+	e.txGear = e.gear
 	e.heardClock = time.Time{}
 	e.lastTXOver = false
 	e.clearPreBurst()
@@ -1177,17 +1173,13 @@ func (e *Engine) Retries() int {
 	return e.retries
 }
 
-// ForceGear sets the speed-ladder gear. Used by the paced impairment harness
-// to start a session on Gear 0 without changing the default StartGear mapping.
+// ForceGear sets the speed-ladder gear to an active wire code.
+// ForceGear(0) selects gear L. Used by the paced impairment harness
+// without changing the default StartGear mapping.
 func (e *Engine) ForceGear(g int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if g < 0 {
-		g = 0
-	}
-	if g > proto.MaxGear {
-		g = proto.MaxGear
-	}
+	g = proto.ClampGear(g, e.cfg.Bandwidth)
 	e.gear = g
 	e.txGear = g
 	if e.state == StateDisc {
@@ -1211,6 +1203,7 @@ func (e *Engine) setRXLock(on bool) {
 	} else {
 		e.rxLockSince = time.Time{}
 		e.rxLockChirp = false
+		e.rxLockGearL = false
 		e.rxLockDouble = false
 		e.rxLockBW = 0
 		e.rxLockEnergy = 0
@@ -1241,6 +1234,9 @@ func (e *Engine) rxLockHoldSamples() int64 {
 		return shortLockHoldSamples()
 	}
 	need := e.longestInBandFrame()
+	if e.rxLockGearL {
+		need = phy.GearLSamples
+	}
 	return int64(need) + msSamples(proto.RXLockSlackMs)
 }
 
@@ -1492,6 +1488,13 @@ func (e *Engine) PushRX(samples []float64) {
 	// same ~300–2800 Hz RX bandpass on its search window.
 	e.feedFSK(samples)
 	e.rxPCM = append(e.rxPCM, samples...)
+	if e.lookingForData() {
+		e.rxGearLHold = append(e.rxGearLHold, samples...)
+		keep := phy.GearLSamples + proto.SampleRate
+		if len(e.rxGearLHold) > keep {
+			e.rxGearLHold = append([]float64(nil), e.rxGearLHold[len(e.rxGearLHold)-keep:]...)
+		}
+	}
 	e.rxIdle += len(samples)
 	e.rxSamples += int64(len(samples))
 	e.advanceWait()
@@ -1569,7 +1572,7 @@ func (e *Engine) queueDISC(echo bool) {
 	}
 	e.queueControl(ctrlFrame{
 		Type: proto.FrameDISC, Session: e.session, Seq: seq,
-		Gear: byte(e.gear), Echo: echo, Long: true,
+		Gear: e.txWireGear(e.gear), Echo: echo, Long: true,
 		From: e.cfg.MyCall,
 	})
 }
@@ -1578,7 +1581,7 @@ func (e *Engine) queueCONACK() {
 	e.maybeGear0()
 	e.queueTurnaroundReply(ctrlFrame{
 		Type: proto.FrameCONACK, Session: e.session, Long: true,
-		To: e.peer, From: e.cfg.MyCall, Gear: byte(e.gear), FirstGear: e.gear,
+		To: e.peer, From: e.cfg.MyCall, Gear: e.txWireGear(e.gear), FirstGear: int(e.txWireGear(e.gear)),
 	})
 }
 
@@ -1625,7 +1628,7 @@ func (e *Engine) maybeSendData() {
 	if e.outstanding() == 0 {
 		return
 	}
-	if e.txGear < 0 || e.txGear > proto.MaxGear {
+	if !proto.GearActive(e.txGear) {
 		e.txGear = e.gear
 	}
 	if e.idDue() {
@@ -1645,12 +1648,12 @@ func (e *Engine) maybeSendData() {
 	e.sentData = true
 	e.sentThisTurn = true
 	e.idleHeardSamp = e.samplesNow()
-	e.emit("GEAR " + itoa(e.gear))
+	e.emit("GEAR " + proto.GearLabel(e.gear))
 }
 
 func longestFrameSamples() int {
 	need := phy.FSKCtrlLongSamples
-	for g := 0; g <= proto.MaxGear; g++ {
+	for _, g := range proto.ActiveGears(2300) {
 		if n := phy.FrameSamples(g); n > need {
 			need = n
 		}
@@ -1718,7 +1721,7 @@ func spacingPrefersEarlier(pre, r syncx.Result) bool {
 		return false
 	}
 	d := r.Offset - pre.Offset
-	for g := 3; g <= 8; g++ {
+	for _, g := range []int{5, 6, 7, 8, 9, 10} {
 		n := phy.FrameSamples(g)
 		for k := 1; k <= 7; k++ {
 			if absInt(d-k*n) <= 48 {
@@ -1910,7 +1913,7 @@ func timingDeltas() []int {
 }
 
 func (e *Engine) gearInBand(g int) bool {
-	if g < 0 || g > proto.MaxGear {
+	if !proto.GearActive(g) {
 		return false
 	}
 	bw := e.rxLockBW
@@ -1922,18 +1925,26 @@ func (e *Engine) gearInBand(g int) bool {
 		}
 	}
 	if bw == 500 {
-		return g <= 2
+		return g <= 3
 	}
-	return g >= 3
+	// 2300 Hz sessions may fall back to gear L or 16-FSK.
+	return true
 }
 
 func (e *Engine) firstInBandGear() int {
-	for g := 0; g <= proto.MaxGear; g++ {
+	for _, g := range proto.ActiveGears(e.bandBW()) {
 		if e.gearInBand(g) {
 			return g
 		}
 	}
 	return 0
+}
+
+func (e *Engine) bandBW() int {
+	if e.rxLockBW == 500 || e.cfg.Bandwidth == 500 {
+		return 500
+	}
+	return 2300
 }
 
 func (e *Engine) longestInBandFrame() int {
@@ -1947,7 +1958,7 @@ func (e *Engine) longestInBandFrame() int {
 		}
 	}
 	if longest == 0 {
-		return phy.FrameSamples(0)
+		return phy.FrameSamples(1)
 	}
 	return longest
 }
@@ -1955,7 +1966,7 @@ func (e *Engine) longestInBandFrame() int {
 func (e *Engine) rxCandidateGears() []int {
 	order := make([]int, 0, proto.MaxGear+1)
 	add := func(g int) {
-		if !e.gearInBand(g) {
+		if !e.gearInBand(g) || proto.IsGearL(g) {
 			return
 		}
 		for _, x := range order {
@@ -1977,7 +1988,7 @@ func (e *Engine) rxCandidateGears() []int {
 		add(e.gear - d)
 	}
 	if len(order) == 0 {
-		for g := 0; g <= proto.MaxGear; g++ {
+		for _, g := range proto.ActiveGears(e.bandBW()) {
 			add(g)
 		}
 	}
@@ -1987,12 +1998,9 @@ func (e *Engine) rxCandidateGears() []int {
 func (e *Engine) decodeAnyGear(aligned []float64, peak int) (phy.DecodeResult, int, bool) {
 	// Prefer the expected upshift gear, then the current gear, then the
 	// rest of the locked chirp band so a peer that stepped is still decoded.
-	maxGear := proto.MaxGear
-	if e.cfg.Bandwidth == 500 {
-		maxGear = 2
-	}
-	if e.gear > maxGear {
-		e.gear = maxGear
+	maxGear := proto.ClampGear(proto.MaxGear, e.cfg.Bandwidth)
+	if e.gear > maxGear || !proto.GearActive(e.gear) {
+		e.gear = proto.ClampGear(e.gear, e.cfg.Bandwidth)
 	}
 	waitGear := e.gear
 	if e.rxExpectGear >= 0 && e.gearInBand(e.rxExpectGear) {
@@ -2035,43 +2043,55 @@ func (e *Engine) decodeCombinedLLR(gear int, llr []float64) phy.DecodeResult {
 	return phy.DecodeMother(gear, llr)
 }
 
+// clampNamedGear maps a received gear field onto an active code.
+// Reserved or out-of-range codes are ignored and the current gear is kept.
+func (e *Engine) clampNamedGear(named int) int {
+	if !proto.GearActive(named) {
+		return e.gear
+	}
+	return proto.ClampGear(named, e.cfg.Bandwidth)
+}
+
+func (e *Engine) txWireGear(g int) byte {
+	return byte(proto.ClampGear(g, e.cfg.Bandwidth))
+}
+
 func (e *Engine) recommendGear() int {
 	if !e.snrValid && !e.holdSNROn {
 		return e.gear
 	}
-	// Map measured SNR onto the ladder with a small margin.
-	s := e.snr
-	switch {
-	case s < -12:
+	return e.recommendGearFromSNR(e.snr)
+}
+
+func (e *Engine) recommendGearFromSNR(s float64) int {
+	// Below -7 dB recommends gear L (wire 0). Codes 1 and 2 are reached
+	// only by stepping down until the shift-point sweep resets the bottom
+	// of the ladder.
+	if s < -7 {
 		return 0
-	case s < -7:
-		return 1
-	case s < -4:
-		return 2
-	case s < 0:
-		return 3
-	case s < 4:
-		return 4
-	case s < 8:
-		return 5
-	case s < 12:
-		return 6
-	case s < 18:
-		if e.cfg.Bandwidth == 500 {
-			return 2
-		}
-		return 7
-	case s < 24:
-		if e.cfg.Bandwidth == 500 {
-			return 2
-		}
-		return 7
-	default:
-		if e.cfg.Bandwidth == 500 {
-			return 2
-		}
-		return 8
 	}
+	// At and above -7 dB, keep today's waveform choice translated to the
+	// permanent wire code. Never recommend reserved code 4.
+	var g int
+	switch {
+	case s < -4:
+		g = 3
+	case s < 0:
+		g = 5
+	case s < 4:
+		g = 6
+	case s < 8:
+		g = 7
+	case s < 12:
+		g = 8
+	case s < 18:
+		g = 9
+	case s < 24:
+		g = 9
+	default:
+		g = 10
+	}
+	return proto.ClampGear(g, e.cfg.Bandwidth)
 }
 
 // decodeLengthReady reports whether a streaming buffer has grown enough to
@@ -2082,7 +2102,7 @@ func (e *Engine) decodeLengthReady(ctrlNeed int) bool {
 		return true
 	}
 	for g := 0; g <= proto.MaxGear; g++ {
-		if !e.gearInBand(g) {
+		if !e.gearInBand(g) || proto.IsGearL(g) {
 			continue
 		}
 		if e.rxTriedGears&(1<<uint(g)) != 0 {
@@ -2105,7 +2125,7 @@ func (e *Engine) decodeLengthReady(ctrlNeed int) bool {
 func (e *Engine) minDecodeSamples() int {
 	need := 0
 	for g := 0; g <= proto.MaxGear; g++ {
-		if !e.gearInBand(g) {
+		if !e.gearInBand(g) || proto.IsGearL(g) {
 			continue
 		}
 		n := phy.FrameSamples(g)
@@ -2114,7 +2134,7 @@ func (e *Engine) minDecodeSamples() int {
 		}
 	}
 	if need == 0 {
-		return phy.FrameSamples(0)
+		return phy.FrameSamples(1)
 	}
 	return need
 }
@@ -2275,14 +2295,13 @@ func meanSquare(x []float64) float64 {
 }
 
 func (e *Engine) smoothUp(target int) int {
-	if e.cfg.Bandwidth == 500 && target > 2 {
-		target = 2
+	target = proto.ClampGear(target, e.cfg.Bandwidth)
+	next := proto.NextGear(e.gear, e.cfg.Bandwidth)
+	if target > next {
+		return next
 	}
-	if target > e.gear+1 {
-		return e.gear + 1
-	}
-	if target > proto.MaxGear {
-		return proto.MaxGear
+	if target < e.gear {
+		return e.gear
 	}
 	return target
 }

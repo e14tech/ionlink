@@ -40,7 +40,7 @@ func MeasureBlockSNRFSK(samples []float64, start int, cfoHz float64, noise SNRTr
 
 	var tones []int
 	dd := false
-	if decoded != nil && decoded.OK && (decoded.Gear == gear || decoded.Gear == 0) {
+	if decoded != nil && decoded.OK && (decoded.Gear == gear || proto.IsFSK16(decoded.Gear)) {
 		if t, tok := snrTrackFSKDataTones(gear, decoded); tok {
 			tones = t
 			dd = true

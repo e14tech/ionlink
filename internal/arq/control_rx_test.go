@@ -9,7 +9,7 @@ import (
 )
 
 func TestEngineAcceptsImpairedNAKAfterPrefix(t *testing.T) {
-	a := New(Config{MyCall: "A", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
+	a := New(Config{MyCall: "A", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 5})
 	a.state = StateConnected
 	a.setTurn(turnHolder)
 	a.session = 9
@@ -24,7 +24,7 @@ func TestEngineAcceptsImpairedNAKAfterPrefix(t *testing.T) {
 	}
 	a.PushRX(prefix)
 
-	nak := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, SNR: 10, Gear: 1})
+	nak := encodeCtrlPCM(ctrlFrame{Type: proto.FrameNAK, Session: 9, Seq: 1, SNR: 10, Gear: 2})
 	rx := channel.Apply(nak, channel.Config{SNRDb: 16, Seed: 4, QSB: true, Doppler: 0.4})
 	a.PushRX(rx)
 	if a.awaitAck {

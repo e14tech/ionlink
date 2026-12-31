@@ -7,9 +7,9 @@ v0.7 keeps the v0.1 TCP TNC ports and command set. Control frames use a
 320 ms double chirp, a compact 48-bit control block, rate-1/4 convolutional
 FEC, and coherent pilot-aided OFDM-BPSK. Protocol version is 8. Data gears
 are unchanged from v0.5 except for the longer 160 ms data chirp.
-Operators see the survival gear as Gear L; on the wire and in TNC commands
-it is encoded as integer 0. Stations on protocol version 7 cannot connect
-to version 8 stations.
+Gear labels equal the wire code: label L is wire code 0, wire code 4 is
+reserved, label 5 is wire code 5, and so on. Stations on protocol version 7
+cannot connect to version 8 stations.
 
 PCM is 16-bit signed little-endian mono at 12,000 Hz. Multi-byte integers in
 FEC information blocks are packed MSB-first. Bits inside a byte are also taken
@@ -152,24 +152,26 @@ estimate and picks the mask whose signed pilots best match.
 
 ## 3. Speed ladder
 
-v0.4 implements gears L, 1–8. Gear L is the human-facing name of the
-survival gear, analogous to a vehicle's low/granny gear. Protocol frames,
-header bitfields, gear indices, and TNC commands encode Gear L as integer
-`0`. Host software that reads `GEAR` therefore still sees `GEAR 0`.
+v0.7.0 uses permanent wire codes 0..10. Gear labels equal the wire code:
+label L is wire code 0, wire code 4 is reserved, label 5 is wire code 5,
+and so on. Protocol frames carry the wire code. The TNC `GEAR` command
+prints the label.
 
-| Gear | Mode | Modulation | FEC | Mother N | Info bits | TX bits | Design SNR | Design net |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| L | 500 Hz | 16-FSK | R=1/2 | 576 | 288 | 576 | ~ −14 dB | ~ 50–70 bps |
-| 1 | 500 Hz | OFDM BPSK | R=1/2 | 576 | 288 | 576 | ~ −9 dB | ~ 110 bps |
-| 2 | 500 Hz | OFDM QPSK | R=1/2 | 576 | 288 | 576 | ~ −6 dB | ~ 220 bps |
-| 3 | 2300 Hz | OFDM BPSK | R=1/2 | 1152 | 576 | 1152 | ~ −3 dB | ~ 570 bps |
-| 4 | 2300 Hz | OFDM QPSK | R=1/2 | 1152 | 576 | 1152 | ~ +1 dB | ~ 1.15 kbps |
-| 5 | 2300 Hz | OFDM QPSK | R=3/4 | 1152 | 576 | 768 | ~ +5 dB | ~ 1.7 kbps |
-| 6 | 2300 Hz | OFDM 8PSK | R=3/4 | 1152 | 576 | 768 | ~ +10 dB | ~ 2.6 kbps |
-| 7 | 2300 Hz | OFDM 16QAM | R=3/4 | 1152 | 576 | 768 | ~ +14 dB | ~ 3.4 kbps |
-| 8 | 2300 Hz | OFDM 64QAM | R=3/4 | 1152 | 576 | 768 | ~ +24 dB | ~ 4.5 kbps |
+| Wire code | Label | Mode | Modulation | FEC | Mother N | Info bits | TX bits | Design SNR | Design net |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | L | 500 Hz | 32-FSK | R=1/4 | — | 288 | 1155 | below −7 dB | ~ 12 bps |
+| 1 | 1 | 500 Hz | 16-FSK | R=1/2 | 576 | 288 | 576 | ~ −14 dB | ~ 50–70 bps |
+| 2 | 2 | 500 Hz | OFDM BPSK | R=1/2 | 576 | 288 | 576 | ~ −9 dB | ~ 110 bps |
+| 3 | 3 | 500 Hz | OFDM QPSK | R=1/2 | 576 | 288 | 576 | ~ −6 dB | ~ 220 bps |
+| 4 | reserved | — | — | — | — | — | — | — | — |
+| 5 | 5 | 2300 Hz | OFDM BPSK | R=1/2 | 1152 | 576 | 1152 | ~ −3 dB | ~ 570 bps |
+| 6 | 6 | 2300 Hz | OFDM QPSK | R=1/2 | 1152 | 576 | 1152 | ~ +1 dB | ~ 1.15 kbps |
+| 7 | 7 | 2300 Hz | OFDM QPSK | R=3/4 | 1152 | 576 | 768 | ~ +5 dB | ~ 1.7 kbps |
+| 8 | 8 | 2300 Hz | OFDM 8PSK | R=3/4 | 1152 | 576 | 768 | ~ +10 dB | ~ 2.6 kbps |
+| 9 | 9 | 2300 Hz | OFDM 16QAM | R=3/4 | 1152 | 576 | 768 | ~ +14 dB | ~ 3.4 kbps |
+| 10 | 10 | 2300 Hz | OFDM 64QAM | R=3/4 | 1152 | 576 | 768 | ~ +24 dB | ~ 4.5 kbps |
 
-SNR figures are referenced to a 2.5 kHz noise bandwidth. Gear 8 is true
+SNR figures are referenced to a 2.5 kHz noise bandwidth. Wire code 10 is true
 64-QAM R=3/4, about 4.5 information bits per data carrier per symbol
 before reserved-tone overhead. Soft demapping uses max-log LLRs over the
 64-point Gray constellation. Ten reserved tones per data symbol carry
@@ -184,18 +186,18 @@ decoder inserts LLR 0 for every punctured bit.
 OFDM data-symbol counts, including the bits needed after interleaver padding
 but excluding the two training symbols:
 
-| Gear | Data carriers | Bits/carrier | TX bits | Data symbols |
-| --- | --- | --- | --- | --- |
-| 1 | 7 | 1 | 576 | 83 |
-| 2 | 7 | 2 | 576 | 42 |
-| 3 | 36 | 1 | 1152 | 32 |
-| 4 | 36 | 2 | 1152 | 16 |
-| 5 | 36 | 2 | 768 | 11 |
-| 6 | 36 | 3 | 768 | 8 |
-| 7 | 36 | 4 | 768 | 6 |
-| 8 | 26 | 6 | 768 | 5 |
+| Wire code | Label | Data carriers | Bits/carrier | TX bits | Data symbols |
+| --- | --- | --- | --- | --- | --- |
+| 2 | 2 | 7 | 1 | 576 | 83 |
+| 3 | 3 | 7 | 2 | 576 | 42 |
+| 5 | 5 | 36 | 1 | 1152 | 32 |
+| 6 | 6 | 36 | 2 | 1152 | 16 |
+| 7 | 7 | 36 | 2 | 768 | 11 |
+| 8 | 8 | 36 | 3 | 768 | 8 |
+| 9 | 9 | 36 | 4 | 768 | 6 |
+| 10 | 10 | 26 | 6 | 768 | 5 |
 
-Gear 8 reserves 10 of the 36 non-pilot carriers as peak-reduction tones.
+Wire code 10 reserves 10 of the 36 non-pilot carriers as peak-reduction tones.
 The reserved set always includes occupied edge bins 10, 11, 53, and 54
 when those bins are not pilots, then fills the remaining slots from the
 interior data-bin list. Data bits are mapped only onto the 26 data
@@ -429,7 +431,7 @@ The LDPC information block is:
 | Session | 1 byte |
 | Sequence | 1 byte |
 | Length/RV | 1 byte. Bits 5–0 are the on-air payload length (0–63). Bits 7–6 are reserved and transmitted as 0. |
-| Gear/burst | 1 byte. Bits 3–0 are the gear (0–8). Gear L is encoded as integer 0. Bits 6–4 are the number of frames still to come after this one in the same burst (0–7). Bit 7 is reserved 0. |
+| Gear/burst | 1 byte. Bits 3–0 are the wire code (0–10). Gear L is wire code 0 and has no gear byte in its own header. Bits 6–4 are the number of frames still to come after this one in the same burst (0–7). Bit 7 is reserved 0. |
 | Payload | `length` on-air bytes |
 | CRC-32C | 4 bytes |
 | Zero pad | to K bits |
@@ -442,8 +444,8 @@ otherwise be sent and compression cannot carry more user data than the
 on-air maximum. Decompressed output is limited to 512 bytes.
 
 The gear byte lets a receiver resynchronise after the peer steps down.
-Maximum on-air payload is `K/8 − 5 − 4` bytes: 27 bytes for gears L–2 and
-63 bytes for gears 3–8. Compression may carry more than that many user
+Maximum on-air payload is `K/8 − 5 − 4` bytes: 27 bytes for wire codes 0–3 and
+63 bytes for wire codes 5–10. Compression may carry more than that many user
 bytes when the zstd frame still fits.
 
 Sequence numbers are 8-bit and increment for each new payload. A repeated
@@ -573,15 +575,15 @@ has sent OVER for turn N never takes the turn back by itself.
 - A TX burst carries 1–8 data codewords back-to-back. Each codeword is a
   complete data frame with its own chirp, training symbols, sequence number,
   and burst-length field.
-- Nominal burst size is 1 on gears L–2, 2 on gears 3–4, 4 on gears 5–6, and
-  8 on gears 7–8.
+- Nominal burst size is 1 on wire codes 0–3, 2 on wire codes 5–6, 4 on
+  wire codes 7–8, and 8 on wire codes 9–10. Reserved code 4 is never sent.
 - The receiver holds out-of-order codewords and delivers user bytes in
   sequence order. Clean codewords are acknowledged in the SACK bitmap;
   only missing or failed codewords are retransmitted, with HARQ combining
   per sequence number. Soft bits are never combined across gears. After
   data decodes at a new gear, soft bits from other gears are cleared.
 - The receiver replies about 110 ms after the computed end of the burst.
-  Gears 0–2 always count as one frame. If nothing decoded and the burst
+  Wire codes 0–3 always count as one frame. If nothing decoded and the burst
   length is unknown, the receiver stays silent.
 - CONNECT is retried by the caller until CONACK arrives or the retry limit
   expires.
@@ -645,7 +647,7 @@ Commands:
 | `PING` | Send STATUS now if this station holds the turn and is idle; otherwise `ERR PING` |
 | `ABORT` | Drop the session immediately |
 | `VERSION` | Report `VERSION 0.7.0-dev` |
-| `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports integer 0–8; Gear L is `GEAR 0`. |
+| `GEAR` / `SNR` / `BUFFER` | Report current gear, SNR, or queue depth. `GEAR` reports the gear label; Gear L is `GEAR L`. |
 | `COMP ON\|OFF` | Enable or disable per-frame compression |
 | `PTT ON\|OFF` | Key or unkey the configured PTT controller |
 | `PTTMODE` | Report or set `NONE`, `VOX`, `XMLRPC`, or `SERIAL` |
@@ -668,7 +670,7 @@ BUSY ON
 BUSY OFF
 BUFFER <n>
 SNR <dB>
-GEAR <0..8>   (Gear L is reported as 0)
+GEAR <label>   (Gear L is reported as L; other labels equal the wire code)
 COMP <0|1>
 ```
 

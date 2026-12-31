@@ -8,7 +8,7 @@ import (
 )
 
 func TestNoteTXDoneResetsReplyWait(t *testing.T) {
-	eng := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: 4, ReplyWait: 30 * time.Millisecond})
+	eng := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 4, ReplyWait: 30 * time.Millisecond})
 	eng.Connect("KE0AAA", "KE0BBB")
 	if tx := eng.PullTX(); len(tx) == 0 {
 		t.Fatal("expected CONNECT burst")
@@ -33,7 +33,7 @@ func TestNoteTXDoneResetsReplyWait(t *testing.T) {
 }
 
 func TestRxLockDefersPullTXRetry(t *testing.T) {
-	eng := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 3, MaxRetry: 4, ReplyWait: 20 * time.Millisecond})
+	eng := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 4, ReplyWait: 20 * time.Millisecond})
 	eng.Connect("KE0AAA", "KE0BBB")
 	if tx := eng.PullTX(); len(tx) == 0 {
 		t.Fatal("expected CONNECT burst")

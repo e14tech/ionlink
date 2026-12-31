@@ -9,6 +9,7 @@ import (
 
 	"github.com/e14tech/ionlink/internal/arq"
 	"github.com/e14tech/ionlink/internal/channel"
+	"github.com/e14tech/ionlink/internal/phy"
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
@@ -114,7 +115,7 @@ func NewSession(seed int64, profile Profile, gear int) *Session {
 	}
 	start := gear
 	if start <= 0 {
-		start = 3
+		start = 5
 	}
 	s := &Session{
 		A: arq.New(cfg("KE0AAA")), B: arq.New(cfg("KE0BBB")),
@@ -122,7 +123,7 @@ func NewSession(seed int64, profile Profile, gear int) *Session {
 		period: proto.SampleRate * 30 / 1000,
 		aPPM:   ppmFor(rng, profile), bPPM: ppmFor(rng, profile),
 		aGain: 1, bGain: 1,
-		gear0Len: proto.ChirpSamples + proto.Gear0FSKSymbols*proto.Gear0SymSamp,
+		gear0Len: phy.FrameSamples(1),
 	}
 	s.snr = sessionSNR(rng, profile)
 	if itu, cfo := hfPathParams(rng, profile); itu != "" {
@@ -131,8 +132,8 @@ func NewSession(seed int64, profile Profile, gear int) *Session {
 		s.bPath = channel.NewStream(seed+2, itu, cfo, horizon)
 	}
 	if gear <= 0 {
-		s.A.ForceGear(0)
-		s.B.ForceGear(0)
+		s.A.ForceGear(1)
+		s.B.ForceGear(1)
 	}
 	return s
 }

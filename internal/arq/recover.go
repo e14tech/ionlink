@@ -45,13 +45,7 @@ func (e *Engine) handleAnswer(cf ctrlFrame) bool {
 		e.breakWanted = true
 	}
 
-	named := int(cf.Gear)
-	if named > proto.MaxGear {
-		named = e.gear
-	}
-	if e.cfg.Bandwidth == 500 && named > 2 {
-		named = 2
-	}
+	named := e.clampNamedGear(int(cf.Gear))
 
 	if e.awaitStatus {
 		e.handleStatusAnswer(cf, named, progress)
@@ -80,7 +74,7 @@ func (e *Engine) handleAnswer(cf ctrlFrame) bool {
 			e.afterConfirmedBREAK()
 		}
 		e.refillOK = false
-		e.emit("GEAR " + itoa(e.gear))
+		e.emit("GEAR " + proto.GearLabel(e.gear))
 		return true
 	}
 
@@ -113,7 +107,7 @@ func (e *Engine) handleAnswer(cf ctrlFrame) bool {
 		e.gear0Tries = 0
 	}
 	e.syncPending()
-	e.emit("GEAR " + itoa(e.gear))
+	e.emit("GEAR " + proto.GearLabel(e.gear))
 	return true
 }
 
@@ -143,9 +137,10 @@ func (e *Engine) handleStatusAnswer(cf ctrlFrame, named int, progress bool) {
 		e.statusTries = 0
 	}
 	use := named
-	if use > proto.MaxGear {
+	if !proto.GearActive(use) {
 		use = gearBefore
 	}
+	use = proto.ClampGear(use, e.cfg.Bandwidth)
 	if e.unacked() == 0 {
 		e.gear = use
 		e.txGear = use
@@ -169,7 +164,7 @@ func (e *Engine) handleStatusAnswer(cf ctrlFrame, named int, progress bool) {
 	}
 	if limit == gearBefore && !progress && named >= gearBefore {
 		if use > 0 {
-			e.followLowerGear(use-1, cf)
+			e.followLowerGear(proto.PrevGear(use, e.cfg.Bandwidth), cf)
 		}
 	}
 	e.noteGearDrop(gearBefore)
@@ -179,11 +174,10 @@ func (e *Engine) handleStatusAnswer(cf ctrlFrame, named int, progress bool) {
 }
 
 func (e *Engine) followLowerGear(next int, cf ctrlFrame) {
-	if next < 0 {
-		next = 0
-	}
-	if e.cfg.Bandwidth == 500 && next > 2 {
-		next = 2
+	if !proto.GearActive(next) {
+		next = proto.ClampGear(next, e.cfg.Bandwidth)
+	} else {
+		next = proto.ClampGear(next, e.cfg.Bandwidth)
 	}
 	if next >= e.gear && e.waitingFit(e.gear) {
 		return
@@ -283,16 +277,7 @@ func (e *Engine) noteGearDrop(before int) {
 }
 
 func (e *Engine) stepDownValue() int {
-	g := e.gear
-	if g > 2 {
-		g -= 2
-	} else if g > 0 {
-		g--
-	}
-	if g < 0 {
-		g = 0
-	}
-	return g
+	return proto.PrevGear(e.gear, e.cfg.Bandwidth)
 }
 
 func (e *Engine) handleNoAnswer() {
@@ -303,9 +288,9 @@ func (e *Engine) handleNoAnswer() {
 	e.unansTries++
 	e.tries++
 	wasZero := e.gear == 0
-	if e.gear <= 2 {
+	if proto.DefaultBurst(e.gear) == 1 {
 		if e.unansTries >= 2 && e.gear > 0 {
-			e.gear--
+			e.gear = proto.PrevGear(e.gear, e.cfg.Bandwidth)
 			e.txGear = e.gear
 			e.unansTries = 0
 			e.tries = 0

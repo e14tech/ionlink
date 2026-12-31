@@ -6,17 +6,29 @@ import (
 	"github.com/e14tech/ionlink/internal/proto"
 )
 
+func (e *Engine) firstChoiceSNR() (float64, bool) {
+	if e.holdSNROn {
+		return e.holdSNR, true
+	}
+	if e.snrValid {
+		return e.snr, true
+	}
+	if e.ctrlSNRValid {
+		return e.ctrlSNR, true
+	}
+	return 0, false
+}
+
 func (e *Engine) maybeGear0() {
-	// Weak-signal HF: start Gear 0 when the local SNR is below 0 dB.
-	// CONNECT/CONACK no longer carry an SNR field. Invalid SNR leaves gear.
-	if !e.snrValid && !e.holdSNROn {
+	// First gear only: use local data SNR when valid, otherwise a valid
+	// control-frame SNR. An invalid SNR leaves the gear unchanged.
+	s, ok := e.firstChoiceSNR()
+	if !ok {
 		return
 	}
-	localWeak := e.snr < -6 && e.snr > -25
-	if localWeak {
-		e.gear = 0
-		e.txGear = 0
-	}
+	g := proto.ClampGear(e.recommendGearFromSNR(s), e.cfg.Bandwidth)
+	e.gear = g
+	e.txGear = g
 }
 
 func (e *Engine) handleControl(cf ctrlFrame) bool {
@@ -187,11 +199,8 @@ func (e *Engine) handleCONACK(cf ctrlFrame) bool {
 	e.hostQueued = len(e.txData) > 0
 	e.incomingG = -1
 	e.resetRXSession()
-	if cf.FirstGear >= 0 && cf.FirstGear <= proto.MaxGear {
-		g := cf.FirstGear
-		if e.cfg.Bandwidth == 500 && g > 2 {
-			g = 2
-		}
+	if proto.GearActive(cf.FirstGear) {
+		g := e.clampNamedGear(cf.FirstGear)
 		e.gear = g
 		e.txGear = g
 	}
@@ -298,7 +307,7 @@ func (e *Engine) handleDISC(cf ctrlFrame) bool {
 	if e.state == StateDisc {
 		if !echo && e.discHoldActive() && cf.Session == e.endedID && (cf.From == "" || e.endedPeer == "" || callsignsEqual(cf.From, e.endedPeer)) {
 			e.session = cf.Session
-			e.queueTurnaroundReply(ctrlFrame{Type: proto.FrameDISC, Session: cf.Session, Seq: e.discEchoSeq, Echo: true, Gear: byte(e.gear), Long: true, From: e.cfg.MyCall})
+			e.queueTurnaroundReply(ctrlFrame{Type: proto.FrameDISC, Session: cf.Session, Seq: e.discEchoSeq, Echo: true, Gear: e.txWireGear(e.gear), Long: true, From: e.cfg.MyCall})
 			e.session = 0
 			return true
 		}
@@ -332,7 +341,7 @@ func (e *Engine) handleDISC(cf ctrlFrame) bool {
 	e.endedHoldArmed = true
 	e.endedHoldOn = false
 	e.session = sess
-	e.queueTurnaroundReply(ctrlFrame{Type: proto.FrameDISC, Session: sess, Seq: e.discEchoSeq, Echo: true, Gear: byte(e.gear), Long: true, From: e.cfg.MyCall})
+	e.queueTurnaroundReply(ctrlFrame{Type: proto.FrameDISC, Session: sess, Seq: e.discEchoSeq, Echo: true, Gear: e.txWireGear(e.gear), Long: true, From: e.cfg.MyCall})
 	e.session = 0
 	e.emit("DISCONNECTED")
 	return true

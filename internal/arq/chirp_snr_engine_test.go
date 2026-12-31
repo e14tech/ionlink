@@ -28,11 +28,11 @@ func TestChirpPreRollKeeps120ms(t *testing.T) {
 		t.Fatalf("pre-roll %d, want 1440", chirpPreRollSamples)
 	}
 	now := time.Unix(1000, 0)
-	e := New(Config{MyCall: "KE0BBB", Bandwidth: 500, Listen: true, StartGear: 1, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true})
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 500, Listen: true, StartGear: 2, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true})
 	e.state, e.session = StateConnected, 9
 	e.gear, e.txGear = 1, 1
 	e.setTurn(turnListener)
-	frame := phy.EncodeDataFrame(1, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, []byte("snr"))
+	frame := phy.EncodeDataFrame(2, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, []byte("snr"))
 	lead := make([]float64, chirpPreRollSamples)
 	for i := range lead {
 		lead[i] = 0.02 * float64((i%5)-2)
@@ -71,7 +71,7 @@ func TestChirpPreRollKeeps120ms(t *testing.T) {
 }
 
 func TestInvalidSNRKeepsPreviousAndGear(t *testing.T) {
-	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, StartGear: 5, Session: 9})
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, StartGear: 7, Session: 9})
 	e.snr, e.snrValid, e.gear = 12, true, 5
 	e.applyChirpSNR(syncx.Result{Found: true, SNRDb: -30, SNRValid: false})
 	if e.snr != 12 || !e.snrValid {
@@ -88,12 +88,12 @@ func TestInvalidSNRKeepsPreviousAndGear(t *testing.T) {
 
 func TestBurstUsesSavedPreBurstNoise(t *testing.T) {
 	now := time.Unix(1000, 0)
-	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true})
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true})
 	e.state, e.session = StateConnected, 9
 	e.gear, e.txGear = 3, 3
 	e.setTurn(turnListener)
-	f1 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 1}, []byte("one"))
-	f2 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 2, FramesLeft: 0}, []byte("two"))
+	f1 := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 1}, []byte("one"))
+	f2 := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 2, FramesLeft: 0}, []byte("two"))
 	lead := make([]float64, chirpPreRollSamples)
 	for i := range lead {
 		lead[i] = 0.02 * float64((i%5)-2)
@@ -141,12 +141,12 @@ func TestIdleRetentionKeepsPreRoll(t *testing.T) {
 func TestLaterBurstFrameWithoutPreBurstRejectsSNR(t *testing.T) {
 	now := time.Unix(1000, 0)
 	var lines []string
-	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, OnEvent: func(ev Event) { lines = append(lines, ev.Line) }})
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, OnEvent: func(ev Event) { lines = append(lines, ev.Line) }})
 	e.state, e.session = StateConnected, 9
 	e.gear, e.txGear = 3, 3
 	e.setTurn(turnListener)
-	f1 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 1}, []byte("one"))
-	f2 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 2, FramesLeft: 0}, []byte("two"))
+	f1 := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 1}, []byte("one"))
+	f2 := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 2, FramesLeft: 0}, []byte("two"))
 	// Tail of the first frame, then the next frame. No saved pre-burst noise.
 	tail := append([]float64(nil), f1[len(f1)/2:]...)
 	audio := append(tail, f2...)

@@ -193,7 +193,7 @@ func TestPacedBulkTransferAndTurnTaking(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				gear := 3
+				gear := 5
 				profile := QuietRoom
 				reverse := i == 7 || i == 11
 				if i < 4 {

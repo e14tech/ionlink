@@ -23,8 +23,8 @@ func TestARQPoorChannelGraceful(t *testing.T) {
 	// Poor may or may not deliver within the step budget. The engine must
 	// not panic, must stay in a defined state, and if it drops gear it
 	// should do so rather than hang in CALLING forever after connect.
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 24, Session: 4})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, MaxRetry: 24, Session: 4})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 24, Session: 4})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 24, Session: 4})
 	a.Connect("KE0AAA", "KE0BBB")
 	wrote := false
 	seed := int64(21)
@@ -65,8 +65,8 @@ func TestARQPoorChannelGraceful(t *testing.T) {
 }
 
 func runITU(payload []byte, name string, snr float64, steps int) (bool, int, int) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 24, Session: 5})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 4, MaxRetry: 24, Session: 5})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 24, Session: 5})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 24, Session: 5})
 	a.Connect("KE0AAA", "KE0BBB")
 	wrote := false
 	seed := int64(3)

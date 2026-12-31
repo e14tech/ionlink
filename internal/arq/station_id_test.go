@@ -211,7 +211,7 @@ func TestStationIDRoomAtEndOfTX(t *testing.T) {
 func TestStationIDListenerACKID(t *testing.T) {
 	_, b, now := sidConnect(t)
 	b.setTurn(turnListener)
-	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: b.session, Seq: 1, FramesLeft: 0}, []byte("ack-id"))
+	frame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: b.session, Seq: 1, FramesLeft: 0}, []byte("ack-id"))
 
 	reply := func(age float64, payload []float64, wantLong bool, wantType byte) {
 		t.Helper()
@@ -252,7 +252,7 @@ func TestStationIDListenerACKID(t *testing.T) {
 
 	// NAK: incomplete burst.
 	b.rxSeq = 0
-	nakFrame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: b.session, Seq: 1, FramesLeft: 1}, []byte("nak-id"))
+	nakFrame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: b.session, Seq: 1, FramesLeft: 1}, []byte("nak-id"))
 	reply(480, nakFrame, true, proto.FrameNAK)
 
 	b.Write([]byte("need-break"))
@@ -316,8 +316,8 @@ func TestStationIDListenerACKID(t *testing.T) {
 	// Garbled burst still gets a NAK ACK_ID.
 	_, garb, now4 := sidConnect(t)
 	sidAgeOwn(garb, 480)
-	f1 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: garb.session, Seq: 1, FramesLeft: 1}, []byte("nak-ok"))
-	f2 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: garb.session, Seq: 2, FramesLeft: 0}, []byte("nak-bad"))
+	f1 := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: garb.session, Seq: 1, FramesLeft: 1}, []byte("nak-ok"))
+	f2 := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: garb.session, Seq: 2, FramesLeft: 0}, []byte("nak-bad"))
 	rng := rand.New(rand.NewSource(7))
 	for i := proto.ChirpSamples; i < len(f2); i++ {
 		f2[i] = rng.NormFloat64() * 0.2
@@ -352,7 +352,7 @@ func TestStationIDListenerACKID(t *testing.T) {
 
 func TestStationIDACKIDUsesCurrentAPP(t *testing.T) {
 	_, b, now := sidConnect(t)
-	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: b.session, Seq: 1, FramesLeft: 0}, []byte("app-id"))
+	frame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: b.session, Seq: 1, FramesLeft: 0}, []byte("app-id"))
 	sidAgeOwn(b, 480)
 	b.SetAppSig(true)
 	sidPush(b, now, frame)
@@ -370,7 +370,7 @@ func TestStationIDACKIDUsesCurrentAPP(t *testing.T) {
 	b.txPCM = nil
 	b.SetAppSig(true)
 	b.rxSeq = 0
-	nak := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: b.session, Seq: 1, FramesLeft: 1}, []byte("nak-app"))
+	nak := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: b.session, Seq: 1, FramesLeft: 1}, []byte("nak-app"))
 	sidPush(b, now, nak)
 	if len(b.txPCM) > 0 {
 		if cf := sidDecode(t, b.txPCM); cf.Type == proto.FrameNAK && !cf.APP {
@@ -446,7 +446,7 @@ func TestStationIDHandover(t *testing.T) {
 
 	sidAgeOwn(b, 480)
 	b.Write([]byte("short-data-ok"))
-	over := ctrlFrame{Type: proto.FrameOVER, Session: b.session, Seq: b.turnN + 1, Gear: 3, SNR: 6, StationID: true, Long: true, Version: proto.ProtoVersion, From: "KE0AAA"}
+	over := ctrlFrame{Type: proto.FrameOVER, Session: b.session, Seq: b.turnN + 1, Gear: 5, SNR: 6, StationID: true, Long: true, Version: proto.ProtoVersion, From: "KE0AAA"}
 	b.handleControl(over)
 	if len(b.txPCM) == 0 {
 		t.Fatal("new holder sent nothing")
@@ -587,7 +587,7 @@ func TestStationIDForcedListener(t *testing.T) {
 
 func TestStationIDReceiveChecks(t *testing.T) {
 	a, b, now := sidConnect(t)
-	good := ctrlFrame{Type: proto.FrameACK, Session: a.session, Seq: 1, Gear: 3, Long: true, StationID: true, Version: proto.ProtoVersion, From: "KE0BBB"}
+	good := ctrlFrame{Type: proto.FrameACK, Session: a.session, Seq: 1, Gear: 5, Long: true, StationID: true, Version: proto.ProtoVersion, From: "KE0BBB"}
 	pcm := encodeCtrlPCM(good)
 	sidPush(a, now, pcm)
 
@@ -622,7 +622,7 @@ func TestStationIDReceiveChecks(t *testing.T) {
 	a.awaitAck = false
 	a.awaitStatus = false
 	before := a.samplesNow()
-	stale := ctrlFrame{Type: proto.FrameACK, Session: a.session, Seq: 99, Gear: 3, Long: true, StationID: true, Version: 9, From: "KE0BBB"}
+	stale := ctrlFrame{Type: proto.FrameACK, Session: a.session, Seq: 99, Gear: 5, Long: true, StationID: true, Version: 9, From: "KE0BBB"}
 	a.handleControl(stale)
 	if !a.lastPeerIDSet || a.lastPeerID < before {
 		t.Fatal("stale ACK_ID did not update lastPeerID")

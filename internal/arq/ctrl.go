@@ -106,6 +106,11 @@ func ackIDInnerType(t byte) bool {
 }
 
 func (e *Engine) packAndModulate(c ctrlFrame) ([]float64, error) {
+	c.Gear = e.txWireGear(int(c.Gear))
+	if c.Type == proto.FrameCONACK {
+		c.FirstGear = int(e.txWireGear(c.FirstGear))
+		c.Gear = byte(c.FirstGear)
+	}
 	if c.Long || longCtrlType(c.Type) {
 		return e.modulateLong(c)
 	}

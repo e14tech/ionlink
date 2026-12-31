@@ -148,10 +148,138 @@ func (e *Engine) lookingForData() bool {
 	return e.canReceiveData() || e.canConfirmHandoff()
 }
 
+func (e *Engine) applyGearLSNR(d phy.GearLDetection) {
+	if e.holdSNROn {
+		e.snr = e.holdSNR
+		e.snrValid = true
+		e.emitSNROnce()
+		return
+	}
+	if d.SNRValid {
+		e.snr = d.SNRDB
+		e.snrValid = true
+		e.emitSNROnce()
+		return
+	}
+	// Keep the previous valid local SNR, the same rule as applyChirpSNR.
+}
+
+func (e *Engine) gearLResultToDecode(res phy.GearLResult) phy.DecodeResult {
+	h := phy.DataHeader{
+		Type:       res.Header.Type,
+		Session:    res.Header.Session,
+		Seq:        res.Header.Seq,
+		Length:     byte(res.Header.Length),
+		Comp:       res.Header.Comp,
+		Gear:       0,
+		FramesLeft: 0,
+		BurstLen:   0,
+	}
+	user, ok := phy.ExpandPayload(h, res.Payload)
+	return phy.DecodeResult{
+		Header:  h,
+		Payload: user,
+		Air:     append([]byte(nil), res.Payload...),
+		OK:      ok && !res.Reserved && res.Header.Type == proto.FrameDATA,
+		Gear:    0,
+	}
+}
+
+func (e *Engine) gearLAcceptable(res phy.GearLResult) bool {
+	if res.Reserved || res.Header.Type != proto.FrameDATA {
+		return false
+	}
+	if e.state != StateConnected || res.Header.Session != e.session {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) gearLSearchBlocked() bool {
+	// A held control-frame guard blocks a new gear L search. A false FSK
+	// candidate from gear L tones is not a completed control frame.
+	if e.fskLock && e.lastFSKEnd > 0 {
+		at := e.rxBufStart()
+		if at+48 < e.lastFSKEnd {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) tryDecodeGearL(samples []float64) (phy.GearLResult, int, bool) {
+	if e.gearLSearchBlocked() {
+		return phy.GearLResult{}, 0, false
+	}
+	if len(e.rxGearLHold) >= phy.GearLSamples {
+		samples = e.rxGearLHold
+	}
+	if len(samples) < phy.GearLSamples {
+		return phy.GearLResult{}, 0, false
+	}
+	cands := phy.DetectGearL(samples)
+	for _, d := range cands {
+		if e.lastFSKEnd > 0 && e.chirpInFSKGuard(d.Start) {
+			continue
+		}
+		res, err := phy.DecodeAtGearL(samples, d)
+		if err != nil {
+			e.noteFailedGearL(d)
+			continue
+		}
+		if e.gearLAcceptable(res) {
+			return res, d.Start + phy.GearLSamples, true
+		}
+	}
+	return phy.GearLResult{}, 0, false
+}
+
+func (e *Engine) noteFailedGearL(d phy.GearLDetection) {
+	if !e.canReceiveData() {
+		return
+	}
+	e.rxDecodeAbs = e.rxBufStart() + int64(d.Start)
+	e.noteRXBurst(phy.DecodeResult{Gear: 0, Header: phy.DataHeader{Gear: 0, Session: e.session}})
+	e.rxBurstKnown = true
+	e.rxBurstGear = 0
+	e.rxLastLeft = 0
+	e.noteBurstTiming(0, 0)
+	e.setRXLock(false)
+	e.rxLockGearL = false
+}
+
+func (e *Engine) acceptGearL(res phy.GearLResult, need int) {
+	e.snrEventSent = false
+	e.applyGearLSNR(res.GearLDetection)
+	dec := e.gearLResultToDecode(res)
+	if !dec.OK {
+		return
+	}
+	e.incomingG = 0
+	e.rxExpectGear = -1
+	e.markFrameEnd(phy.GearLSamples)
+	frameEnd := e.samplesNow()
+	e.acceptData(dec)
+	e.clearFSKInsideData(e.rxLockAbs, frameEnd)
+	e.setRXLock(false)
+	e.clearRXPCM()
+	e.rxGearLHold = nil
+}
+
+func (e *Engine) trimGearLRX() {
+	if e.rxLockChirp || e.rxLockGearL {
+		return
+	}
+	keep := phy.GearLSamples + proto.SampleRate
+	if len(e.rxPCM) > keep {
+		e.discardRX(len(e.rxPCM) - keep)
+	}
+}
+
 func (e *Engine) trimIdleRX() {
 	// The FSK receiver keeps its own ring, so a held FSK lock does not need
 	// this buffer. A data chirp lock still keeps its audio.
-	if e.rxLockChirp {
+	if e.rxLockChirp || e.rxLockGearL {
 		return
 	}
 	keep := chirpPreRollSamples + proto.ChirpSamples
@@ -180,12 +308,25 @@ func (e *Engine) consumeRX() {
 	// FSK control decode uses its own sample ring. Data chirp search stays
 	// independent so a false arriving notice cannot hide a data frame.
 	if !e.lookingForData() {
-		if !e.rxLockChirp {
+		if !e.rxLockChirp && !e.rxLockGearL {
 			e.trimIdleRX()
 		}
 		return
 	}
 	for iter := 0; iter < 64; iter++ {
+		if e.rxLock && e.rxLockGearL {
+			if e.consumeGearLLock() {
+				continue
+			}
+			return
+		}
+		if !e.rxLock && (e.gear == 0 || e.rxExpectGear == 0) && len(e.rxPCM) >= phy.GearLSamples/4 && !e.gearLSearchBlocked() {
+			e.setRXLock(true)
+			e.rxLockGearL = true
+			e.rxLockChirp = false
+			e.rxLockOff = 0
+			e.rxLockAbs = e.rxBufStart()
+		}
 		if len(e.rxPCM) < proto.ChirpSamples+chirpPreRollSamples {
 			if len(e.rxPCM) < proto.ChirpSamples+64 {
 				return
@@ -255,9 +396,45 @@ func (e *Engine) consumeRX() {
 			}
 			e.rxScanLen = len(e.rxPCM)
 			r := e.detectDataChirp()
+			if res, need, ok := e.tryDecodeGearL(e.rxGearLHold); ok {
+				chirpOK := false
+				if r.Found && !e.chirpInFSKGuard(r.Offset) {
+					n := e.minDecodeSamples()
+					if r.Offset >= 0 && r.Offset+n <= len(e.rxPCM) {
+						aligned := e.rxPCM
+						if absf(r.CFOHz) > 0.5 {
+							aligned = syncx.ApplyCFOCorrection(aligned, r.CFOHz)
+						}
+						dec := phy.DecodeDataFrame(aligned[r.Offset:], 1, nil)
+						if !dec.OK {
+							for _, g := range e.rxCandidateGears() {
+								needG := phy.FrameSamples(g)
+								if r.Offset+needG <= len(aligned) {
+									dec = phy.DecodeDataFrame(aligned[r.Offset:r.Offset+needG], g, nil)
+									if dec.OK && dec.Header.Session == e.session {
+										chirpOK = true
+										break
+									}
+								}
+							}
+						} else if dec.Header.Session == e.session {
+							chirpOK = true
+						}
+					}
+				}
+				if !chirpOK {
+					e.setRXLock(true)
+					e.rxLockGearL = true
+					e.rxLockChirp = false
+					e.rxLockOff = res.Start
+					e.rxLockAbs = e.rxBufStart() + int64(res.Start)
+					e.acceptGearL(res, need)
+					continue
+				}
+			}
 			if !r.Found {
 				e.rxPendLen = 0
-				e.trimIdleRX()
+				e.trimGearLRX()
 				return
 			}
 			if !e.rxBulk {
@@ -413,6 +590,17 @@ func (e *Engine) consumeRX() {
 			continue
 		}
 
+		if len(e.rxGearLHold) >= phy.GearLSamples || len(e.rxPCM) >= phy.GearLSamples {
+			if res, gneed, gok := e.tryDecodeGearL(e.rxPCM); gok {
+				e.setRXLock(true)
+				e.rxLockGearL = true
+				e.rxLockChirp = false
+				e.rxLockOff = res.Start
+				e.rxLockAbs = e.rxBufStart() + int64(res.Start)
+				e.acceptGearL(res, gneed)
+				continue
+			}
+		}
 		dec, need, ready := e.decodeDataSearch(aligned, peak)
 		if ready && !dec.OK && e.rxBulk {
 			if r := syncx.Detect(e.rxPCM, 0.18); r.Found && !r.Double {
@@ -541,4 +729,59 @@ func (e *Engine) consumeRX() {
 			return
 		}
 	}
+}
+
+func (e *Engine) consumeGearLLock() bool {
+	need := phy.GearLSamples
+	if len(e.rxGearLHold) < need && len(e.rxPCM) < need {
+		if !e.rxLockHolding() {
+			e.setRXLock(false)
+			e.rxLockGearL = false
+			return true
+		}
+		return false
+	}
+	if e.rxLockOff < 0 || need > len(e.rxPCM) {
+		e.setRXLock(false)
+		return true
+	}
+	src := e.rxGearLHold
+	if len(src) < phy.GearLSamples {
+		src = e.rxPCM
+	}
+	dets := phy.DetectGearL(src)
+	var d phy.GearLDetection
+	found := false
+	for _, c := range dets {
+		c.Start += 0
+		if e.chirpInFSKGuard(c.Start) {
+			continue
+		}
+		d = c
+		found = true
+		break
+	}
+	if !found {
+		d = phy.GearLDetection{Start: e.rxLockOff}
+	}
+	res, err := phy.DecodeAtGearL(src, d)
+	if err == nil && e.gearLAcceptable(res) {
+		e.acceptGearL(res, d.Start+phy.GearLSamples)
+		return true
+	}
+	if found {
+		e.noteFailedGearL(d)
+	}
+	if !e.rxLockHolding() {
+		e.setRXLock(false)
+		drop := e.rxLockOff + phy.GearLSamples
+		if drop > len(e.rxPCM) {
+			drop = len(e.rxPCM)
+		}
+		if drop > 0 {
+			e.discardRX(drop)
+		}
+		return true
+	}
+	return false
 }

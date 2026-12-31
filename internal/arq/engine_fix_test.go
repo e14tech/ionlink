@@ -65,7 +65,7 @@ func TestSecondCall500HzStartsAtGear2(t *testing.T) {
 		now = now.Add(30 * time.Millisecond)
 	}
 	g := gearFromAudio(burst)
-	if g < 0 || g > 2 {
+	if g < 0 || g > 3 {
 		t.Fatalf("first 500 Hz burst gear %d, want 2 or lower", g)
 	}
 }
@@ -74,16 +74,16 @@ func TestSecondCall500HzStartsAtGear2(t *testing.T) {
 func TestLiveStallKeepsFollowingFrame(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clk := func() time.Time { return now }
-	tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
-	rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 	tx.state, rx.state = StateConnected, StateConnected
 	tx.setTurn(turnHolder)
 	rx.setTurn(turnListener)
 	tx.session, rx.session = 7, 7
-	pay := payloadN(proto.MaxPayload(5)*2, 3)
+	pay := payloadN(proto.MaxPayload(7)*2, 3)
 	tx.Write(pay)
 	burst := tx.PullTX()
-	one := phy.FrameSamples(5)
+	one := phy.FrameSamples(7)
 	if len(burst) < 2*one {
 		t.Fatal("need two frames")
 	}
@@ -93,7 +93,7 @@ func TestLiveStallKeepsFollowingFrame(t *testing.T) {
 	rx.PushRX(bad[:one])
 	rx.PushRX(bad[one : one+1200])
 	feedLive(rx, &now, append(bad[one+1200:], make([]float64, proto.SampleRate)...))
-	want2 := pay[proto.MaxPayload(5):]
+	want2 := pay[proto.MaxPayload(7):]
 	got := make([]byte, len(pay)+4)
 	n := rx.Read(got)
 	ok := n >= len(want2) && bytes.Contains(got[:n], want2)
@@ -112,7 +112,7 @@ func TestLiveStallKeepsFollowingFrame(t *testing.T) {
 
 // S4. Fails if STATUS leaves the previous receive burst active.
 func TestCancelQueuedReplyClearsBurst(t *testing.T) {
-	e := New(Config{MyCall: "B", Session: 9, StartGear: 5})
+	e := New(Config{MyCall: "B", Session: 9, StartGear: 7})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnListener)
 	e.rxBurstActive = true
@@ -120,7 +120,7 @@ func TestCancelQueuedReplyClearsBurst(t *testing.T) {
 	e.rxBurstList = []byte{1}
 	e.rxBurstGear = 5
 	e.rxBurstDecoded = true
-	e.handleControl(ctrlFrame{Type: proto.FrameSTATUS, Session: 9, Seq: 0, Gear: 5})
+	e.handleControl(ctrlFrame{Type: proto.FrameSTATUS, Session: 9, Seq: 0, Gear: 7})
 	if e.rxBurstActive || len(e.rxPendSoft) != 0 || len(e.rxBurstList) != 0 || e.rxBurstGear != -1 || e.rxBurstDecoded {
 		t.Fatalf("burst leftover active=%v pend=%d list=%d gear=%d decoded=%v", e.rxBurstActive, len(e.rxPendSoft), len(e.rxBurstList), e.rxBurstGear, e.rxBurstDecoded)
 	}
@@ -157,18 +157,18 @@ func TestSpoiledFirstKeepsLaterFrames(t *testing.T) {
 		for _, fade := range []bool{false, true} {
 			now := time.Unix(1000, 0)
 			clk := func() time.Time { return now }
-			tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+			tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 			rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: sit, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 			tx.state, rx.state = StateConnected, StateConnected
 			tx.setTurn(turnHolder)
 			rx.setTurn(turnListener)
 			tx.session, rx.session = 7, 7
 			rx.gear, rx.txGear = sit, sit
-			n := proto.DefaultBurst(5)
-			pay := payloadN(proto.MaxPayload(5)*n, 4)
+			n := proto.DefaultBurst(7)
+			pay := payloadN(proto.MaxPayload(7)*n, 4)
 			tx.Write(pay)
 			burst := tx.PullTX()
-			one := phy.FrameSamples(5)
+			one := phy.FrameSamples(7)
 			bad := spoilBody(burst, proto.ChirpSamples, one)
 			if fade {
 				// A 0.05 fade alone still decodes frame 1, so add noise on top of
@@ -180,8 +180,8 @@ func TestSpoiledFirstKeepsLaterFrames(t *testing.T) {
 				}
 			}
 			feedLive(rx, &now, append(bad, make([]float64, proto.SampleRate)...))
-			first := pay[:proto.MaxPayload(5)]
-			want := pay[proto.MaxPayload(5) : 2*proto.MaxPayload(5)]
+			first := pay[:proto.MaxPayload(7)]
+			want := pay[proto.MaxPayload(7) : 2*proto.MaxPayload(7)]
 			held, heldFirst := false, false
 			for _, v := range rx.rxHold {
 				if len(v) > 0 && bytes.Equal(v, want) {
@@ -270,7 +270,7 @@ func TestMixedGearSpoiledFirstKeepsRest(t *testing.T) {
 }
 
 func TestPlaceFailedSlot(t *testing.T) {
-	frame := phy.FrameSamples(7)
+	frame := phy.FrameSamples(9)
 	if slot, ok := placeFailedSlot(1000, 1000, frame); !ok || slot != 0 {
 		t.Fatalf("exact slot 0: %d %v", slot, ok)
 	}
@@ -286,7 +286,7 @@ func TestPlaceFailedSlot(t *testing.T) {
 	if _, ok := placeFailedSlot(1000+121, 1000, frame); ok {
 		t.Fatal("outside tolerance accepted")
 	}
-	f8 := phy.FrameSamples(8)
+	f8 := phy.FrameSamples(10)
 	if slot, ok := placeFailedSlot(50+int64(2*f8), 50, f8); !ok || slot != 2 {
 		t.Fatalf("gear 8 slot: %d %v", slot, ok)
 	}
@@ -296,17 +296,17 @@ func TestPlaceFailedSlot(t *testing.T) {
 func TestFailedThenDecodedKeepsSoftBits(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clk := func() time.Time { return now }
-	tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
-	rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: 5, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 	tx.state, rx.state = StateConnected, StateConnected
 	tx.setTurn(turnHolder)
 	rx.setTurn(turnListener)
 	tx.session, rx.session = 7, 7
 	// Use 3 frames so the burst is still open (no reply yet) when frame 2 decodes
 	// and places frame 1's pending soft bits under seq 1.
-	tx.Write(payloadN(proto.MaxPayload(5)*3, 5))
+	tx.Write(payloadN(proto.MaxPayload(7)*3, 5))
 	burst := tx.PullTX()
-	one := phy.FrameSamples(5)
+	one := phy.FrameSamples(7)
 	// 0.3 s lead silence keeps the burst away from absolute sample 0.
 	bad := append(make([]float64, 3600), spoilBody(burst, proto.ChirpSamples, one)...)
 	saw := false
@@ -370,7 +370,7 @@ func TestListenerHangupWaitsAfterLock(t *testing.T) {
 
 // G2. Fails if a new session keeps the previous burst gear.
 func TestNewSessionResetsBurstGear(t *testing.T) {
-	e := New(Config{MyCall: "B", Listen: true, Session: 9, StartGear: 3})
+	e := New(Config{MyCall: "B", Listen: true, Session: 9, StartGear: 5})
 	e.rxBurstGear = 5
 	e.handleControl(testCONNECT(9, "KE0AAA", e.cfg.MyCall))
 	if e.rxBurstGear != -1 {
@@ -380,7 +380,7 @@ func TestNewSessionResetsBurstGear(t *testing.T) {
 
 // m2. Fails if Ping queues STATUS while audio is already waiting.
 func TestPingFailsWhenAudioQueued(t *testing.T) {
-	e := New(Config{MyCall: "A", Session: 9, StartGear: 3})
+	e := New(Config{MyCall: "A", Session: 9, StartGear: 5})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnHolder)
 	e.queueControl(ctrlFrame{Type: proto.FrameACKOVER, Session: 9, Seq: 1})
@@ -395,8 +395,8 @@ func TestPingFailsWhenAudioQueued(t *testing.T) {
 // Gear 0 heard on every 2300 Hz receiver gear.
 func TestGear0HeardOnEveryReceiverGear(t *testing.T) {
 	p := payloadN(20, 2)
-	f := phy.EncodeDataFrame(0, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
-	for _, sit := range []int{3, 4, 5, 6, 7, 8} {
+	f := phy.EncodeDataFrame(1, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
+	for _, sit := range []int{5, 6, 7, 8, 9, 10} {
 		now := time.Unix(1000, 0)
 		rx := searchListener(&now, sit)
 		got := searchFeed(rx, &now, append(append([]float64{}, f...), make([]float64, 24000)...), 1e-4, nil)
@@ -407,11 +407,11 @@ func TestGear0HeardOnEveryReceiverGear(t *testing.T) {
 }
 
 func TestReplyTimingT10(t *testing.T) {
-	for gear := 0; gear <= 8; gear++ {
+	for _, gear := range []int{1, 2, 3, 5, 6, 7, 8, 9, 10} {
 		now := time.Unix(1_700_000_000, 0)
 		clk := func() time.Time { return now }
 		bw := 2300
-		if gear <= 2 {
+		if gear <= 3 {
 			bw = 500
 		}
 		n := proto.DefaultBurst(gear)

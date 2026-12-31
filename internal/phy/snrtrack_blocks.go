@@ -58,7 +58,7 @@ const (
 // excluded from the blocks. gear must be an OFDM gear.
 func MeasureBlockSNROFDM(samples []float64, start, gear int, cfoHz float64, noise SNRTrackNoise, decoded *DecodeResult) SNRTrackFrame {
 	failed := decoded != nil && !decoded.OK
-	if start < 0 || gear < 0 || gear > proto.MaxGear || !proto.Gears[gear].OFDM {
+	if start < 0 || !proto.IsOFDMGear(gear) {
 		return snrTrackInvalidFrame(failed)
 	}
 	mode := ModeForGear(gear)

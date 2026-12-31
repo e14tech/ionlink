@@ -250,7 +250,7 @@ func (s *Server) exec(line string) string {
 	case "BUFFER":
 		return "BUFFER " + strconv.Itoa(s.Engine.Buffer())
 	case "GEAR":
-		return "GEAR " + strconv.Itoa(s.Engine.Gear())
+		return "GEAR " + proto.GearLabel(s.Engine.Gear())
 	case "SNR":
 		return fmt.Sprintf("SNR %.1f", s.Engine.SNR())
 	case "COMP":

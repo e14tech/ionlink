@@ -9,8 +9,8 @@ import (
 )
 
 func TestMultiCodewordBurstDelivery(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 11, NoCompress: true})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 7, MaxRetry: 12, Session: 11, NoCompress: true})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 9, MaxRetry: 12, Session: 11, NoCompress: true})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 9, MaxRetry: 12, Session: 11, NoCompress: true})
 	a.Connect("KE0AAA", "KE0BBB")
 	payload := bytes.Repeat([]byte("burst-payload-"), 30)
 	wrote := false
@@ -43,8 +43,8 @@ func TestMultiCodewordBurstStreamingDelivery(t *testing.T) {
 	// (known gear 7 issue). Gear 5 was tried, but its default burst is 4 frames
 	// (252 bytes), less than the 420-byte payload, so one burst cannot deliver
 	// it. Gear 8 carries 8-frame bursts and all 7 frames decode alone.
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 12, Session: 11, NoCompress: true})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 12, Session: 11, NoCompress: true})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 10, MaxRetry: 12, Session: 11, NoCompress: true})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 10, MaxRetry: 12, Session: 11, NoCompress: true})
 	a.Connect("KE0AAA", "KE0BBB")
 	for step := 0; step < 80 && (a.State() != StateConnected || b.State() != StateConnected); step++ {
 		exchangeOnce(a, b)
@@ -77,8 +77,8 @@ func TestMultiCodewordBurstStreamingDelivery(t *testing.T) {
 }
 
 func TestSelectiveRetransmitDroppedCodeword(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 16, Session: 12, NoCompress: true, MaxBurst: 4})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 16, Session: 12, NoCompress: true, MaxBurst: 4})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 16, Session: 12, NoCompress: true, MaxBurst: 4})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 16, Session: 12, NoCompress: true, MaxBurst: 4})
 	a.Connect("KE0AAA", "KE0BBB")
 	payload := bytes.Repeat([]byte("selective-arq-"), 24)
 	wrote := false
@@ -167,8 +167,8 @@ func TestSelectiveRetransmitDroppedCodeword(t *testing.T) {
 }
 
 func TestQRNBurstFallback(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 32, Session: 13, NoCompress: true})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 32, Session: 13, NoCompress: true})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 32, Session: 13, NoCompress: true})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 32, Session: 13, NoCompress: true})
 	a.Connect("KE0AAA", "KE0BBB")
 	payload := bytes.Repeat([]byte("qrn-fallback-"), 20)
 	wrote := false
@@ -231,8 +231,8 @@ func TestBurstThroughputBeatsSingleFrame(t *testing.T) {
 }
 
 func runThroughput(payload []byte, maxBurst int) (int, bool) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 12, Session: 14, NoCompress: true, MaxBurst: maxBurst})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 6, MaxRetry: 12, Session: 14, NoCompress: true, MaxBurst: maxBurst})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 12, Session: 14, NoCompress: true, MaxBurst: maxBurst})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 8, MaxRetry: 12, Session: 14, NoCompress: true, MaxBurst: maxBurst})
 	a.Connect("KE0AAA", "KE0BBB")
 	wrote := false
 	samples := 0

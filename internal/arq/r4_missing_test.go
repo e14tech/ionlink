@@ -13,7 +13,7 @@ func pairEngines(gear int) (*Engine, *Engine, *time.Time) {
 	now := time.Unix(1000, 0)
 	clk := func() time.Time { return now }
 	bw := 2300
-	if gear <= 2 {
+	if gear <= 3 {
 		bw = 500
 	}
 	tx := New(Config{MyCall: "A", Bandwidth: bw, StartGear: gear, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1, RandSeed: 1})
@@ -29,8 +29,8 @@ func pairEngines(gear int) (*Engine, *Engine, *time.Time) {
 
 // Must-fix 1. Fails if a failed copy is combined twice or stored under the wrong number.
 func TestMustFix1NoDoubleCount(t *testing.T) {
-	tx, rx, now := pairEngines(5)
-	tx.Write(payloadN(proto.MaxPayload(5), 1))
+	tx, rx, now := pairEngines(7)
+	tx.Write(payloadN(proto.MaxPayload(7), 1))
 	burst := tx.PullTX()
 	bad := spoilBody(burst, proto.ChirpSamples, len(burst))
 	// Check while the failed copy is still pending (burst open, nothing decoded
@@ -52,14 +52,14 @@ func TestMustFix1NoDoubleCount(t *testing.T) {
 	if !pending {
 		t.Fatal("failed copy was never pending, so the check before placement did not run")
 	}
-	tx2, rx2, now2 := pairEngines(5)
+	tx2, rx2, now2 := pairEngines(7)
 	// Four frames, so the burst stays open after frame 2 decodes and frame 1's
 	// soft bits can be seen before the reply. With two frames, frame 2 is the
 	// last one and is decoded only after the reply is due, so the NAK goes out
 	// in the same step and keepNAKSoftBits drops frame 1's bits.
-	tx2.Write(payloadN(proto.MaxPayload(5)*proto.DefaultBurst(5), 2))
+	tx2.Write(payloadN(proto.MaxPayload(7)*proto.DefaultBurst(7), 2))
 	burst2 := tx2.PullTX()
-	one := phy.FrameSamples(5)
+	one := phy.FrameSamples(7)
 	bad2 := spoilBody(burst2, proto.ChirpSamples, one)
 	saw := false
 	for off := 0; off < len(bad2)+24000; off += 360 {
@@ -80,16 +80,16 @@ func TestMustFix1NoDoubleCount(t *testing.T) {
 	if !saw {
 		t.Fatal("second frame never decoded, so Passes was not checked")
 	}
-	tx3, rx3, now3 := pairEngines(5)
+	tx3, rx3, now3 := pairEngines(7)
 	rx3.rxSeq = 2
-	p1 := payloadN(proto.MaxPayload(5), 3)
-	p2 := payloadN(proto.MaxPayload(5), 4)
+	p1 := payloadN(proto.MaxPayload(7), 3)
+	p2 := payloadN(proto.MaxPayload(7), 4)
 	rx3.rxHold[1] = append([]byte(nil), p1...)
 	rx3.rxHold[2] = append([]byte(nil), p2...)
 	tx3.seq = 0
 	tx3.Write(append(append([]byte(nil), p1...), p2...))
 	burst3 := tx3.PullTX()
-	one3 := phy.FrameSamples(5)
+	one3 := phy.FrameSamples(7)
 	bad3 := append(spoilBody(burst3, proto.ChirpSamples, one3), make([]float64, proto.SampleRate)...)
 	// Frame 2 is the last frame and is already delivered, so it is decoded only
 	// after the reply is due. The burst closes in the same step, which clears
@@ -113,18 +113,18 @@ func TestMustFix1NoDoubleCount(t *testing.T) {
 func TestSparkyBRepeatedBurstGear7(t *testing.T) {
 	now := time.Unix(1000, 0)
 	clk := func() time.Time { return now }
-	tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
-	rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: 7, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	tx := New(Config{MyCall: "A", Bandwidth: 2300, StartGear: 9, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
+	rx := New(Config{MyCall: "B", Bandwidth: 2300, StartGear: 9, Session: 7, LiveTiming: true, Now: clk, NoCompress: true, IdleLimit: -1})
 	tx.state, rx.state = StateConnected, StateConnected
 	tx.setTurn(turnHolder)
 	rx.setTurn(turnListener)
 	tx.session, rx.session = 7, 7
 	rx.rxSeq = 9
 	tx.seq = 7
-	pay := payloadN(proto.MaxPayload(7)*4, 7)
+	pay := payloadN(proto.MaxPayload(9)*4, 7)
 	tx.Write(pay)
 	burst := tx.PullTX()
-	one := phy.FrameSamples(7)
+	one := phy.FrameSamples(9)
 	if len(burst) < 4*one {
 		t.Fatalf("burst frames short: %d", len(burst)/one)
 	}
@@ -179,7 +179,7 @@ func TestSparkyBRepeatedBurstGear7(t *testing.T) {
 // Sparky C / R7. Fails if the 100 ms grace is applied to the wrong lock.
 func TestSparkyCReplyGrace(t *testing.T) {
 	mk := func() *Engine {
-		e := New(Config{MyCall: "B", Session: 9, StartGear: 5, LiveTiming: true, IdleLimit: -1})
+		e := New(Config{MyCall: "B", Session: 9, StartGear: 7, LiveTiming: true, IdleLimit: -1})
 		e.state, e.session = StateConnected, 9
 		e.setTurn(turnListener)
 		e.rxOpen, e.rxBurstKnown, e.rxBurstDecoded = true, true, true
@@ -199,7 +199,7 @@ func TestSparkyCReplyGrace(t *testing.T) {
 	b := mk()
 	b.rxLastLeft = 1
 	b.rxLock = true
-	frame := phy.FrameSamples(5)
+	frame := phy.FrameSamples(7)
 	b.rxLockAbs = b.rxBurstEnd - int64(frame) - b.txSamples
 	b.maybeCloseRXBurst(0)
 	if len(b.txPCM) != 0 {
@@ -220,11 +220,11 @@ func TestSparkyCReplyGrace(t *testing.T) {
 
 // MF-6. Fails if a partial resend with its first frame lost files later frames wrong.
 func TestPartialResendFirstLost(t *testing.T) {
-	tx, rx, now := pairEngines(5)
-	pay := payloadN(proto.MaxPayload(5)*2, 6)
+	tx, rx, now := pairEngines(7)
+	pay := payloadN(proto.MaxPayload(7)*2, 6)
 	tx.Write(pay)
 	burst := tx.PullTX()
-	one := phy.FrameSamples(5)
+	one := phy.FrameSamples(7)
 	feedLive(rx, now, append(spoilBody(burst, proto.ChirpSamples, one), make([]float64, proto.SampleRate)...))
 	nak := rx.PullTX()
 	if len(nak) == 0 {
@@ -254,7 +254,7 @@ func TestPartialResendFirstLost(t *testing.T) {
 			}
 		}
 	}
-	want := pay[proto.MaxPayload(5):]
+	want := pay[proto.MaxPayload(7):]
 	ok := false
 	for _, v := range rx.rxHold {
 		if bytesEqual(v, want) {
@@ -291,11 +291,11 @@ func bytesEqual(a, b []byte) bool {
 
 // Heard-NAK combining. Fails if a heard NAK drops soft bits that a later copy needs.
 func TestHeardNAKCombine(t *testing.T) {
-	tx, rx, now := pairEngines(5)
-	pay := payloadN(proto.MaxPayload(5)*2, 8)
+	tx, rx, now := pairEngines(7)
+	pay := payloadN(proto.MaxPayload(7)*2, 8)
 	tx.Write(pay)
 	burst := tx.PullTX()
-	one := phy.FrameSamples(5)
+	one := phy.FrameSamples(7)
 	// Frame 1 decodes and frame 2 fails, so frame 2 is the missing tail and its
 	// soft bits are kept at the NAK. 0.3 s of leading silence keeps the burst
 	// away from absolute sample 0.
@@ -335,11 +335,11 @@ func TestHeardNAKCombine(t *testing.T) {
 
 // Late earlier-frame recovery. Fails if the sum of frame 1 does not deliver both frames.
 func TestLateEarlierFrameRecovery(t *testing.T) {
-	tx, rx, now := pairEngines(5)
-	pay := payloadN(proto.MaxPayload(5)*2, 9)
+	tx, rx, now := pairEngines(7)
+	pay := payloadN(proto.MaxPayload(7)*2, 9)
 	tx.Write(pay)
 	burst := tx.PullTX()
-	one := phy.FrameSamples(5)
+	one := phy.FrameSamples(7)
 	// Copy 1: both frames fail so keepNAKSoftBits keeps frame 1's soft bits.
 	// Copy 2: frame 1 fails alone (independent noise, combines with copy 1 to
 	// decode) and frame 2 decodes, recovering frame 1 and delivering both.
@@ -363,11 +363,11 @@ func TestLateEarlierFrameRecovery(t *testing.T) {
 
 // False chirp inside a burst. Fails if a failed lock inside frame 2 closes the burst.
 func TestFalseChirpInsideBurst(t *testing.T) {
-	tx, rx, now := pairEngines(5)
-	pay := payloadN(proto.MaxPayload(5)*4, 4)
+	tx, rx, now := pairEngines(7)
+	pay := payloadN(proto.MaxPayload(7)*4, 4)
 	tx.Write(pay)
 	burst := tx.PullTX()
-	one := phy.FrameSamples(5)
+	one := phy.FrameSamples(7)
 	if len(burst) < 4*one {
 		t.Fatal("need four frames")
 	}
@@ -382,7 +382,7 @@ func TestFalseChirpInsideBurst(t *testing.T) {
 		if i == 1 {
 			continue
 		}
-		want := pay[i*proto.MaxPayload(5) : (i+1)*proto.MaxPayload(5)]
+		want := pay[i*proto.MaxPayload(7) : (i+1)*proto.MaxPayload(7)]
 		found := false
 		for _, v := range rx.rxHold {
 			if bytesEqual(v, want) {
@@ -412,8 +412,8 @@ func bytesContains(hay, needle []byte) bool {
 
 // One-frame gear-1 sum. Fails if two failed copies never combine.
 func TestOneFrameGear1Sum(t *testing.T) {
-	tx, rx, now := pairEngines(1)
-	pay := payloadN(proto.MaxPayload(1), 1)
+	tx, rx, now := pairEngines(2)
+	pay := payloadN(proto.MaxPayload(2), 1)
 	tx.Write(pay)
 	burst := tx.PullTX()
 	// Two independently noisy copies of the gear 1 frame: each fails alone,
@@ -429,7 +429,7 @@ func TestOneFrameGear1Sum(t *testing.T) {
 
 // F2. Fails if a held frame decoding again in a whole repeat is treated as a new missing frame.
 func TestHeldFrameWholeRepeat(t *testing.T) {
-	rx := New(Config{MyCall: "B", Session: 9, StartGear: 5, NoCompress: true})
+	rx := New(Config{MyCall: "B", Session: 9, StartGear: 7, NoCompress: true})
 	rx.state, rx.session = StateConnected, 9
 	rx.setTurn(turnListener)
 	rx.rxSeq = 0
@@ -501,10 +501,10 @@ func TestWaitStartsAfterBurstLeaves(t *testing.T) {
 // that starts after that gap, while the old one is still open, must close the
 // old burst without a reply.
 func TestNoReplyWhileNewFrameArriving(t *testing.T) {
-	tx, rx, now := pairEngines(7)
-	tx.Write(payloadN(proto.MaxPayload(7)*proto.DefaultBurst(7), 3))
+	tx, rx, now := pairEngines(9)
+	tx.Write(payloadN(proto.MaxPayload(9)*proto.DefaultBurst(9), 3))
 	burst := tx.PullTX()
-	one := phy.FrameSamples(7)
+	one := phy.FrameSamples(9)
 	feedLive(rx, now, burst[:one])
 	for g := 0; g < 25000; g += 360 {
 		rx.PushRX(make([]float64, 360))
@@ -517,10 +517,10 @@ func TestNoReplyWhileNewFrameArriving(t *testing.T) {
 		t.Fatal("reply queued before the new burst started")
 	}
 	oldList := append([]byte(nil), rx.rxBurstList...)
-	tx2, _, now2 := pairEngines(7)
+	tx2, _, now2 := pairEngines(9)
 	*now2 = *now
 	tx2.seq = 4
-	tx2.Write(payloadN(proto.MaxPayload(7)*2, 11))
+	tx2.Write(payloadN(proto.MaxPayload(9)*2, 11))
 	burst2 := tx2.PullTX()
 	if len(burst2) < proto.ChirpSamples {
 		t.Fatal("new burst chirp was short")
@@ -547,12 +547,12 @@ func TestNoReplyWhileNewFrameArriving(t *testing.T) {
 
 // G4-26. Fails if a recovered sum with the wrong sequence is accepted.
 func TestRecoveredSumWrongSeqRefused(t *testing.T) {
-	e := New(Config{MyCall: "B", Session: 9, StartGear: 5, NoCompress: true})
+	e := New(Config{MyCall: "B", Session: 9, StartGear: 7, NoCompress: true})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnListener)
 	pay := payloadN(20, 2)
-	frame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 4, Gear: 5}, pay)
-	dec := phy.DecodeDataFrame(frame, 5, nil)
+	frame := phy.EncodeDataFrame(7, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 4, Gear: 7}, pay)
+	dec := phy.DecodeDataFrame(frame, 7, nil)
 	if !dec.OK || len(dec.LLR) == 0 {
 		t.Fatal("could not make soft bits")
 	}
@@ -561,7 +561,7 @@ func TestRecoveredSumWrongSeqRefused(t *testing.T) {
 	if rec, ok := e.combineSoft(1, p, false); ok {
 		t.Fatalf("sum decoded as seq %d was accepted for slot 1", rec.dec.Header.Seq)
 	}
-	e2 := New(Config{MyCall: "B", Session: 9, StartGear: 5, NoCompress: true})
+	e2 := New(Config{MyCall: "B", Session: 9, StartGear: 7, NoCompress: true})
 	e2.state, e2.session = StateConnected, 9
 	e2.setTurn(turnListener)
 	e2.combineSoft(4, p, false)
@@ -572,11 +572,11 @@ func TestRecoveredSumWrongSeqRefused(t *testing.T) {
 
 // T10 extras. Fails if reply timing is wrong after a partial resend or a whole repeat.
 func TestReplyTimingAfterResend(t *testing.T) {
-	tx, rx, now := pairEngines(5)
-	pay := payloadN(proto.MaxPayload(5)*2, 5)
+	tx, rx, now := pairEngines(7)
+	pay := payloadN(proto.MaxPayload(7)*2, 5)
 	tx.Write(pay)
 	burst := tx.PullTX()
-	one := phy.FrameSamples(5)
+	one := phy.FrameSamples(7)
 	bad := spoilBody(burst, proto.ChirpSamples, one)
 	feedLive(rx, now, append(bad, make([]float64, proto.SampleRate)...))
 	nak := rx.PullTX()
@@ -611,7 +611,7 @@ func TestReplyTimingAfterResend(t *testing.T) {
 	if replyAt < 0 || replyAt < want-0.200 || replyAt > want+0.200 {
 		t.Fatalf("partial resend reply at %.3f, want %.3f within 200 ms", replyAt, want)
 	}
-	tx2, rx2, now2 := pairEngines(5)
+	tx2, rx2, now2 := pairEngines(7)
 	tx2.Write(pay)
 	burst2 := tx2.PullTX()
 	feedLive(rx2, now2, append(burst2, make([]float64, proto.SampleRate)...))
@@ -725,7 +725,7 @@ func findCombinePair(t *testing.T, frame []float64, gear int) ([]float64, []floa
 	t.Helper()
 	code := fec.CodeForN(proto.Gears[gear].LDPCN)
 	sigmas := []float64{0.10, 0.14, 0.18, 0.22, 0.28, 0.35, 0.45, 0.55, 0.70}
-	if gear <= 2 {
+	if gear <= 3 {
 		sigmas = []float64{0.42, 0.48, 0.55, 0.62, 0.70}
 	}
 	for _, sig := range sigmas {

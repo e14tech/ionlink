@@ -9,20 +9,20 @@ import (
 )
 
 func TestPackUnpackEngineControlFrames(t *testing.T) {
-	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, StartGear: 3})
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, StartGear: 5})
 	e.snr, e.snrValid = 6, true
 	e.appSig = true
 	cases := []ctrlFrame{
 		{Type: proto.FrameCONNECT, Session: 9, To: "KE0BBB", From: "KE0AAA", Long: true},
-		{Type: proto.FrameCONACK, Session: 9, To: "KE0AAA", From: "KE0BBB", Gear: 3, FirstGear: 3, Long: true},
+		{Type: proto.FrameCONACK, Session: 9, To: "KE0AAA", From: "KE0BBB", Gear: 5, FirstGear: 5, Long: true},
 		{Type: ctrlRefuse, Session: 9, To: "KE0AAA", From: "KE0BBB", Reason: refuseBandwidth, Long: true},
-		{Type: proto.FrameACK, Session: 9, Seq: 4, SACK: 0x05, Gear: 3, APP: true},
-		{Type: proto.FrameNAK, Session: 9, Seq: 7, SACK: 0x01, Gear: 2},
-		{Type: proto.FrameBREAK, Session: 9, Seq: 8, SACK: 0x40, Gear: 4, APP: true},
-		{Type: proto.FrameOVER, Session: 9, Seq: 3, Gear: 5},
-		{Type: proto.FrameACKOVER, Session: 9, Seq: 3, Gear: 4},
-		{Type: proto.FrameSTATUS, Session: 9, Seq: 2, Gear: 3},
-		{Type: proto.FrameDISC, Session: 9, Seq: 11, Gear: 3, Echo: false, Long: true, From: "KE0AAA"},
+		{Type: proto.FrameACK, Session: 9, Seq: 4, SACK: 0x05, Gear: 5, APP: true},
+		{Type: proto.FrameNAK, Session: 9, Seq: 7, SACK: 0x01, Gear: 3},
+		{Type: proto.FrameBREAK, Session: 9, Seq: 8, SACK: 0x40, Gear: 6, APP: true},
+		{Type: proto.FrameOVER, Session: 9, Seq: 3, Gear: 7},
+		{Type: proto.FrameACKOVER, Session: 9, Seq: 3, Gear: 6},
+		{Type: proto.FrameSTATUS, Session: 9, Seq: 2, Gear: 5},
+		{Type: proto.FrameDISC, Session: 9, Seq: 11, Gear: 5, Echo: false, Long: true, From: "KE0AAA"},
 	}
 	for _, in := range cases {
 		pcm, err := e.packAndModulate(in)
@@ -67,7 +67,7 @@ func TestPackUnpackEngineControlFrames(t *testing.T) {
 }
 
 func TestSACKBit0AndSeqWrap(t *testing.T) {
-	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, StartGear: 3, Session: 9, NoCompress: true})
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, StartGear: 5, Session: 9, NoCompress: true})
 	e.state, e.session = StateConnected, 9
 	e.setTurn(turnHolder)
 	e.seq = 255
@@ -77,7 +77,7 @@ func TestSACKBit0AndSeqWrap(t *testing.T) {
 		{seq: 1, user: []byte("c"), air: []byte("c")},
 	}
 	e.awaitAck = true
-	cf := ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 255, SACK: 0x01, Gear: 3} // bit 0 = seq 0 held
+	cf := ctrlFrame{Type: proto.FrameACK, Session: 9, Seq: 255, SACK: 0x01, Gear: 5} // bit 0 = seq 0 held
 	if !e.applySACK(cf) {
 		t.Fatal("SACK bit 0 rejected")
 	}
@@ -96,7 +96,7 @@ func TestSACKBit0AndSeqWrap(t *testing.T) {
 }
 
 func TestConnectCallsignsAndRefusals(t *testing.T) {
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5})
 	injectCONNECT(b, 9, "KE0AAA")
 	if b.State() != StateConnected || b.peer != "KE0AAA" {
 		t.Fatalf("answer state %s peer %s", b.State(), b.peer)
@@ -155,7 +155,7 @@ func TestConnectCallsignsAndRefusals(t *testing.T) {
 		t.Fatalf("missing refusal event: %v", lines)
 	}
 
-	rep := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3})
+	rep := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5})
 	injectCONNECT(rep, 9, "KE0AAA")
 	rep.PullTX()
 	rep.NoteTXDone()
@@ -166,7 +166,7 @@ func TestConnectCallsignsAndRefusals(t *testing.T) {
 }
 
 func TestSessionFilterAndReservedIgnored(t *testing.T) {
-	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
+	e := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 5})
 	e.Connect("KE0AAA", "KE0BBB")
 	injectCONACK(e, 9, "KE0BBB")
 	e.state, e.session = StateConnected, 9
@@ -180,7 +180,7 @@ func TestSessionFilterAndReservedIgnored(t *testing.T) {
 	if !e.awaitAck {
 		t.Fatal("wrong-session ACK was accepted")
 	}
-	e.handleControl(ctrlFrame{Type: proto.FrameACK, Session: 0, Seq: 1, Gear: 3})
+	e.handleControl(ctrlFrame{Type: proto.FrameACK, Session: 0, Seq: 1, Gear: 5})
 	if !e.awaitAck {
 		t.Fatal("session 0 ACK was accepted")
 	}
@@ -258,8 +258,8 @@ func TestRXLockArrivingAndCancel(t *testing.T) {
 }
 
 func TestDISCPlusIDEcho(t *testing.T) {
-	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
-	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
+	a := New(Config{MyCall: "KE0AAA", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 5})
+	b := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 5})
 	a.Connect("KE0AAA", "KE0BBB")
 	b.PushRX(a.PullTX())
 	a.PushRX(b.PullTX())
@@ -289,14 +289,14 @@ func TestDISCPlusIDEcho(t *testing.T) {
 
 func TestDataThreeSecondsAfterControlIsDelivered(t *testing.T) {
 	now := time.Unix(1000, 0)
-	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
+	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
 	rx.state, rx.session = StateConnected, 9
 	rx.gear, rx.txGear = 1, 1
 	rx.setTurn(turnListener)
 	p := []byte("01234567890123456789")
-	ctl := encodeCtrlPCM(ctrlFrame{Type: proto.FrameACK, Session: 71, Seq: 2, Gear: 3})
+	ctl := encodeCtrlPCM(ctrlFrame{Type: proto.FrameACK, Session: 71, Seq: 2, Gear: 5})
 	gap := make([]float64, 3*proto.SampleRate)
-	data := phy.EncodeDataFrame(0, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
+	data := phy.EncodeDataFrame(1, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
 	audio := append(append(append([]float64(nil), ctl...), gap...), data...)
 	audio = append(audio, make([]float64, proto.SampleRate)...)
 	var got []byte
@@ -433,7 +433,7 @@ func TestBothCRCValidEarlierIgnoresLaterDuplicate(t *testing.T) {
 		t.Fatal("later duplicate changed the session")
 	}
 
-	s := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
+	s := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 5})
 	s.state, s.session, s.peer = StateConnected, 9, "KE0AAA"
 	s.setTurn(turnListener)
 	s.handleFSKFrame(phy.FSKCtrlEvent{
@@ -477,7 +477,7 @@ func TestSessionEndClearsPeerSigAndFSK(t *testing.T) {
 }
 
 func dataListener(now *time.Time) *Engine {
-	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return *now }, NoCompress: true, IdleLimit: -1})
+	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 9, LiveTiming: true, Now: func() time.Time { return *now }, NoCompress: true, IdleLimit: -1})
 	rx.state, rx.session = StateConnected, 9
 	rx.gear, rx.txGear = 3, 3
 	rx.setTurn(turnListener)
@@ -527,7 +527,7 @@ func TestRepeatReplyUsesCurrentAPP(t *testing.T) {
 	now := time.Unix(1000, 0)
 	rx := dataListener(&now)
 	p := []byte("app-burst-one")
-	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 0}, p)
+	frame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 0}, p)
 	rx.appSig = true
 	if got := feedBurst(rx, &now, frame); string(got) != string(p) {
 		t.Fatalf("first burst got %q", got)
@@ -588,7 +588,7 @@ func TestSecondArrivingNoticeReleasedOnDecode(t *testing.T) {
 		t.Fatal("decode of the real frame left the later arriving lock held")
 	}
 
-	d := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, LiveTiming: true, Session: 9, StartGear: 3})
+	d := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, LiveTiming: true, Session: 9, StartGear: 5})
 	d.state, d.session = StateConnected, 9
 	d.setTurn(turnHolder)
 	d.awaitAck = true
@@ -618,13 +618,13 @@ func TestSecondArrivingNoticeReleasedOnDecode(t *testing.T) {
 }
 
 func TestRejectedControlDoesNotSuppressLaterDuplicate(t *testing.T) {
-	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
+	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 5})
 	e.state, e.session = StateConnected, 9
 	e.peer = "KE0AAA"
 	e.setTurn(turnHolder)
 	e.awaitAck = false
 	e.awaitStatus = false
-	brk := ctrlFrame{Type: proto.FrameBREAK, Session: 9, Seq: 1, Gear: 3}
+	brk := ctrlFrame{Type: proto.FrameBREAK, Session: 9, Seq: 1, Gear: 5}
 	if !e.framePassesEngineChecks(brk) {
 		t.Fatal("BREAK did not pass engine checks")
 	}
@@ -633,7 +633,7 @@ func TestRejectedControlDoesNotSuppressLaterDuplicate(t *testing.T) {
 	}
 	e.handleFSKFrame(phy.FSKCtrlEvent{
 		Kind: phy.FSKCtrlEventFrame, Length: phy.FSKCtrlLengthShort, Start: 3000, Score: 0.2,
-		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortBREAK, Session: 9, NextExp: 1, Gear: 3}},
+		Result: phy.FSKCtrlResult{Short: &phy.FSKCtrlShortFrame{Type: phy.FSKCtrlShortBREAK, Session: 9, NextExp: 1, Gear: 5}},
 	})
 	if e.State() != StateConnected {
 		t.Fatal("rejected BREAK changed the session")
@@ -656,7 +656,7 @@ func TestFSKLockAfterDataFrameKeptWhenTXPending(t *testing.T) {
 	rx := dataListener(&now)
 	rx.txSamples = 48000
 	p := []byte("tx-pending-data")
-	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
+	frame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
 	prefix := 4000
 	audio := append(make([]float64, prefix), frame...)
 	audio = append(audio, make([]float64, proto.SampleRate/2)...)
@@ -696,14 +696,14 @@ func TestFSKLockAfterDataFrameKeptWhenTXPending(t *testing.T) {
 
 func TestDataFoundWhileFalseFSKLockHeld(t *testing.T) {
 	now := time.Unix(1000, 0)
-	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
+	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
 	rx.state, rx.session = StateConnected, 9
 	rx.gear, rx.txGear = 3, 3
 	rx.setTurn(turnListener)
 	rx.holdFSKLock(phy.FSKCtrlEvent{Kind: phy.FSKCtrlEventArriving, Length: phy.FSKCtrlLengthShort, Start: 10, ExpectedEnd: 10 + phy.FSKCtrlShortSamples})
 	rx.fskLockUntil = rx.rxSamples + int64(20*proto.SampleRate)
 	p := []byte("lock-held-data-frame")
-	frame := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
+	frame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1}, p)
 	// The false lock guards one short-frame span. Data after that span must
 	// still be found while the uncancelled lock remains held.
 	audio := append(make([]float64, phy.FSKCtrlShortSamples+1440), frame...)
@@ -728,14 +728,14 @@ func TestDataFoundWhileFalseFSKLockHeld(t *testing.T) {
 
 func TestFalseFSKNoticeInsideBurstKeepsSecondFrame(t *testing.T) {
 	now := time.Unix(1000, 0)
-	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 3, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
+	rx := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, StartGear: 5, Session: 9, LiveTiming: true, Now: func() time.Time { return now }, NoCompress: true, IdleLimit: -1})
 	rx.state, rx.session = StateConnected, 9
 	rx.gear, rx.txGear = 3, 3
 	rx.setTurn(turnListener)
 	p1 := []byte("burst-frame-one")
 	p2 := []byte("burst-frame-two")
-	f1 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 1}, p1)
-	f2 := phy.EncodeDataFrame(3, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 2, FramesLeft: 0}, p2)
+	f1 := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 1, FramesLeft: 1}, p1)
+	f2 := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 9, Seq: 2, FramesLeft: 0}, p2)
 	audio := append(make([]float64, 1440), f1...)
 	audio = append(audio, f2...)
 	audio = append(audio, make([]float64, proto.SampleRate)...)

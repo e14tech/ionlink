@@ -11,7 +11,7 @@ import (
 
 func TestSNRTrackFSKDataAWGN(t *testing.T) {
 	payload := snrTrackTestPayload()
-	clean := EncodeDataFrame(0, snrTrackTestHeader(), payload)
+	clean := EncodeDataFrame(1, snrTrackTestHeader(), payload)
 	snrs := []float64{-5, 5, 15}
 	for _, snr := range snrs {
 		var errTracked, errInternal, errDD []float64
@@ -33,7 +33,7 @@ func TestSNRTrackFSKDataAWGN(t *testing.T) {
 			}
 			errInternal = append(errInternal, imean-snr)
 
-			dec := snrTrackDecodedFromEncode(0, payload)
+			dec := snrTrackDecodedFromEncode(1, payload)
 			dd := MeasureBlockSNRFSK(noisy, 0, 0, noise, dec)
 			dmean, dn := snrTrackFrameMeanSNR(dd)
 			if dn == 0 || !dd.Blocks[0].DecisionDirected {
@@ -56,12 +56,12 @@ func TestSNRTrackFSKDataAWGN(t *testing.T) {
 }
 
 func TestSNRTrackFSKDataCFOAndFailed(t *testing.T) {
-	clean := EncodeDataFrame(0, snrTrackTestHeader(), snrTrackTestPayload())
+	clean := EncodeDataFrame(1, snrTrackTestHeader(), snrTrackTestPayload())
 	for _, cfo := range []float64{50, -50} {
 		shifted := channel.Apply(clean, channel.Config{CFOHz: cfo, NoAWGN: true, Seed: 4})
 		rng := rand.New(rand.NewSource(int64(50 + int(cfo))))
 		noisy, pwr := snrTrackAddAWGN(shifted, 10, rng)
-		fr := MeasureBlockSNRFSK(noisy, 0, cfo, snrTrackTrueNoise(pwr, 10, 500), snrTrackDecodedFromEncode(0, snrTrackTestPayload()))
+		fr := MeasureBlockSNRFSK(noisy, 0, cfo, snrTrackTrueNoise(pwr, 10, 500), snrTrackDecodedFromEncode(1, snrTrackTestPayload()))
 		mean, n := snrTrackFrameMeanSNR(fr)
 		if n == 0 {
 			t.Fatalf("fsk cfo %.0f: no valid blocks", cfo)
@@ -82,7 +82,7 @@ func TestSNRTrackFSKDataCFOAndFailed(t *testing.T) {
 }
 
 func TestSNRTrackFSKDataHalfFadeAndEdges(t *testing.T) {
-	clean := EncodeDataFrame(0, snrTrackTestHeader(), snrTrackTestPayload())
+	clean := EncodeDataFrame(1, snrTrackTestHeader(), snrTrackTestPayload())
 	orig := snrTrackClone(clean)
 	half := proto.ChirpSamples + (len(clean)-proto.ChirpSamples)/2
 	faded := snrTrackClone(clean)
