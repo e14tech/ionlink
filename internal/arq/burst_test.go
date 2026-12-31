@@ -84,6 +84,8 @@ func TestSelectiveRetransmitDroppedCodeword(t *testing.T) {
 	wrote := false
 	dropped := false
 	retryBurst := 0
+	var firstSeqs, retrySeqs []byte
+	droppedSeq := byte(0)
 	for step := 0; step < 100; step++ {
 		tx := a.PullTX()
 		if len(tx) > 0 {
@@ -102,8 +104,21 @@ func TestSelectiveRetransmitDroppedCodeword(t *testing.T) {
 					tx[i] = 0
 				}
 				dropped = true
+				firstSeqs = nil
+				for off := 0; off+one <= len(tx); off += one {
+					if dec := phy.DecodeDataFrame(tx[off:off+one], a.Gear(), nil); dec.OK {
+						firstSeqs = append(firstSeqs, dec.Header.Seq)
+					}
+				}
+				droppedSeq = 2
 			} else if dropped && a.LastBurst > 0 && retryBurst == 0 && len(tx) != phy.FSKCtrlShortSamples {
 				retryBurst = a.LastBurst
+				one := phy.FrameSamples(a.Gear())
+				for off := 0; off+one <= len(tx); off += one {
+					if dec := phy.DecodeDataFrame(tx[off:off+one], a.Gear(), nil); dec.OK {
+						retrySeqs = append(retrySeqs, dec.Header.Seq)
+					}
+				}
 			}
 			b.PushRX(tx)
 		}
@@ -131,6 +146,23 @@ func TestSelectiveRetransmitDroppedCodeword(t *testing.T) {
 	}
 	if retryBurst > 4 {
 		t.Fatalf("selective retry sent %d codewords, want at most MaxBurst 4", retryBurst)
+	}
+	if droppedSeq == 0 {
+		t.Fatal("dropped sequence number was not recorded")
+	}
+	foundDrop := false
+	for _, seq := range retrySeqs {
+		if seq == droppedSeq {
+			foundDrop = true
+		}
+		for _, orig := range firstSeqs {
+			if orig != droppedSeq && seq == orig {
+				t.Fatalf("retry resent acknowledged seq %d: %v", seq, retrySeqs)
+			}
+		}
+	}
+	if !foundDrop {
+		t.Fatalf("retry %v did not carry dropped seq %d", retrySeqs, droppedSeq)
 	}
 }
 

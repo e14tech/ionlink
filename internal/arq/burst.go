@@ -649,13 +649,13 @@ func (e *Engine) startBurstRX() {
 	e.rxBurstList = e.missingList()
 	e.rxSeen = nil
 	e.rxListAmbiguous = false
+	e.rxWholeList = false
 	e.rxFirstLock = e.lockChirpAbs()
 	e.rxFirstLockOK = true
 	e.rxBurstEarliest = e.rxFirstLock
 	e.rxBurstDecoded = false
 	e.rxLastLeft = -1
 	e.rxBurstGear = -1
-	e.rxWholeList = false
 	e.rxLastDecodeAbs = 0
 	e.rxGuessGear = -1
 }
@@ -813,7 +813,7 @@ func (e *Engine) reconcileBurstList() {
 		e.rxListAmbiguous = true
 	}
 	if !listsEqual(prev, e.rxBurstList) {
-		e.dropGuessedHARQ()
+		e.dropRemappedGuessedHARQ(prev)
 	}
 }
 
@@ -1021,6 +1021,9 @@ func (e *Engine) placeGuessed(pend []softPend, recs *[]recoveredFrame) {
 }
 
 func (e *Engine) expectedFramesLeft(seq byte) int {
+	if !e.rxWholeList {
+		return -1
+	}
 	for i, s := range e.rxBurstList {
 		if s == seq {
 			return len(e.rxBurstList) - 1 - i
@@ -1049,10 +1052,14 @@ func (e *Engine) combineSoft(seq byte, p softPend, guessed bool) (recoveredFrame
 		return recoveredFrame{}, false
 	}
 	if left := e.expectedFramesLeft(seq); left >= 0 {
-		if prev, ok := e.rxHARQLeft[seq]; ok && prev != left {
-			e.clearHARQSeq(seq)
+		if prev, ok := e.rxHARQLeft[seq]; ok {
+			if prev != left {
+				e.clearHARQSeq(seq)
+			}
+			e.rxHARQLeft[seq] = left
+		} else {
+			e.rxHARQLeft[seq] = left
 		}
-		e.rxHARQLeft[seq] = left
 	}
 	code := fec.CodeForN(proto.Gears[p.gear].LDPCN)
 	mother := code.MapRVLLR(p.llr, proto.Rate34(p.gear), 0)
@@ -1321,6 +1328,27 @@ func (e *Engine) finishSilentBurst() {
 func (e *Engine) dropGuessedHARQ() {
 	for seq := range e.rxGuessed {
 		e.clearHARQSeq(seq)
+	}
+}
+
+func listIndex(list []byte, seq byte) int {
+	for i, s := range list {
+		if s == seq {
+			return i
+		}
+	}
+	return -1
+}
+
+func (e *Engine) dropRemappedGuessedHARQ(prev []byte) {
+	if len(e.rxBurstList) == 0 {
+		e.dropGuessedHARQ()
+		return
+	}
+	for seq := range e.rxGuessed {
+		if listIndex(prev, seq) != listIndex(e.rxBurstList, seq) {
+			e.clearHARQSeq(seq)
+		}
 	}
 }
 

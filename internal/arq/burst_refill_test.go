@@ -253,6 +253,7 @@ func TestRefillRandomLossExactBytes(t *testing.T) {
 							tx.Write(payload[wrote : wrote+n])
 							wrote += n
 						}
+						prevMissingSeqs := unackedSeqs(tx)
 						tx.maybeSendData()
 						if cf, ok := decodeCtrlPCM(tx.txPCM); ok {
 							tx.txPCM = nil
@@ -278,17 +279,7 @@ func TestRefillRandomLossExactBytes(t *testing.T) {
 							t.Fatalf("empty send burst=%v last=%d outstanding=%d pcm=%d await=%v", windowSeqs(tx), tx.LastBurst, tx.outstanding(), len(tx.txPCM), tx.awaitAck)
 						}
 						tx.txPCM = nil
-						sawNew := false
-						prevMissing := true
-						for _, w := range sent {
-							if held[w.seq] {
-								t.Fatalf("resent held seq %d", w.seq)
-							}
-							if w.sent && !sawNew {
-								prevMissing = true
-							}
-							_ = prevMissing
-						}
+						assertMissingThenNew(t, sent, prevMissingSeqs, held)
 						drop := map[byte]bool{}
 						if dropLeft > 0 {
 							for _, w := range sent {
@@ -316,6 +307,8 @@ func TestRefillRandomLossExactBytes(t *testing.T) {
 						tx.Write(payload[wrote:])
 					}
 					for round := 0; round < 40 && !bytes.Equal(rx.rxData, payload); round++ {
+						prevMissingSeqs := unackedSeqs(tx)
+						held := heldSeqs(tx)
 						tx.maybeSendData()
 						if cf, ok := decodeCtrlPCM(tx.txPCM); ok {
 							tx.txPCM = nil
@@ -334,6 +327,8 @@ func TestRefillRandomLossExactBytes(t *testing.T) {
 							continue
 						}
 						checkWindow(t, tx)
+						assertMissingThenNew(t, sentThisTX(tx), prevMissingSeqs, held)
+						tx.txPCM = nil
 						acceptTX(rx, tx, nil)
 						if len(rx.txPCM) == 0 {
 							continue
@@ -355,6 +350,32 @@ func b2i(v bool) int {
 		return 1
 	}
 	return 0
+}
+
+func seqIn(list []byte, seq byte) bool {
+	for _, s := range list {
+		if s == seq {
+			return true
+		}
+	}
+	return false
+}
+
+func assertMissingThenNew(t *testing.T, sent []txCodeword, prevMissing []byte, held map[byte]bool) {
+	t.Helper()
+	sawNew := false
+	for _, w := range sent {
+		if held[w.seq] {
+			t.Fatalf("resent held seq %d", w.seq)
+		}
+		if seqIn(prevMissing, w.seq) {
+			if sawNew {
+				t.Fatalf("missing seq %d sent after a new codeword", w.seq)
+			}
+			continue
+		}
+		sawNew = true
+	}
 }
 
 func TestRefillWindowAndWrap(t *testing.T) {
@@ -580,7 +601,7 @@ func TestRefillHARQMapping(t *testing.T) {
 		}
 	})
 	t.Run("contradiction-discards", func(t *testing.T) {
-		_, rx, _ := pairEngines(7)
+		_, rx, _ := pairEngines(5)
 		rx.rxSeq = 2
 		rx.startBurstRX()
 		rx.rxBurstGear = 5
@@ -589,35 +610,91 @@ func TestRefillHARQMapping(t *testing.T) {
 		rx.rxHARQ[3] = &fec.HARQBuffer{Passes: 1, Gear: 5}
 		rx.rxSeen = []rxBurstSeen{{seq: 3, slot: 0, left: 3}, {seq: 9, slot: 1, left: 0}}
 		rx.reconcileBurstList()
-		if !rx.rxListAmbiguous && len(rx.rxBurstList) > 0 && rx.rxBurstList[1] != 9 {
-			// contradiction of a refill guess must not keep guessed bits
-		}
-		if rx.rxGuessed[3] && rx.rxHARQ[3] != nil && rx.rxListAmbiguous {
+		if rx.rxHARQ[3] != nil || rx.rxGuessed[3] {
 			t.Fatal("guessed bits kept after contradictory mapping")
+		}
+		if len(rx.rxBurstList) > 0 {
+			if !rx.listFitsSeen(rx.rxBurstList) {
+				t.Fatalf("kept a list that does not fit every decoded frame: %v", rx.rxBurstList)
+			}
+			if rx.rxBurstList[0] != 3 || (len(rx.rxBurstList) > 1 && rx.rxBurstList[1] == 9 && rx.rxSeen[1].left == 0 && len(rx.rxBurstList) != 2) {
+				t.Fatalf("wrong list after contradiction: %v", rx.rxBurstList)
+			}
+		}
+		if !rx.rxListAmbiguous && len(rx.rxBurstList) == 0 {
+			t.Fatal("contradictory mapping was neither ambiguous nor given a fitting list")
 		}
 	})
 	t.Run("framesleft-change", func(t *testing.T) {
-		tx, rx, now := pairEngines(5)
+		_, rx, _ := pairEngines(5)
+		frame := phy.EncodeDataFrame(5, phy.DataHeader{Type: proto.FrameDATA, Session: 7, Seq: 1, FramesLeft: 1}, payloadN(8, 1))
+		bad := spoilBody(frame, proto.ChirpSamples, len(frame))
+		dec := phy.DecodeDataFrame(bad, 5, nil)
+		if len(dec.LLR) == 0 {
+			t.Fatal("no LLR from the failed frame")
+		}
+		p := softPend{gear: 5, llr: dec.LLR}
+
+		rx.startBurstRX()
+		rx.rxBurstGear = 5
+		rx.combineSoft(1, p, false)
+		if hb := rx.rxHARQ[1]; hb == nil || hb.Passes != 1 {
+			t.Fatal("unknown FramesLeft did not store the first copy")
+		}
+		if _, ok := rx.rxHARQLeft[1]; ok {
+			t.Fatal("unknown FramesLeft wrote a stored value")
+		}
+		rx.combineSoft(1, p, false)
+		if hb := rx.rxHARQ[1]; hb == nil || hb.Passes != 2 {
+			t.Fatal("unknown FramesLeft discarded bits instead of combining")
+		}
+
+		rx.rxHARQLeft[1] = 1
+		rx.rxWholeList = false
+		rx.combineSoft(1, p, false)
+		if hb := rx.rxHARQ[1]; hb == nil || hb.Passes != 3 {
+			t.Fatal("unconfirmed list discarded bits")
+		}
+		if rx.rxHARQLeft[1] != 1 {
+			t.Fatal("unconfirmed list changed the stored FramesLeft")
+		}
+
+		rx.rxBurstList = []byte{1, 2}
+		rx.rxWholeList = true
+		rx.rxHARQLeft[1] = 1
+		rx.combineSoft(1, p, false)
+		if hb := rx.rxHARQ[1]; hb == nil || hb.Passes != 4 {
+			t.Fatal("equal confirmed FramesLeft discarded bits")
+		}
+
+		rx.rxBurstList = []byte{1}
+		rx.rxWholeList = true
+		rx.combineSoft(1, p, false)
+		if hb := rx.rxHARQ[1]; hb == nil || hb.Passes != 1 {
+			t.Fatal("confirmed FramesLeft change did not discard earlier bits")
+		}
+		if rx.rxHARQLeft[1] != 0 {
+			t.Fatalf("stored FramesLeft %d, want 0", rx.rxHARQLeft[1])
+		}
+
+		tx, rx2, now := pairEngines(5)
 		pay := payloadN(proto.MaxPayload(5)*2, 4)
 		tx.Write(pay)
 		burst := pullData(t, tx, now)
 		one := phy.FrameSamples(5)
-		bad := spoilBody(burst, one+proto.ChirpSamples, len(burst))
-		feedLive(rx, now, append(bad, make([]float64, proto.SampleRate)...))
-		if rx.rxHARQ[2] == nil && rx.RxAvailable() == 0 && len(rx.rxHold) == 0 {
-			// first copy of seq 2 failed; bits may be kept or dropped at NAK
+		bad = spoilBody(burst, one+proto.ChirpSamples, len(burst))
+		feedLive(rx2, now, append(bad, make([]float64, proto.SampleRate)...))
+		nak := rx2.PullTX()
+		if len(nak) == 0 {
+			t.Fatal("no NAK after the partial burst")
 		}
-		nak := rx.PullTX()
-		feedLive(tx, now, nak)
+		feedLive(tx, now, append(nak, make([]float64, proto.SampleRate)...))
 		resend := pullData(t, tx, now)
-		feedLive(rx, now, append(resend, make([]float64, proto.SampleRate)...))
-		got := make([]byte, rx.RxAvailable()+len(pay))
-		n := rx.Read(got)
-		if n < proto.MaxPayload(5) {
-			// seq 1 delivered; seq 2 may arrive on this copy
-		}
-		if rx.RxAvailable() == 0 && n == 0 && len(rx.rxHold[2]) == 0 && rx.rxSeq < 1 {
-			t.Fatal("newest frame with changed FramesLeft did not decode")
+		feedLive(rx2, now, append(resend, make([]float64, proto.SampleRate)...))
+		got := make([]byte, len(pay)+4)
+		n := rx2.Read(got)
+		if n < len(pay) || !bytes.Equal(got[:len(pay)], pay) {
+			t.Fatalf("seq 2 was not delivered, n=%d rxSeq=%d", n, rx2.rxSeq)
 		}
 	})
 	t.Run("cleared-after-delivery", func(t *testing.T) {
@@ -640,42 +717,53 @@ func TestRefillGearChange(t *testing.T) {
 		tx, rx, _ := pairEngines(5)
 		tx.Write(payloadN(proto.MaxPayload(5)*8, 1))
 		tx.maybeSendData()
+		orig := windowSeqs(tx)
 		acceptTX(rx, tx, map[byte]bool{1: true})
 		cf := replyFrame(t, rx)
-		cf.Gear = 3
-		n := len(tx.burst)
+		cf.Gear = 2
 		tx.handleControl(cf)
-		if tx.gear >= 5 && !tx.awaitStatus {
-			t.Fatalf("gear did not drop, gear=%d status=%v", tx.gear, tx.awaitStatus)
-		}
 		if tx.awaitStatus {
-			return
+			st, ok := decodeCtrlPCM(tx.txPCM)
+			if !ok || st.Type != proto.FrameSTATUS {
+				t.Fatalf("drop did not send STATUS: %+v ok=%v", st, ok)
+			}
+			tx.txPCM = nil
+			rx.handleControl(st)
+			ans := replyFrame(t, rx)
+			ans.Gear = 2
+			tx.handleControl(ans)
 		}
-		tx.maybeSendData()
-		if len(tx.burst) > n && tx.noRefillDrop {
-			t.Fatal("refilled while drop pending")
+		if len(tx.txPCM) == 0 {
+			tx.maybeSendData()
+		}
+		if tx.gear >= 5 {
+			t.Fatalf("gear did not drop, gear=%d", tx.gear)
 		}
 		for _, cw := range tx.burst {
-			if cw.seq > byte(n) && !cw.sent {
-				t.Fatal("new codeword added while dropping")
+			if !seqIn(orig, cw.seq) {
+				t.Fatalf("new codeword %d added while dropping, window %v", cw.seq, windowSeqs(tx))
+			}
+		}
+		if tx.LastBurst > 0 {
+			for _, w := range sentThisTX(tx) {
+				if !seqIn(orig, w.seq) {
+					t.Fatalf("drop burst sent new seq %d", w.seq)
+				}
 			}
 		}
 	})
 	t.Run("resegment-order", func(t *testing.T) {
 		tx, rx, _ := pairEngines(4)
-		tx.Write(payloadN(80, 2))
+		want := payloadN(80, 2)
+		tx.Write(want)
 		tx.maybeSendData()
 		acceptTX(rx, tx, map[byte]bool{1: true, 2: true})
-		cf := replyFrame(t, rx)
-		cf.SACK = 0
-		cf.Seq = 1
-		cf.Gear = 1
+		_ = replyFrame(t, rx)
 		rx.rxHold = map[byte][]byte{}
 		rx.rxSeq = 0
 		tx.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 7, Seq: 1, SACK: 0, Gear: 1})
 		if tx.awaitStatus {
 			tx.txPCM = nil
-			tx.awaitStatus = true
 			tx.handleControl(ctrlFrame{Type: proto.FrameNAK, Session: 7, Seq: 1, SACK: 0, Gear: 1})
 		}
 		var got []byte
@@ -683,12 +771,9 @@ func TestRefillGearChange(t *testing.T) {
 			got = append(got, cw.user...)
 		}
 		got = append(got, tx.txData...)
-		if !bytes.HasPrefix(payloadN(80, 2), got) && !bytes.Equal(got[:min(len(got), 80)], payloadN(min(len(got), 80), 2)) {
-			if len(got) > 0 && got[0] != payloadN(80, 2)[0] {
-				t.Fatal("resegment lost byte order")
-			}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("resegment byte stream mismatch got %d want %d", len(got), len(want))
 		}
-		_ = cf
 	})
 	t.Run("drop-that-fits", func(t *testing.T) {
 		tx, rx, _ := pairEngines(6)
