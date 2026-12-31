@@ -1528,8 +1528,12 @@ func TestHangupMidBigQueue(t *testing.T) {
 // T17: fails if a second CONNECT is not spaced like a normal retry. Drop the first CONNECT so a retry must happen.
 func TestSecondCallConnectSpacing(t *testing.T) {
 	l := specLink(t)
+	l.drop = func(k, n int) bool { return true }
 	l.e[0].dropSilentSession()
 	l.e[1].dropSilentSession()
+	waitUntil(t, l, 30, func() bool {
+		return !l.e[0].FinalIDPending() && !l.e[1].FinalIDPending() && l.pcm[0] == nil && l.pcm[1] == nil
+	})
 	l.sent, l.from, l.sentType, l.sentGear = nil, nil, nil, nil
 	l.sentAt, l.sentCtrl, l.sentCtrlOK = nil, nil, nil
 	l.e[0].cfg.Session = 11

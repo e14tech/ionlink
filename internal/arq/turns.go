@@ -133,10 +133,15 @@ func (e *Engine) armWait(k waitKind) {
 	e.jitterLeft = 0
 	if k == waitShort {
 		e.waitNeed = int64(shortCtrlSamples()) + msSamples(proto.ShortWaitExtraMs)
-		e.armTimedReply()
-		return
+	} else {
+		e.waitNeed = msSamples(proto.LongWaitMs)
 	}
-	e.waitNeed = msSamples(proto.LongWaitMs)
+	if e.state == StateConnected && e.lastPeerIDSet && e.samplesNow()-e.lastPeerID >= secSamples(proto.IDRoomSec) {
+		room := msSamples(proto.IDRoomWaitMs)
+		if room > e.waitNeed {
+			e.waitNeed = room
+		}
+	}
 	e.armTimedReply()
 }
 
@@ -210,7 +215,7 @@ func (e *Engine) endWait() {
 
 func (e *Engine) cancelQueuedReply() {
 	if e.replyTX {
-		e.txPCM = nil
+		e.clearTXPCM()
 		e.replyTX = false
 		e.replyReadySamp = 0
 	}
@@ -278,6 +283,10 @@ func (e *Engine) takeOVERAsHolder(cf ctrlFrame) {
 		e.txGear = g
 	}
 	e.rxExpectGear = -1
+	if e.idDue() {
+		e.queueACKOVER(e.turnN)
+		return
+	}
 	if len(e.txData) > 0 || e.burstOpen() {
 		if e.firstBurstSamples(e.gear) > int(msSamples(proto.FirstTXMaxMs)) {
 			e.queueACKOVER(e.turnN)
@@ -306,13 +315,13 @@ func (e *Engine) handleOVER(cf ctrlFrame) {
 		}
 		e.heardValid()
 		if e.awaitStatus {
-			e.txPCM = nil
+			e.clearTXPCM()
 			e.txBurstUsers = 0
 			e.queueSTATUS(e.statusLimit, e.statusIdle)
 			return
 		}
 		if e.outstanding() > 0 {
-			e.txPCM = nil
+			e.clearTXPCM()
 			e.txBurstUsers = 0
 			e.awaitAck = false
 			e.ackWait = 0
@@ -556,7 +565,7 @@ func (e *Engine) sendDISC() {
 	e.discSince = e.now()
 	e.discSinceSamp = e.samplesNow()
 	e.discTries = 1
-	e.txPCM = nil
+	e.clearTXPCM()
 	e.txBurstUsers = 0
 	e.replyTX = false
 	e.awaitAck = false

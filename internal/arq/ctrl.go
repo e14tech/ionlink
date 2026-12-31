@@ -20,6 +20,9 @@ const (
 // ctrlRefuse is the engine-only type for a long purpose-2 refusal.
 const ctrlRefuse byte = 0xFE
 
+// ctrlID is the engine-only type for a standalone station ID (kind 0).
+const ctrlID byte = 0xFD
+
 const (
 	bwCode500  = 0
 	bwCode2300 = 1
@@ -45,6 +48,8 @@ type ctrlFrame struct {
 	Reason    int
 	TestOnly  bool
 	Reserved  bool
+	StationID bool // received or queued ACK_ID or kind-0 station ID
+	Final     bool // kind-0 final ID
 }
 
 type fskHeard struct {
@@ -88,8 +93,20 @@ func (e *Engine) snrCode() int {
 	return phy.FSKCtrlSNRCodeFromDB(s)
 }
 
+func longCtrlType(t byte) bool {
+	return t == proto.FrameCONNECT || t == proto.FrameCONACK || t == proto.FrameDISC || t == ctrlRefuse || t == ctrlID
+}
+
+func ackIDInnerType(t byte) bool {
+	switch t {
+	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK, proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS, proto.FrameDISC:
+		return true
+	}
+	return false
+}
+
 func (e *Engine) packAndModulate(c ctrlFrame) ([]float64, error) {
-	if c.Long || c.Type == proto.FrameCONNECT || c.Type == proto.FrameCONACK || c.Type == proto.FrameDISC || c.Type == ctrlRefuse {
+	if c.Long || longCtrlType(c.Type) {
 		return e.modulateLong(c)
 	}
 	return e.modulateShort(c)
@@ -143,6 +160,29 @@ func (e *Engine) modulateLong(c ctrlFrame) ([]float64, error) {
 			NextExp: int(c.Seq),
 			Gear:    int(c.Gear & 15),
 		}
+	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK:
+		lf.Purpose = phy.FSKCtrlPurposeStationID
+		lf.Kind = phy.FSKCtrlIDKindACKID
+		lf.Inner = phy.FSKCtrlAckIDInner{
+			Type:    int(proto.TypeNibble(c.Type)),
+			APP:     c.APP,
+			SACK:    int(c.SACK & 0x7f),
+			NextExp: int(c.Seq),
+			Gear:    int(c.Gear & 15),
+		}
+	case proto.FrameOVER, proto.FrameACKOVER, proto.FrameSTATUS:
+		lf.Purpose = phy.FSKCtrlPurposeStationID
+		lf.Kind = phy.FSKCtrlIDKindACKID
+		lf.Inner = phy.FSKCtrlAckIDInner{
+			Type:    int(proto.TypeNibble(c.Type)),
+			Turn:    int(c.Seq),
+			SNRCode: e.snrCode(),
+			Gear:    int(c.Gear & 15),
+		}
+	case ctrlID:
+		lf.Purpose = phy.FSKCtrlPurposeStationID
+		lf.Kind = phy.FSKCtrlIDKindStandalone
+		lf.Final = c.Final
 	default:
 		return nil, fmt.Errorf("unsupported long control type 0x%02x", c.Type)
 	}
@@ -152,9 +192,16 @@ func (e *Engine) modulateLong(c ctrlFrame) ([]float64, error) {
 	if _, err := phy.PackFSKCtrlCallsign(lf.From); err != nil {
 		return nil, fmt.Errorf("from: %w", err)
 	}
-	if lf.Purpose != phy.FSKCtrlPurposeStationID {
+	needTo := lf.Purpose != phy.FSKCtrlPurposeStationID || lf.Kind == phy.FSKCtrlIDKindStandalone
+	if needTo {
 		if lf.To == "" {
 			lf.To = e.peer
+			if lf.To == "" {
+				lf.To = e.finalPeer
+			}
+			if lf.To == "" {
+				lf.To = e.endedPeer
+			}
 		}
 		if _, err := phy.PackFSKCtrlCallsignTo(lf.To); err != nil {
 			return nil, fmt.Errorf("to: %w", err)
@@ -226,21 +273,29 @@ func decodeFSKEvent(ev phy.FSKCtrlEvent) (ctrlFrame, bool) {
 	case phy.FSKCtrlPurposeRefusal:
 		cf.Type = ctrlRefuse
 	case phy.FSKCtrlPurposeStationID:
-		if lf.Kind != phy.FSKCtrlIDKindACKID {
-			return ctrlFrame{Reserved: true, Session: byte(lf.Session)}, false
+		cf.StationID = true
+		if lf.Kind != phy.FSKCtrlIDKindACKID && lf.Kind != phy.FSKCtrlIDKindStandalone {
+			return ctrlFrame{Reserved: true, Session: byte(lf.Session), Version: lf.Version}, false
+		}
+		if lf.Kind == phy.FSKCtrlIDKindStandalone {
+			cf.Type = ctrlID
+			cf.Final = lf.Final
+			break
 		}
 		if lf.Inner.Reserved {
-			return ctrlFrame{Reserved: true, Session: byte(lf.Session)}, false
+			return ctrlFrame{Reserved: true, Session: byte(lf.Session), Version: lf.Version, StationID: true}, false
 		}
-		if lf.Inner.Type != phy.FSKCtrlShortDISC {
-			// ACK_ID inner types other than DISC are PR 3.
-			return ctrlFrame{Reserved: true, Session: byte(lf.Session)}, false
-		}
-		cf.Type = proto.FrameDISC
-		cf.Seq = byte(lf.Inner.NextExp)
-		cf.Echo = lf.Inner.Echo
-		cf.Gear = byte(lf.Inner.Gear)
+		cf.Type = proto.TypeFromNibble(byte(lf.Inner.Type))
 		cf.APP = lf.Inner.APP
+		cf.SACK = byte(lf.Inner.SACK & 0x7f)
+		cf.Seq = byte(lf.Inner.NextExp)
+		cf.Gear = byte(lf.Inner.Gear)
+		cf.Echo = lf.Inner.Echo
+		cf.SNR = lf.Inner.SNRDB
+		if lf.Inner.Type == phy.FSKCtrlShortOVER || lf.Inner.Type == phy.FSKCtrlShortACKOVER || lf.Inner.Type == phy.FSKCtrlShortSTATUS {
+			cf.Seq = byte(lf.Inner.Turn)
+			cf.SNR = lf.Inner.SNRDB
+		}
 	default:
 		return ctrlFrame{Reserved: true}, false
 	}
@@ -311,16 +366,66 @@ func (e *Engine) framePassesEngineChecks(cf ctrlFrame) bool {
 		}
 		return e.state == StateCalling
 	case proto.FrameDISC:
-		if cf.Session != e.session && !(e.state == StateDisc && cf.Session == e.endedID) {
-			return false
-		}
-		return true
+		return e.stationIDPasses(cf)
+	case ctrlID:
+		return e.stationIDPasses(cf)
 	default:
+		if cf.StationID {
+			return e.stationIDPasses(cf)
+		}
 		if e.state == StateCalling || e.state == StateConnected || e.state == StateDisconnecting {
 			return cf.Session == e.session
 		}
 		return false
 	}
+}
+
+func (e *Engine) stationIDFrame(cf ctrlFrame) bool {
+	return cf.StationID || cf.Type == ctrlID || cf.Type == proto.FrameDISC
+}
+
+// stationIDPasses applies the station-ID receive checks: version 9, current
+// session, sender is our peer, and for kind 0 the destination is us.
+func (e *Engine) stationIDPasses(cf ctrlFrame) bool {
+	if cf.Version != proto.ProtoVersion {
+		return false
+	}
+	if cf.Type == ctrlID && cf.Final {
+		if e.finalPending {
+			if cf.Session != e.finalSess {
+				return false
+			}
+			if e.finalPeer != "" && !callsignsEqual(cf.From, e.finalPeer) {
+				return false
+			}
+			return e.addressedToUs(cf.To)
+		}
+		if e.state != StateConnected && e.state != StateDisconnecting {
+			return false
+		}
+	}
+	if cf.Type == proto.FrameDISC && e.state == StateDisc && e.discHoldActive() {
+		if cf.Echo || cf.Session != e.endedID {
+			return false
+		}
+		if e.endedPeer != "" && cf.From != "" && !callsignsEqual(cf.From, e.endedPeer) {
+			return false
+		}
+		return true
+	}
+	if e.state != StateConnected && e.state != StateDisconnecting && e.state != StateCalling {
+		return false
+	}
+	if cf.Session != e.session {
+		return false
+	}
+	if e.peer == "" || !callsignsEqual(cf.From, e.peer) {
+		return false
+	}
+	if cf.Type == ctrlID && !e.addressedToUs(cf.To) {
+		return false
+	}
+	return true
 }
 
 func (e *Engine) noteFSKHeard(start int, length phy.FSKCtrlLength, score float64, valid bool) {

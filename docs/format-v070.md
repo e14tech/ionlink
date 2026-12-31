@@ -41,6 +41,14 @@ ACK_ID inner payload in "to" (41 bits):
 - ACK 2, NAK 3, BREAK 8: inner type 4, APP flag 1, SACK 7, next_exp 8, gear 4, length_code 2, spare 15.
 - OVER 7, ACK_OVER 9, STATUS 11: inner type 4, turn 8, SNR code 6, zero 2, gear 4, reserved 2, spare 15.
 - DISC 5: inner type 4, reserved 7, echo 1, next_exp 8, gear 4, reserved 2, spare 15.
+The APP flag carries the sender's current APPSIG value in every ACK_ID carrying ACK, NAK or BREAK, including repeats.
+
+## Station ID rules
+Every station ID is a slow long frame (purpose 3). CONNECT, CONACK and a refusal already carry the callsign. After connect, each station keeps the sample time of its last transmitted ID and of the peer's last valid ID.
+
+At 7:50 since the peer's last ID, the reply wait at the end of a transmission is 10.600 s so a long reply can fit. At 8:00 since our last ID, the next control reply or holder poll is an ACK_ID (or ID+STATUS / ID+OVER). ACK_OVER stays short. A listener that has not identified for 9:30 sends a standalone ID if the channel is quiet, and at 9:45 sends it even if the channel is busy.
+
+An orderly disconnect is DISC+ID from the hang-up station and DISC echo + ID from the peer. The peer then answers a repeated DISC+ID for 40 s. Fade, abort, and app close send one final ID (kind 0, final 1) when the rules require it. A final ID is never answered after the session is closed.
 
 ## Short frame payload (34 bits)
 Header: type 4, session 8.

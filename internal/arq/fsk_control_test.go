@@ -620,6 +620,7 @@ func TestSecondArrivingNoticeReleasedOnDecode(t *testing.T) {
 func TestRejectedControlDoesNotSuppressLaterDuplicate(t *testing.T) {
 	e := New(Config{MyCall: "KE0BBB", Bandwidth: 2300, Listen: true, Session: 9, StartGear: 3})
 	e.state, e.session = StateConnected, 9
+	e.peer = "KE0AAA"
 	e.setTurn(turnHolder)
 	e.awaitAck = false
 	e.awaitStatus = false

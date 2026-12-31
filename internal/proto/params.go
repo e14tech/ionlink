@@ -162,8 +162,17 @@ const (
 	// ConackWaitMs is the caller's wait for CONACK or a refusal after each
 	// CONNECT, and the DISC sender's wait for the DISC+ID echo.
 	ConackWaitMs = 10600
-	// IDRoomWaitMs is reserved for the 7:50 ID-room check in a later release.
+	// IDRoomWaitMs is the reply wait when the peer's last ID is at least
+	// IDRoomSec old at the end of our transmission, leaving room for a long reply.
 	IDRoomWaitMs = 10600
+	// IDRoomSec is 7:50 since lastPeerID: leave room for a long reply.
+	IDRoomSec = 470
+	// IDDueSec is 8:00 since lastOwnID: our ID is due.
+	IDDueSec = 480
+	// IDForceQuietSec is 9:30: the listener sends an ID when the channel is quiet.
+	IDForceQuietSec = 570
+	// IDForceAnySec is 9:45: the listener sends an ID regardless of channel.
+	IDForceAnySec = 585
 	// CallMaxRetry is the number of CONNECT repeats after the first try.
 	// Five CONNECT frames are sent in total. Independent of Config.MaxRetry.
 	CallMaxRetry = 4
@@ -176,7 +185,7 @@ const (
 	// ListenerNoLockMs is the listener's quiet wait before DISC. Only time
 	// with no RX lock held is counted.
 	ListenerNoLockMs = 7000
-	// DiscHoldSec is reserved for the B-side DISC+ID echo hold in a later release.
+	// DiscHoldSec is how long B answers a repeated DISC+ID after its first echo.
 	DiscHoldSec = 40
 	// RXLockSlackMs is added to the locked frame length for the RX-lock hold.
 	RXLockSlackMs = 500

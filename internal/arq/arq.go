@@ -111,10 +111,13 @@ type Engine struct {
 	// discSince is when teardown started and discTries counts DISC frames sent.
 	discSince time.Time
 	discTries int
-	// endedID is the session this station last ended on the peer's DISC. Until
-	// endedTill it answers a repeated DISC, whose first echo was lost.
-	endedID   byte
-	endedTill time.Time
+	// endedID is the session this station last ended on the peer's DISC.
+	// During the 40 s hold B answers a repeated DISC, whose first echo was lost.
+	endedID        byte
+	endedPeer      string
+	endedHoldStart int64
+	endedHoldOn    bool
+	endedHoldArmed bool
 	// staleCtrl marks a control frame that was combined with audio heard
 	// before the latest burst, so it may describe an earlier burst.
 	staleCtrl bool
@@ -278,7 +281,47 @@ type Engine struct {
 	furthestSent    int
 	txBurstUsers    int
 	lockStartSamp   int64
+
+	lastOwnID     int64
+	lastOwnIDSet  bool
+	lastPeerID    int64
+	lastPeerIDSet bool
+	sentSinceID   bool
+
+	txKind txKind
+	txCtrl ctrlFrame
+
+	lastTXWasDISC bool
+	finalPending  bool
+	finalOnAir    bool
+	finalSess     byte
+	finalPeer     string
+	finalCaller   bool
+	finalReady    int64
+	finalWaitSaid bool
+	finalDelaySet bool
+	finalReason   finalReason
+	radioFault    bool
 }
+
+type txKind int
+
+const (
+	txNone txKind = iota
+	txCtrl
+	txData
+)
+
+type finalReason int
+
+const (
+	finalNone finalReason = iota
+	finalFade
+	finalAbort
+	finalClose
+	finalPeer
+	finalTeardown
+)
 
 // New creates an engine.
 func New(cfg Config) *Engine {
@@ -417,15 +460,22 @@ func (e *Engine) SetBandwidth(bw int) {
 // ErrNotIdle is returned by Connect while another session is open or closing.
 var ErrNotIdle = errors.New("session in progress")
 
+// ErrRadioFault is returned by Connect after RadioFault.
+var ErrRadioFault = errors.New("radio fault")
+
 // Connect starts a session toward dst. It refuses unless the station is idle:
 // replacing a live session would leave the other side connected and could send
 // its unsent bytes to dst.
 func (e *Engine) Connect(src, dst string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.state != StateDisc {
+	if e.radioFault {
+		return ErrRadioFault
+	}
+	if e.state != StateDisc || e.finalPending || e.finalOnAir {
 		return ErrNotIdle
 	}
+	e.clearDiscHold()
 	if src != "" {
 		e.cfg.MyCall = src
 	}
@@ -597,6 +647,14 @@ func (e *Engine) resetSessionFields() {
 	e.rxFailDec = phy.DecodeResult{}
 	e.rxFailNeed = 0
 	e.rxFailGear = -1
+	e.lastOwnID = 0
+	e.lastOwnIDSet = false
+	e.lastPeerID = 0
+	e.lastPeerIDSet = false
+	e.sentSinceID = false
+	e.txKind = txNone
+	e.txCtrl = ctrlFrame{}
+	e.lastTXWasDISC = false
 	e.resetRXSession()
 }
 
@@ -617,22 +675,340 @@ func (e *Engine) endSession() {
 
 // dropSilentSession ends a transfer whose peer stopped answering.
 func (e *Engine) dropSilentSession() {
+	if e.finalPending || e.finalOnAir {
+		return
+	}
+	if e.state == StateDisconnecting {
+		lastDISC := e.lastTXWasDISC
+		e.endSession()
+		e.clearTXPCM()
+		e.replyTX = false
+		e.setRXLock(false)
+		e.emit("DISCONNECTED")
+		if !lastDISC {
+			e.beginFinalID(finalTeardown, 0)
+		}
+		return
+	}
+	if e.state == StateConnected {
+		e.beginFinalID(finalFade, e.fadeFinalDelay())
+		return
+	}
 	e.endSession()
-	e.txPCM = nil
+	e.clearTXPCM()
 	e.replyTX = false
 	e.setRXLock(false)
 	e.emit("DISCONNECTED")
 }
 
-// Abort drops the session immediately.
+// Abort drops the session. The first Abort of a connected session queues one
+// final ID. A second Abort while a final ID is pending or on air stays silent.
 func (e *Engine) Abort() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.finalPending || e.finalOnAir {
+		e.finalPending = false
+		e.finalOnAir = false
+		e.finalDelaySet = false
+		e.clearTXPCM()
+		e.replyTX = false
+		return
+	}
+	if e.state == StateDisc {
+		return
+	}
+	if e.state == StateCalling {
+		e.endSession()
+		e.clearTXPCM()
+		e.replyTX = false
+		e.setRXLock(false)
+		e.emit("DISCONNECTED")
+		return
+	}
+	e.beginFinalID(finalAbort, 0)
+}
+
+// Close ends the session for app shutdown. A pending final ID is kept.
+// Otherwise one final ID is sent only if something was transmitted since
+// the last ID.
+func (e *Engine) Close() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.finalPending || e.finalOnAir {
+		return
+	}
+	if e.state == StateDisc {
+		return
+	}
+	if e.state == StateCalling {
+		e.endSession()
+		e.clearTXPCM()
+		e.replyTX = false
+		e.setRXLock(false)
+		e.emit("DISCONNECTED")
+		return
+	}
+	if e.sentSinceID {
+		e.beginFinalID(finalClose, 0)
+		return
+	}
 	e.endSession()
-	e.txPCM = nil
+	e.clearTXPCM()
 	e.replyTX = false
 	e.setRXLock(false)
 	e.emit("DISCONNECTED")
+}
+
+// RadioFault ends the session with no further transmission.
+func (e *Engine) RadioFault() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.radioFault = true
+	e.finalPending = false
+	e.finalOnAir = false
+	e.finalDelaySet = false
+	if e.state != StateDisc {
+		e.endSession()
+	}
+	e.clearTXPCM()
+	e.replyTX = false
+	e.setRXLock(false)
+	e.emit("ERR radio fault: identify by hand")
+}
+
+// FinalIDPending reports whether a final ID is waiting to be sent or is on air.
+func (e *Engine) FinalIDPending() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.finalPending || e.finalOnAir
+}
+
+func (e *Engine) clearTXPCM() {
+	e.txPCM = nil
+	e.txKind = txNone
+	e.txCtrl = ctrlFrame{}
+}
+
+func (e *Engine) clearDiscHold() {
+	e.endedHoldOn = false
+	e.endedHoldArmed = false
+	e.endedHoldStart = 0
+	e.endedPeer = ""
+}
+
+func (e *Engine) discHoldActive() bool {
+	if !e.endedHoldArmed && !e.endedHoldOn {
+		return false
+	}
+	if e.endedHoldOn && e.samplesNow()-e.endedHoldStart >= secSamples(proto.DiscHoldSec) {
+		e.clearDiscHold()
+		return false
+	}
+	return e.endedID != 0
+}
+
+func (e *Engine) fadeFinalDelay() int64 {
+	if !e.live() {
+		return 0
+	}
+	if e.rng == nil {
+		if e.caller {
+			return 0
+		}
+		return msSamples(11000)
+	}
+	if e.caller {
+		return msSamples(e.rng.Intn(2001))
+	}
+	return msSamples(11000 + e.rng.Intn(2001))
+}
+
+func (e *Engine) beginFinalID(reason finalReason, delay int64) {
+	sess := e.session
+	peer := e.peer
+	caller := e.caller
+	if e.state == StateConnected || e.state == StateDisconnecting || e.state == StateCalling {
+		e.endSession()
+		e.emit("DISCONNECTED")
+	}
+	e.clearTXPCM()
+	e.replyTX = false
+	e.setRXLock(false)
+	e.finalPending = true
+	e.finalOnAir = false
+	e.finalSess = sess
+	e.finalPeer = peer
+	e.finalCaller = caller
+	e.finalReason = reason
+	e.finalReady = e.samplesNow() + delay
+	e.finalDelaySet = true
+	e.finalWaitSaid = false
+}
+
+func (e *Engine) channelQuiet() bool {
+	if e.rxLockHolding() || e.rxOpen {
+		return false
+	}
+	if e.busy != nil && e.busy.Busy() {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) maybeQueueFinalID() {
+	if !e.finalPending || len(e.txPCM) > 0 {
+		return
+	}
+	if e.samplesNow() < e.finalReady {
+		return
+	}
+	if !e.channelQuiet() {
+		if e.finalReason == finalFade && !e.finalWaitSaid {
+			e.emit("FINAL_ID WAITING")
+			e.finalWaitSaid = true
+		}
+		return
+	}
+	e.session = e.finalSess
+	e.queueControl(ctrlFrame{
+		Type: ctrlID, Session: e.finalSess, Long: true, Final: true,
+		To: e.finalPeer, From: e.cfg.MyCall, StationID: true,
+	})
+	e.session = 0
+	e.replyTX = true
+	if e.live() && e.finalReason == finalPeer {
+		e.replyReadySamp = e.samplesNow() + msSamples(proto.ReplyDelayMs)
+	}
+}
+
+func (e *Engine) notePeerID() {
+	e.lastPeerID = e.samplesNow()
+	e.lastPeerIDSet = true
+}
+
+func (e *Engine) idDue() bool {
+	return e.state == StateConnected && e.lastOwnIDSet && e.samplesNow()-e.lastOwnID >= secSamples(proto.IDDueSec)
+}
+
+func (e *Engine) identifyingTX() bool {
+	if e.txKind != txCtrl {
+		return false
+	}
+	c := e.txCtrl
+	if c.Type == proto.FrameCONNECT || c.Type == proto.FrameCONACK || c.Type == ctrlRefuse || c.Type == proto.FrameDISC || c.Type == ctrlID {
+		return true
+	}
+	return c.Long && ackIDInnerType(c.Type)
+}
+
+func (e *Engine) recordTXID(start int64) {
+	if e.identifyingTX() {
+		e.lastOwnID = start
+		e.lastOwnIDSet = true
+		e.sentSinceID = false
+		e.lastTXWasDISC = e.txCtrl.Type == proto.FrameDISC
+		if e.txCtrl.Type == proto.FrameDISC && e.txCtrl.Echo && e.endedHoldArmed && !e.endedHoldOn {
+			e.endedHoldOn = true
+			e.endedHoldStart = start
+		}
+		if e.txCtrl.Type == ctrlID && e.txCtrl.Final {
+			e.finalPending = false
+			if e.live() {
+				e.finalOnAir = true
+			}
+		}
+		return
+	}
+	if e.state == StateConnected || e.state == StateDisconnecting || e.state == StateCalling {
+		e.sentSinceID = true
+		e.lastTXWasDISC = false
+	}
+}
+
+func (e *Engine) upgradeQueuedTX() {
+	if len(e.txPCM) == 0 || e.state != StateConnected || !e.idDue() || e.discWanted {
+		return
+	}
+	if e.txKind == txData {
+		gear := e.gear
+		e.clearTXPCM()
+		e.awaitAck = false
+		e.queueSTATUS(gear, false)
+		return
+	}
+	if e.txKind != txCtrl {
+		return
+	}
+	c := e.txCtrl
+	if c.Type == proto.FrameACKOVER || c.Long {
+		return
+	}
+	switch c.Type {
+	case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK, proto.FrameSTATUS, proto.FrameOVER:
+		c.Long = true
+		c.StationID = true
+		e.clearTXPCM()
+		pcm, err := e.packAndModulate(c)
+		if err != nil {
+			e.emit("ERR " + err.Error())
+			return
+		}
+		e.txPCM = pcm
+		e.txKind = txCtrl
+		e.txCtrl = c
+		e.lastTXOver = c.Type == proto.FrameOVER
+	}
+}
+
+func (e *Engine) maybeForcedListenerID() {
+	if e.state != StateConnected || e.turn != turnListener || !e.lastOwnIDSet {
+		return
+	}
+	age := e.samplesNow() - e.lastOwnID
+	if age < secSamples(proto.IDForceQuietSec) {
+		return
+	}
+	if age >= secSamples(proto.IDForceAnySec) {
+		if len(e.txPCM) > 0 {
+			e.upgradeQueuedTX()
+			if e.txKind == txCtrl && (e.txCtrl.Long || e.txCtrl.Type == ctrlID) {
+				return
+			}
+			if len(e.txPCM) > 0 && e.txKind == txCtrl && e.txCtrl.Type == proto.FrameACKOVER {
+				return
+			}
+			if len(e.txPCM) > 0 {
+				e.upgradeQueuedTX()
+				return
+			}
+		}
+		e.queueControl(ctrlFrame{
+			Type: ctrlID, Session: e.session, Long: true, Final: false,
+			To: e.peer, From: e.cfg.MyCall, StationID: true,
+		})
+		return
+	}
+	if len(e.txPCM) > 0 || !e.channelQuiet() {
+		return
+	}
+	e.queueControl(ctrlFrame{
+		Type: ctrlID, Session: e.session, Long: true, Final: false,
+		To: e.peer, From: e.cfg.MyCall, StationID: true,
+	})
+}
+
+func (e *Engine) maybeHolderDueID() {
+	if e.state != StateConnected || e.turn != turnHolder || !e.idDue() {
+		return
+	}
+	if e.discWanted || e.awaitAck || e.awaitStatus || e.waitArmed {
+		return
+	}
+	if e.rxOpen || e.rxLockHolding() || len(e.txPCM) > 0 {
+		return
+	}
+	idle := e.outstanding() == 0 && len(e.txData) == 0 && !e.burstOpen()
+	e.queueSTATUS(e.gear, idle)
 }
 
 // Ping sends STATUS now when this station can poll. It returns an error
@@ -752,6 +1128,7 @@ func (e *Engine) NoteTXDone() {
 	defer e.mu.Unlock()
 	e.waitSince = e.now()
 	e.txDone = true
+	e.finalOnAir = false
 	if e.waitArmed {
 		e.armWait(e.waitKind)
 	}
@@ -872,6 +1249,9 @@ func (e *Engine) rxLockHolding() bool {
 func (e *Engine) PullTX() []float64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.endedHoldOn && e.samplesNow()-e.endedHoldStart >= secSamples(proto.DiscHoldSec) {
+		e.clearDiscHold()
+	}
 	if e.live() && e.state == StateConnected && e.heardSamples > 0 && e.samplesNow()-e.heardSamples > secSamples(proto.SilentSessionSec) {
 		e.dropSilentSession()
 	}
@@ -891,6 +1271,10 @@ func (e *Engine) PullTX() []float64 {
 		e.discQuietSamp = e.samplesNow()
 		e.discJitterOn = false
 	}
+	// Forced listener ID is checked before listen-before-talk so a 9:45 ID
+	// is not held behind a busy channel or a receive lock.
+	e.maybeForcedListenerID()
+	e.maybeQueueFinalID()
 	if e.live() && e.rxLockHolding() && len(e.txPCM) == 0 {
 		// Listen-before-talk: do not retry or start a new burst while an
 		// incoming locked frame is still arriving.
@@ -900,11 +1284,15 @@ func (e *Engine) PullTX() []float64 {
 		return nil
 	}
 	if len(e.txPCM) == 0 {
+		if e.finalPending {
+			e.maybeQueueFinalID()
+		}
 		if e.state == StateDisconnecting {
 			if e.replyTimedOut(&e.callWait) {
 				e.callWait = 0
 				if e.discTries >= maxDISC {
 					e.endSession()
+					e.clearTXPCM()
 					e.emit("DISCONNECTED")
 				} else {
 					e.discTries++
@@ -948,6 +1336,7 @@ func (e *Engine) PullTX() []float64 {
 		if e.discWanted && e.turn == turnHolder && !e.awaitAck && !e.awaitStatus && !e.rxLockHolding() && !e.rxOpen {
 			e.sendDISC()
 		} else {
+			e.maybeHolderDueID()
 			e.maybeSendData()
 			e.maybeSendOver()
 			e.maybeIdleStatus()
@@ -963,12 +1352,15 @@ func (e *Engine) PullTX() []float64 {
 		}
 		return nil
 	}
+	e.upgradeQueuedTX()
 	if e.replyTX && e.live() && e.replyReadySamp > 0 && e.samplesNow() < e.replyReadySamp {
 		return nil
 	}
-	if e.live() && e.busy != nil && e.busy.Busy() && !e.replyTX {
+	forceAny := e.state == StateConnected && e.turn == turnListener && e.lastOwnIDSet && e.samplesNow()-e.lastOwnID >= secSamples(proto.IDForceAnySec)
+	if e.live() && e.busy != nil && e.busy.Busy() && !e.replyTX && !forceAny {
 		return nil
 	}
+	idStart := e.samplesNow()
 	out := e.txPCM
 	e.txPCM = nil
 	e.noteTXBytes()
@@ -985,6 +1377,9 @@ func (e *Engine) PullTX() []float64 {
 		e.rxWaitLen = 0
 	}
 	out = e.withLeadDrain(out)
+	e.recordTXID(idStart)
+	e.txKind = txNone
+	e.txCtrl = ctrlFrame{}
 	e.txSamples += int64(len(out))
 	if e.awaitAck || e.awaitStatus || e.turn == turnHanding {
 		if e.lastTXFirst && e.awaitAck && !e.awaitStatus && e.turn != turnHanding {
@@ -1022,9 +1417,6 @@ const (
 	maxDISC       = 4
 	teardownLimit = 90 * time.Second
 )
-
-// Until PR 3 there is no periodic station ID and no final ID on abort or
-// fade, so this engine state is bench-only.
 
 // chirpPreRollSamples is 120 ms of audio kept before every data chirp so the
 // SNR estimator has a full 90 ms gap after timing error.
@@ -1118,6 +1510,17 @@ func (e *Engine) queueControl(c ctrlFrame) {
 	if c.Type == proto.FrameACK || c.Type == proto.FrameNAK || c.Type == proto.FrameBREAK {
 		c.APP = e.appSig
 	}
+	if e.state == StateConnected && e.idDue() && !e.discWanted && c.Type != proto.FrameACKOVER && c.Type != proto.FrameDISC && c.Type != ctrlID {
+		switch c.Type {
+		case proto.FrameACK, proto.FrameNAK, proto.FrameBREAK, proto.FrameSTATUS, proto.FrameOVER:
+			c.Long = true
+			c.StationID = true
+		}
+	}
+	if c.Type == proto.FrameDISC || c.Type == ctrlID {
+		c.Long = true
+		c.StationID = true
+	}
 	if e.onControl != nil {
 		e.onControl(c)
 	}
@@ -1127,6 +1530,8 @@ func (e *Engine) queueControl(c ctrlFrame) {
 		return
 	}
 	e.txPCM = append(e.txPCM, pcm...)
+	e.txKind = txCtrl
+	e.txCtrl = c
 	e.lastTXOver = c.Type == proto.FrameOVER
 }
 
@@ -1207,11 +1612,17 @@ func (e *Engine) maybeSendData() {
 	if e.txGear < 0 || e.txGear > proto.MaxGear {
 		e.txGear = e.gear
 	}
+	if e.idDue() {
+		e.queueSTATUS(e.gear, false)
+		return
+	}
 	pcm := e.encodeBurst()
 	if len(pcm) == 0 {
 		return
 	}
 	e.txPCM = append(e.txPCM, pcm...)
+	e.txKind = txData
+	e.txCtrl = ctrlFrame{}
 	e.awaitAck = true
 	e.sentData = true
 	e.sentThisTurn = true

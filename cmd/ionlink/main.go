@@ -170,9 +170,29 @@ func main() {
 		}
 	}
 
-	ch := make(chan os.Signal, 1)
+	ch := make(chan os.Signal, 2)
 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 	<-ch
+	eng.Close()
+	deadline := time.Now().Add(25 * time.Second)
+	done := false
+	for !done && time.Now().Before(deadline) {
+		if !eng.FinalIDPending() {
+			done = true
+			break
+		}
+		select {
+		case <-ch:
+			_ = ctrl.SetPTT(false)
+			close(stopAudio)
+			return
+		default:
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if eng.FinalIDPending() {
+		fmt.Fprintf(os.Stderr, "final ID not sent; identify by hand\n")
+	}
 	close(stopAudio)
 	_ = ctrl.SetPTT(false)
 }
@@ -198,13 +218,23 @@ func runAudio(eng *arq.Engine, stream audio.Stream, ctrl rig.Controller, lead, t
 		// for replies such as CONACK, ACK and NAK.
 		if tx := eng.PullTX(); len(tx) > 0 {
 			if !keyed {
-				_ = ctrl.SetPTT(true)
+				if err := ctrl.SetPTT(true); err != nil {
+					_ = ctrl.SetPTT(false)
+					eng.RadioFault()
+					fmt.Fprintf(os.Stderr, "radio fault: identify by hand\n")
+					return
+				}
 				keyed = true
 				if lead > 0 {
 					time.Sleep(lead)
 				}
 			}
-			_ = stream.Write(tx)
+			if err := stream.Write(tx); err != nil {
+				_ = ctrl.SetPTT(false)
+				eng.RadioFault()
+				fmt.Fprintf(os.Stderr, "radio fault: identify by hand\n")
+				return
+			}
 			// Wait until the last real sample has left the DAC, discarding
 			// capture only while local audio is still playing.
 			for stream.PendingPlayback() > 0 {
@@ -242,7 +272,16 @@ func decodeFile(samples []float64) bool {
 			return true
 		}
 		if res.Long != nil {
-			fmt.Printf("CONTROL long purpose=%d session=%d from=%s to=%s\n", res.Long.Purpose, res.Long.Session, res.Long.From, res.Long.To)
+			lf := res.Long
+			if lf.Purpose == phy.FSKCtrlPurposeStationID {
+				if lf.Kind == phy.FSKCtrlIDKindACKID {
+					fmt.Printf("CONTROL long purpose=%d session=%d from=%s kind=%d final=%v inner=%d\n", lf.Purpose, lf.Session, lf.From, lf.Kind, lf.Final, lf.Inner.Type)
+				} else {
+					fmt.Printf("CONTROL long purpose=%d session=%d from=%s to=%s kind=%d final=%v\n", lf.Purpose, lf.Session, lf.From, lf.To, lf.Kind, lf.Final)
+				}
+				return true
+			}
+			fmt.Printf("CONTROL long purpose=%d session=%d from=%s to=%s\n", lf.Purpose, lf.Session, lf.From, lf.To)
 			return true
 		}
 	}
